@@ -66,6 +66,10 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
   needed. `--pregen` still enables it for the whole run. Dedicated servers use their own property.
 - Turning it off hides the command without cancelling an existing task; turn it on again to manage
   that task, or cancel it first. See [pregeneration](pregeneration.md).
+- A Horizon crate, `horizon-pregen`, registered by `horizon-official`: its switch per splitscreen
+  player, its line in `horizon-extras.txt` (same key) and its row in the Extras page's World group.
+  The engine keeps the command and asks `horizon_hooks::Hooks::pregen_command` when a world opens
+  and after a setting changes; the plain executable offers `/pregen` only with `--pregen`.
 
 ### Fullbright (`fullbright`, default off)
 - Displays blocks and entities with a fully bright lightmap, including in dark caves.
@@ -97,7 +101,7 @@ in Controls, and adding one would put a non-vanilla mapping into `options.txt`.
 ### Moved to native mods
 
 The **FPS counter**, **Keystrokes**, **Zoom** and the **Minimap** are official native mods now (in
-horizon-rust/horizon-mods under `native/<name>/`, [mods.md](modding/src/start/installing.md#horizons-official-mods)), with the same look and
+horizon-rust/horizon-mods under `native/<name>/`, [installing.md](modding/src/start/installing.md#horizons-own-mods)), with the same look and
 options. Players install them from the launcher's Mods page, and the launcher builds them into the game
 ([modding/src/how-to/native-mods.md](modding/src/how-to/native-mods.md)). The game keeps
 the hook points they use (`crates/horizon-client/src/game/native_hooks/`), and `horizon-extras.txt` keeps the old

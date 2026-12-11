@@ -6,13 +6,7 @@ impl Game<'_> {
     pub(in crate::game) fn projectile_damage_kind(&self, shot: &Projectile) -> DamageKind {
         match shot.kind {
             ProjectileKind::Arrow { .. } => DamageKind::Arrow,
-            ProjectileKind::Trident => DamageKind::Named(
-                horizon_client::mobs::NamedDamage::registered(
-                    &self.health_resources.damage,
-                    "minecraft:trident",
-                )
-                .expect("registered vanilla trident damage"),
-            ),
+            ProjectileKind::Trident => DamageKind::Trident,
             ProjectileKind::SmallFireball | ProjectileKind::LargeFireball { .. } => {
                 DamageKind::Fireball
             }
@@ -179,7 +173,7 @@ impl Game<'_> {
         pos: [f64; 3],
         source: Option<(&'static str, u32)>,
     ) {
-        use horizon_client::mobs::{DamageKind, Who, drops};
+        use horizon_client::mobs::{Who, drops};
         use horizon_world::loot::{LootDamage, LootEntity};
         let accepted = m
             .accepted_hit
@@ -201,7 +195,7 @@ impl Game<'_> {
                     .mobs
                     .iter()
                     .find(|o| o.id == id)
-                    .map(|o| drops::loot_entity(o, None))
+                    .map(|o| self.mob_loot_entity(o))
                     // A charged creeper's blast kills after the creeper left the list.
                     .or_else(|| {
                         self.combat
@@ -214,24 +208,23 @@ impl Game<'_> {
                     }),
                 None => None,
             };
-            let direct = match d.kind {
-                DamageKind::Arrow => Some(LootEntity {
-                    kind: "minecraft:arrow".into(),
+            let direct = match &m.last_direct {
+                // A command or mod's explicit direct entity, which the damage type cannot name.
+                Some(Some(kind)) if source.as_ref().is_some_and(|s| s.kind == *kind) => {
+                    source.clone()
+                }
+                Some(Some(kind)) => Some(LootEntity {
+                    kind: kind.clone(),
                     ..LootEntity::default()
                 }),
-                DamageKind::Fireball => Some(LootEntity {
-                    kind: "minecraft:fireball".into(),
-                    ..LootEntity::default()
-                }),
-                DamageKind::WitherSkull => Some(LootEntity {
-                    kind: "minecraft:wither_skull".into(),
-                    ..LootEntity::default()
-                }),
-                DamageKind::Fireworks => Some(LootEntity {
-                    kind: "minecraft:firework_rocket".into(),
-                    ..LootEntity::default()
-                }),
-                _ => source.clone(),
+                Some(None) => None,
+                None => match projectile_entity(d.kind) {
+                    Some(kind) => Some(LootEntity {
+                        kind: kind.into(),
+                        ..LootEntity::default()
+                    }),
+                    None => source.clone(),
+                },
             };
             LootDamage {
                 kind: source_damage_type(d).into(),
@@ -257,6 +250,7 @@ impl Game<'_> {
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::MOB_DROPS),
             world_seed: self.level.seed,
+            raid_at: self.raid_at_mob(m),
         };
         let raider = horizon_client::mobs::raider::is_raider(m.species());
         let to_stack = |stack: &horizon_world::loot::LootStack| {
@@ -335,6 +329,10 @@ impl Game<'_> {
         }
         // The item drops come before the carried block and the orbs, so the
         // mods get them all at once and they still spawn in that order.
+        let mut mint = self.provenance_on().then(|| super::MobMint {
+            actor: self.provenance_player_actor(player_uuid),
+            transfers: Default::default(),
+        });
         let mut stacks = Vec::new();
         let mut rest = Vec::new();
         for d in items {
@@ -343,6 +341,9 @@ impl Game<'_> {
                     stacks.push(to_stack(&stack));
                 }
                 drops::Drop::Stack(stack) => {
+                    if let Some(mint) = &mut mint {
+                        mint.transfers.get_mut().push(stack.clone());
+                    }
                     stacks.push(stack);
                 }
                 other => rest.push(other),
@@ -410,11 +411,11 @@ impl Game<'_> {
             // dropAllDeathLoot, so the mods hear it with the rest. It is
             // `spawnAtLocation` with no offset: at the golem's feet.
             let feet = [m.position.x, m.position.y, m.position.z];
-            stacks.extend(
-                Self::golem_preserved_equipment(m)
-                    .into_iter()
-                    .map(|stack| (stack, feet, 0)),
-            );
+            let equipment = Self::golem_preserved_equipment(m);
+            if let Some(mint) = &mut mint {
+                mint.transfers.get_mut().extend(equipment.iter().cloned());
+            }
+            stacks.extend(equipment.into_iter().map(|stack| (stack, feet, 0)));
         }
         // Every death drop is its own ItemEntity, and the drop entity's own
         // random (not the level's) gives it the constructor's horizontal push
@@ -427,6 +428,7 @@ impl Game<'_> {
             player: None,
             source: hurt,
             recently_hit: player_killed,
+            mint,
         };
         self.drop_death_items(&dying, stacks, 10, |_| None);
         if let Some(reward) = experience {
