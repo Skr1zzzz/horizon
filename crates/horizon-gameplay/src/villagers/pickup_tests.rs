@@ -34,6 +34,13 @@ struct Level {
     world: World,
     /// How many pickups ran the thrower's reward.
     rewards: u32,
+    /// What the picking villager carried when each reward ran: the stack
+    /// goes in only after `onItemPickup`, so this is still nothing.
+    carried_at_reward: Vec<u32>,
+    /// What the reward does: 0 removes an earlier mob and item, 1 removes
+    /// the picking villager and an earlier mob, 2 removes a distant item
+    /// and appends another one (same list length).
+    reward: u8,
     /// Each pickup shown (`LivingEntity.take`): the collector, then the item.
     taken: Vec<(u32, u32)>,
 }
@@ -95,6 +102,8 @@ impl Level {
             },
             world: World::new(BlockStateId(0), 0),
             rewards: 0,
+            carried_at_reward: Vec::new(),
+            reward: 0,
             taken: Vec::new(),
         }
     }
@@ -221,13 +230,32 @@ impl MobLevel for Level {
     }
     /// The thrower's advancement is done, and its reward function sends the
     /// first mob to another dimension and kills the first item.
-    fn on_item_pickup(&mut self, _: usize, item: &ItemEntity) {
+    fn on_item_pickup(&mut self, mob: usize, item: &ItemEntity) {
         if item.thrower.is_none() {
             return;
         }
         self.rewards += 1;
-        self.mobs.remove(0);
-        self.dropped.remove(0);
+        self.carried_at_reward
+            .push(villager::ext(&self.mobs[mob]).map_or(0, |x| x.count_item("minecraft:bread")));
+        match self.reward {
+            1 => {
+                let picker = self.mobs[mob].id;
+                self.mobs.remove(0);
+                let at = self.mobs.iter().position(|m| m.id == picker).unwrap();
+                self.mobs.remove(at);
+            }
+            2 => {
+                let at = self.dropped.iter().position(|e| e.id == 11).unwrap();
+                self.dropped.remove(at);
+                let mut far = item_at(30.5, 64.0, 0.5);
+                far.id = 99;
+                self.dropped.push(far);
+            }
+            _ => {
+                self.mobs.remove(0);
+                self.dropped.remove(0);
+            }
+        }
     }
     fn take(&mut self, collector: u32, item: ItemEntity) {
         self.taken.push((collector, item.id));
@@ -353,4 +381,99 @@ fn a_pickup_reward_that_removes_a_mob_and_an_item_moves_only_the_bread() {
     let left: Vec<u32> = level.dropped.iter().map(|e| e.id).collect();
     assert_eq!(left, [13], "the carrot stays");
     assert_eq!(level.taken, [(2, 12), (3, 14)]);
+}
+
+/// `Mob.aiStep` loots only `if (this.canPickUpLoot() && ...)`: the
+/// no-resource version of the client test of the same name. A villager
+/// whose flag is off leaves even the bread it wants where it lies, and
+/// takes it once the flag is back on.
+#[test]
+fn a_villager_that_cannot_pick_up_loot_takes_nothing_here() {
+    let mut level = Level::new();
+    let picker = level.mobs.iter_mut().find(|m| m.id == 2).unwrap();
+    picker.extra.pick_up_loot = false;
+    villager_pickups(&mut level);
+    fn bread(level: &Level, id: u32) -> u32 {
+        let m = level.mobs.iter().find(|m| m.id == id).unwrap();
+        villager::ext(m).map_or(0, |x| x.count_item("minecraft:bread"))
+    }
+    assert_eq!(bread(&level, 2), 0, "loot pickup off");
+    assert_eq!(level.rewards, 0, "nothing was taken, thrown or not");
+    let picker = level.mobs.iter_mut().find(|m| m.id == 2).unwrap();
+    picker.extra.pick_up_loot = true;
+    villager_pickups(&mut level);
+    assert_eq!(bread(&level, 2), 3, "loot pickup on again");
+}
+
+/// `InventoryCarrier.pickUpItem` calls `onItemPickup` before the stack
+/// goes in, and `LivingEntity.onItemPickup` fires the thrown-item trigger
+/// for the item's thrower: at reward time the villager carries nothing
+/// yet, and afterwards it holds the bread.
+#[test]
+fn a_thrown_pickup_credits_its_thrower_before_the_stack_goes_in() {
+    let mut level = Level::new();
+    villager_pickups(&mut level);
+    assert_eq!(level.carried_at_reward, [0], "the reward ran first");
+    assert_eq!(level.rewards, 1, "only the thrown bread credits a thrower");
+    let m = level.mobs.iter().find(|m| m.id == 2).unwrap();
+    assert_eq!(villager::ext(m).unwrap().count_item("minecraft:bread"), 3);
+}
+
+/// A reward that removes the picking villager and an earlier mob at once
+/// shifts the next mob two places down: it still gets its own pickup pass
+/// this tick, and the removed villager takes nothing.
+#[test]
+fn a_reward_that_removes_the_picker_and_an_earlier_mob_skips_neither() {
+    let mut level = Level::new();
+    level.reward = 1;
+    villager_pickups(&mut level);
+    let ids: Vec<u32> = level.mobs.iter().map(|m| m.id).collect();
+    assert_eq!(ids, [3]);
+    let m = level.mobs.iter().find(|m| m.id == 3).unwrap();
+    assert_eq!(villager::ext(m).unwrap().count_item("minecraft:bread"), 2);
+    assert_eq!(level.taken, [(3, 14)]);
+    assert!(level.dropped.iter().any(|e| e.id == 12), "the bread stays");
+}
+
+/// A reward that removes an item after the picked one and appends a
+/// distant one leaves the list the same length, with the picked item
+/// still first: the rest of the walk is built again anyway, so the
+/// second loaf in reach is not skipped.
+#[test]
+fn a_reward_that_swaps_a_distant_item_keeps_the_rest_of_the_walk() {
+    let mut level = Level::new();
+    level.reward = 2;
+    let item = |id: u32, x: f64, stack: ItemStack| {
+        let mut e = item_at(x, 64.0, 0.5);
+        e.id = id;
+        e.stack = stack;
+        e
+    };
+    let mut thrown = item(12, 0.5, ItemStack::new("minecraft:bread", 3));
+    thrown.thrower = Some([0, 0, 0, 1]);
+    // Far fillers in their own cells, so the scan jumps by cells instead
+    // of testing every item.
+    let fillers = (0..20).map(|k| {
+        item(
+            20 + k,
+            100.5 + f64::from(k) * 16.0,
+            ItemStack::new("minecraft:egg", 1),
+        )
+    });
+    level.dropped = [
+        thrown,
+        item(11, 20.5, ItemStack::new("minecraft:egg", 1)),
+        item(15, 0.5, ItemStack::new("minecraft:bread", 2)),
+        item(13, -20.5, ItemStack::new("minecraft:carrot", 1)),
+    ]
+    .into_iter()
+    .chain(fillers)
+    .collect();
+    villager_pickups(&mut level);
+    let m = level.mobs.iter().find(|m| m.id == 2).unwrap();
+    assert_eq!(villager::ext(m).unwrap().count_item("minecraft:bread"), 5);
+    assert_eq!(level.taken, [(2, 12), (2, 15)]);
+    let left: Vec<u32> = level.dropped.iter().map(|e| e.id).collect();
+    assert!(left.contains(&13) && left.contains(&99), "{left:?}");
+    assert!(!left.contains(&12) && !left.contains(&15) && !left.contains(&11));
 }

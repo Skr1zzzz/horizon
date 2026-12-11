@@ -344,12 +344,25 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
     // first: a server's villagers and dropped items each run into the
     // hundreds or thousands.
     let mut near_items = ItemAreas::default();
-    // A cursor, not a range: a pickup's reward function (below) may remove
-    // mobs, and the walk goes on after its villager wherever it now is.
-    let mut next = 0;
-    while next < l.mobs().len() {
-        let mut i = next;
-        next += 1;
+    // The walk goes by the mob ids the level held when it started, each
+    // found again by id when its turn comes: a pickup's reward function
+    // (below) may remove or move mobs, and no villager is skipped or
+    // visited twice for that (indices alone would skip the mob that
+    // shifts into a removed one's place, or the ones a moved villager
+    // jumps over). A mob the reward removes is simply not found; one it
+    // spawns is not in the list and loots from the next tick.
+    let order: Vec<u32> = l.mobs().iter().map(|m| m.id).collect();
+    let mut hint = 0;
+    for want in order {
+        let mut i = if l.mobs().get(hint).is_some_and(|m| m.id == want) {
+            hint
+        } else {
+            let Some(at) = l.mobs().iter().position(|m| m.id == want) else {
+                continue;
+            };
+            at
+        };
+        hint = i + 1;
         let p = l.parts();
         let m = &p.mobs[i];
         if m.species() != Species::Villager
@@ -405,15 +418,20 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             l.on_item_pickup(i, &before);
             if l.mobs().get(i).is_none_or(|m| m.id != id) {
                 let Some(at) = l.villager_index(id) else {
-                    // Gone: the mob after it may have moved into its place.
-                    next = i;
+                    // Gone: this villager takes nothing more, and the
+                    // walk goes on with the next mob on its list.
                     break;
                 };
                 i = at;
-                next = at + 1;
             }
             let rest = villager::ext_mut(&mut l.parts().mobs[i]).add_item(stack, max);
-            if l.dropped().get(j).is_none_or(|e| e.id != before.id)
+            // A thrown item's reward function may have changed the list
+            // any way at all — removed and appended in one breath, same
+            // length and all — so its scan is rebuilt whenever one ran;
+            // the other signs cover a callback that acted without a
+            // thrower.
+            if before.thrower.is_some()
+                || l.dropped().get(j).is_none_or(|e| e.id != before.id)
                 || l.dropped().len() != count
                 || l.parts().next_entity != next_entity
             {
