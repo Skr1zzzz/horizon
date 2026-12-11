@@ -46,8 +46,10 @@ fn prepare_block_craft(&self, _: &mut dyn ServerHost, event: &mut PrepareBlockCr
 | Crafter | The crafter plays its fail event (level event 1050) and uses nothing. |
 
 A furnace makes a replaced result only when its output slot can take it, as vanilla's
-`canBurn` checks the recipe's: the slot is empty, or holds the same item with the same
-components and room for the whole stack. Otherwise nothing is made, as with `None`.
+`canBurn` checks the recipe's: the slot is empty (a replaced stack past its stack size
+is turned away even there; the recipe's own result follows vanilla and is taken), or
+holds the same item with the same components and room for the whole stack. Otherwise
+nothing is made, as with `None`.
 
 ## After the result is made
 

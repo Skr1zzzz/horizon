@@ -778,6 +778,7 @@ impl Game<'_> {
     /// Whether the result was made.
     fn make_furnace_result(&mut self, pos: Pos, cooked: Cooked) -> bool {
         let Cooked { recipe, result } = cooked;
+        let recipe_result = result.clone();
         let mut result = Some(result);
         if mod_api::__private::listened(mod_api::HookId::PrepareBlockCraft) {
             let state = self.world.block(pos.0, pos.1, pos.2);
@@ -789,9 +790,12 @@ impl Game<'_> {
                 &mut result,
             );
         }
+        // Only a result a mod changed is turned away for passing the stack size
+        // into an empty output; the recipe's own follows vanilla `canBurn`.
+        let replaced = result.as_ref().is_some_and(|r| r != &recipe_result);
         let items = world_items!(self);
         match self.world.block_entities.get_mut(&pos) {
-            Some(BlockEntity::Furnace(furnace)) => furnace.burn(items, recipe, result),
+            Some(BlockEntity::Furnace(furnace)) => furnace.burn(items, recipe, result, replaced),
             _ => false,
         }
     }

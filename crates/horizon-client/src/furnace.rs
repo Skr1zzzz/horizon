@@ -66,10 +66,19 @@ pub trait FurnaceCooking {
     /// `AbstractFurnaceBlockEntity.burn` and `setRecipeUsed` of a finished cook: `result`
     /// goes into the empty output slot or onto the stack there, `recipe` is counted, a wet
     /// sponge fills the bucket in the fuel slot and the input loses one. `None`, or a
-    /// result the output can't take (`canBurn`: another item or other components, or past
-    /// the item's stack size), makes nothing, as the tick does with an empty result: the
-    /// input stays and the recipe isn't counted. Whether the result was made.
-    fn burn(&mut self, items: &Items, recipe: String, result: Option<ItemStack>) -> bool;
+    /// result the output can't take (`canBurn`: another item or other components, or —
+    /// onto a stack there, or into the empty slot when `replaced`, a mod changed the
+    /// recipe's result — past the item's stack size), makes nothing, as the tick does with
+    /// an empty result: the input stays and the recipe isn't counted. Vanilla's `canBurn`
+    /// takes the recipe's own result of any count into an empty slot, so only a replaced
+    /// one is turned away there. Whether the result was made.
+    fn burn(
+        &mut self,
+        items: &Items,
+        recipe: String,
+        result: Option<ItemStack>,
+        replaced: bool,
+    ) -> bool;
     fn idle(&self) -> bool;
 }
 impl FurnaceCooking for Furnace {
@@ -118,7 +127,7 @@ impl FurnaceCooking for Furnace {
     ) -> Option<bool> {
         let (lit, cooked) = self.tick_to_burn(context, recipes, items, providers, drops, remainder);
         if let Some(Cooked { recipe, result }) = cooked {
-            self.burn(items, recipe, Some(result));
+            self.burn(items, recipe, Some(result), false);
         }
         lit
     }
@@ -212,14 +221,20 @@ impl FurnaceCooking for Furnace {
         }
         ((was_lit != lit).then_some(lit), cooked)
     }
-    fn burn(&mut self, items: &Items, recipe: String, result: Option<ItemStack>) -> bool {
+    fn burn(
+        &mut self,
+        items: &Items,
+        recipe: String,
+        result: Option<ItemStack>,
+        replaced: bool,
+    ) -> bool {
         let Some(result) = result else {
             return false;
         };
         let max = items.get(&result.item).map_or(64, |i| i.max_stack);
         let can_burn = result.count > 0
             && match &self.items[2] {
-                None => result.count <= max,
+                None => !replaced || result.count <= max,
                 Some(out) => {
                     out.same_item_same_components(&result) && out.count + result.count <= max
                 }
@@ -631,7 +646,7 @@ mod tests {
 
         // Taken away: nothing changes.
         let mut kept = ready.clone();
-        assert!(!kept.burn(&items, cooked.recipe.clone(), None));
+        assert!(!kept.burn(&items, cooked.recipe.clone(), None, true));
         assert_eq!(format!("{kept:?}"), format!("{ready:?}"));
 
         // Replaced: three ingots in the empty output, one ore used, the recipe counted.
@@ -639,7 +654,8 @@ mod tests {
         assert!(made.burn(
             &items,
             cooked.recipe.clone(),
-            Some(ItemStack::new("test:ingot", 3))
+            Some(ItemStack::new("test:ingot", 3)),
+            true
         ));
         assert_eq!(made.items[0].as_ref().map(|s| s.count), Some(1));
         assert_eq!(
@@ -648,8 +664,24 @@ mod tests {
         );
         assert_eq!(made.recipes_used.get("minecraft:test_ingot"), Some(&1));
 
+        // The recipe's own oversized result into the empty output is made, as vanilla
+        // `canBurn` takes it; only a replaced one is turned away there (below).
+        let mut oversized = ready.clone();
+        assert!(oversized.burn(
+            &items,
+            cooked.recipe.clone(),
+            Some(ItemStack::new("test:ingot", 65)),
+            false
+        ));
+        assert_eq!(
+            oversized.items[2].as_ref().map(|s| (&*s.item, s.count)),
+            Some(("test:ingot", 65))
+        );
+        assert_eq!(oversized.items[0].as_ref().map(|s| s.count), Some(1));
+        assert_eq!(oversized.recipes_used.get("minecraft:test_ingot"), Some(&1));
+
         // `canBurn` on the settled result: another item on the ingots, or more ingots than
-        // the stack holds (on top of others or into the empty output), is not made.
+        // the stack holds (on top of others or, replaced, into the empty output), is not made.
         for (output, result) in [
             (
                 Some(ItemStack::new("test:ingot", 1)),
@@ -663,7 +695,7 @@ mod tests {
         ] {
             let mut full = finishing(output.clone());
             full.cooking_timer = 0;
-            assert!(!full.burn(&items, cooked.recipe.clone(), Some(result)));
+            assert!(!full.burn(&items, cooked.recipe.clone(), Some(result), true));
             assert_eq!(full.items[0].as_ref().map(|s| s.count), Some(2));
             assert_eq!(full.items[2], output);
             assert!(full.recipes_used.is_empty());
