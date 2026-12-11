@@ -65,14 +65,17 @@ impl PartRegistrar {
             attributes,
             spawn_placements,
             entity_part_states,
+            entity_tick_each,
             biome_regions,
             controllers,
             arm_poses,
             structure_types,
             dimensions,
             chunk_generators,
+            level_generators,
             biome_sources,
             density_function_types,
+            feature_types,
             refused
         )
     }
