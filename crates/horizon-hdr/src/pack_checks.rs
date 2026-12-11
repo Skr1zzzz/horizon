@@ -96,7 +96,14 @@ fn pack_off(device: &wgpu::Device) -> Off {
     static ASKED: OnceLock<Off> = OnceLock::new();
     let backend = device.adapter_info().backend;
     let asked = *ASKED.get_or_init(|| {
-        let value = std::env::var(VAR).unwrap_or_default();
+        let value = match std::env::var(VAR) {
+            Ok(value) => value,
+            Err(std::env::VarError::NotUnicode(_)) => {
+                log::warn!("shader pack: {VAR} is not valid Unicode, so it takes no check off");
+                String::new()
+            }
+            Err(std::env::VarError::NotPresent) => String::new(),
+        };
         let (asked, unknown) = parse(&value);
         if !unknown.is_empty() {
             log::warn!(

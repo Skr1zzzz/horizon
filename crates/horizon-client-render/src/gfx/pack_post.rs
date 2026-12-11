@@ -5443,7 +5443,7 @@ impl PackPost {
         // between passes: no pass's time holds them.
         let carried = (1..BUFFERS).filter(|&b| self.main & 1 << b != 0 && self.clears[b].is_none());
         let span = match &mut self.timing {
-            Some(t) if carried.clone().next().is_some() => {
+            Some(t) if carried.clone().any(|b| targets.color[b].is_some()) => {
                 t.encoder_begin(encoder, "B to A copies")
             }
             _ => None,
