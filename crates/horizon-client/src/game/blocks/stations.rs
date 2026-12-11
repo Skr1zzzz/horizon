@@ -1175,21 +1175,25 @@ impl Game<'_> {
         let (ox, oy) = self.inventory_origin(&batch);
         let local = (self.cursor.0 - ox, self.cursor.1 - oy);
         let shift = self.has_shift_down();
+        // A slot a mod moved (`set_screen_slot`) is clicked where it is drawn, even
+        // over a station button; with no moved slot hit, buttons keep their order.
+        let slot = self.slot_at(&batch, self.cursor.0, self.cursor.1);
+        let moved_hit = slot.is_some_and(|slot| self.moved_slot(slot).is_some());
         if let Some(kind) = self.station.as_ref().map(|s| s.kind) {
-            if kind == Kind::Merchant && !right && self.merchant_click(local) {
+            if kind == Kind::Merchant && !right && !moved_hit && self.merchant_click(local) {
                 return true;
             }
             if kind == Kind::Merchant && self.remote.is_some() {
                 // A server's trading window: its slots are the server's.
                 return false;
             }
-            if kind == Kind::Loom && !right && self.loom_click(local) {
+            if kind == Kind::Loom && !right && !moved_hit && self.loom_click(local) {
                 return true;
             }
-            if kind == Kind::Beacon && !right && self.beacon_click(local) {
+            if kind == Kind::Beacon && !right && !moved_hit && self.beacon_click(local) {
                 return true;
             }
-            if kind == Kind::Enchanting && !right {
+            if kind == Kind::Enchanting && !right && !moved_hit {
                 for i in 0..3 {
                     let (x, y, w, h) = enchant_button(i);
                     if inside(local, x, y, w, h) {
@@ -1198,14 +1202,14 @@ impl Game<'_> {
                     }
                 }
             }
-            if kind == Kind::Stonecutter && self.stonecutter_click(local) {
+            if kind == Kind::Stonecutter && !moved_hit && self.stonecutter_click(local) {
                 return true;
             }
-            if kind == Kind::Anvil && !right && self.anvil_name_click(ox, oy) {
+            if kind == Kind::Anvil && !right && !moved_hit && self.anvil_name_click(ox, oy) {
                 return true;
             }
         }
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = slot else {
             return true;
         };
         // Every station's clicks (and the brewing stand's) run on the
