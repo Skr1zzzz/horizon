@@ -437,7 +437,13 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
             );
         } else {
             put(
-                fill(x, y, x.saturating_add(16), y.saturating_add(16), 822_018_048),
+                fill(
+                    x,
+                    y,
+                    x.saturating_add(16),
+                    y.saturating_add(16),
+                    822_018_048,
+                ),
                 pose,
             );
         }
@@ -451,7 +457,16 @@ pub fn ghost(index: usize, left: i32, top: i32, big: bool, ghosts: &[GhostView])
             },
             pose,
         );
-        put(fill(x, y, x.saturating_add(16), y.saturating_add(16), 822_083_583), pose);
+        put(
+            fill(
+                x,
+                y,
+                x.saturating_add(16),
+                y.saturating_add(16),
+                822_083_583,
+            ),
+            pose,
+        );
         if g.result {
             put(
                 Call::Item {
