@@ -651,7 +651,8 @@ impl Game<'_> {
         }
         // What the hooks need from before the tick, without cloning stacks: the
         // fuel's id only while the furnace is out (it can light this tick), the
-        // input's id (a last item is gone after it smelts) and the fuel left.
+        // input's id (a last item is gone after it smelts), the fuel left and
+        // the output count (the provenance mint counts only what this smelt added).
         let before = match self.world.block_entities.get(&pos) {
             Some(BlockEntity::Furnace(f)) => (
                 f.cooking_timer,
@@ -659,6 +660,7 @@ impl Game<'_> {
                     .then(|| f.items[1].as_ref().map(|s| s.item.clone()))
                     .flatten(),
                 f.items[0].as_ref().map(|s| s.item.clone()),
+                f.items[2].as_ref().map_or(0, |s| s.count),
                 f.lit_remaining,
             ),
             _ => return Ok(()),
@@ -724,7 +726,7 @@ impl Game<'_> {
                 .flatten();
             // The tick takes one off `lit_remaining`; only consuming fuel
             // sets it higher (a lava bucket leaves a bucket of the same count).
-            let fueled = f.lit_remaining > before.3.saturating_sub(1);
+            let fueled = f.lit_remaining > before.4.saturating_sub(1);
             (lit, burning, smelted, smelting, fueled)
         };
         // `AbstractFurnaceBlockEntity.serverTick`: `burn` and consuming fuel
