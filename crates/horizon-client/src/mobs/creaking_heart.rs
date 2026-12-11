@@ -1099,6 +1099,14 @@ mod tests {
         world.set(x, y - 1, z, LOG).unwrap();
         world.set(x, y, z, AWAKE).unwrap();
         world.set(x, y + 1, z, LOG).unwrap();
+        let no_climbing = std::collections::BTreeSet::new();
+        let climbing = horizon_world::climbing::ClimbingRegistry::new(
+            &registry,
+            &no_climbing,
+            &no_climbing,
+            &no_climbing,
+        )
+        .unwrap();
         let lid_openers = std::collections::HashMap::new();
         let w = MobWorld {
             mob_maps: horizon_client::neoforge_mob_maps::NeoForgeMobMaps::vanilla(),
@@ -1112,6 +1120,7 @@ mod tests {
             fluid_tables: &fluids,
             attributes: &attributes,
             movement: &movement,
+            climbing: &climbing,
             collision: &collision,
             suffocation: &suffocation,
             data: &data,
@@ -1124,6 +1133,7 @@ mod tests {
             others: &[],
             live_mobs: None,
             dragon: None,
+            armor_stands: &[],
             leash_boats: &[],
             who_lookup: None,
             foreign: None,
@@ -1136,6 +1146,7 @@ mod tests {
             others_solid: None,
             daylight: false,
             monsters_burn: false,
+            entity_tags: None,
             game_time: 1000,
             // Midnight: creakings are active.
             day_time: 18000,
@@ -1160,6 +1171,7 @@ mod tests {
             asks_animal_tame: false,
             asks_living_destroy_block: false,
             asks_baby_spawn: false,
+            asks_is_ladder: false,
             border: None,
             section_writer: None,
         };
