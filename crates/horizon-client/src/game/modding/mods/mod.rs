@@ -554,7 +554,7 @@ fn register_special_model_renderers() {
             );
         }
     }
-    let (mut renderers, replaced) = registry.into_renderers();
+    let (mut renderers, replaced) = registry.into_renderers_with_context();
     for replaced in replaced {
         let name = |id: Option<&str>| id.unwrap_or("the game").to_owned();
         log::warn!(
@@ -568,9 +568,13 @@ fn register_special_model_renderers() {
     let kept = horizon_assets::item_model::register_special_model_types(
         renderers.keys().cloned().collect(),
     );
-    super::native_special_renderers::register(
+    super::native_special_renderers::register_with_context(
         kept.into_iter()
-            .filter_map(|kind| renderers.remove(&kind).map(|renderer| (kind, renderer)))
+            .filter_map(|kind| {
+                renderers
+                    .remove(&kind)
+                    .map(|(context, renderer)| (kind, context, renderer))
+            })
             .collect(),
     );
 }
@@ -1083,6 +1087,13 @@ pub(super) fn content_root(
         |id| horizon_client_core::potions::effect(id).map(|def| def.index),
     )
     .map_err(|errors| errors.join("\n"))?;
+    for def in horizon_client_core::potions::mod_effects() {
+        if let Some(owner) = def.owner
+            && let Some(key) = mod_api::__private::effect_key_by_index(def.index)
+        {
+            mod_api::__private::set_effect_owner(key, owner);
+        }
+    }
     let behavior: serde_json::Value =
         horizon_world::json_file::read(&overlay.root.prepared().join("block-behaviours.json"))?;
     let fluids = behavior["fluids"]
@@ -1170,6 +1181,12 @@ fn register_block_entity_types(
     for block in mods.iter().flat_map(|m| &m.content.blocks) {
         if let Some(kind) = horizon_client::lan::chunks::block_entity_type(&block.template) {
             types.template(block.id.clone(), block.template.clone(), kind.to_owned());
+            // A template whose vanilla block holds items holds them here too, so a
+            // content mod's chest opens as a chest.
+            if horizon_client::containers::BlockEntity::has_builtin_item_container(&block.template)
+            {
+                types.add_valid(&block.id, kind)?;
+            }
         }
     }
     mod_api::__private::resolve_block_entity_types(types.names(), |id| types.key(id))
@@ -1248,6 +1265,14 @@ fn register_block_entity_types(
         if blocks.id(block).is_none() {
             return Err(format!("unknown block {block}").into());
         }
+        if block == block_entity_types::WATER_CAULDRON
+            && let Some(owner) = types.type_for(block)
+            && owner != kind
+        {
+            return Err(
+                format!("block {block} is already owned by block entity type {owner}").into(),
+            );
+        }
         if let Some(base) = bases.get(kind)
             && !classes
                 .get(block)
@@ -1289,18 +1314,24 @@ fn announced_entry(
 fn register_mob_effects(mods: &[horizon_client::mod_content::ContentMod]) {
     use horizon_client::brewing::{self, Category};
     use horizon_mod_package::content::EffectCategory;
-    let effects = horizon_client::mod_content::mob_effects(mods);
+    let effects = horizon_client::mod_content::mob_effects_with_owners(mods);
     if effects.is_empty() {
         return;
     }
-    let ids: Vec<String> = effects.iter().map(|e| e.id.clone()).collect();
-    let set = brewing::register_mod_effects(effects.into_iter().map(|e| {
+    let ids: Vec<String> = effects.iter().map(|(_, e)| e.id.clone()).collect();
+    let set = brewing::register_mod_effects_owned(effects.into_iter().map(|(owner, e)| {
         let category = match e.category {
             EffectCategory::Beneficial => Category::Beneficial,
             EffectCategory::Harmful => Category::Harmful,
             EffectCategory::Neutral => Category::Neutral,
         };
-        (e.id.clone(), e.color, category, e.sort_order)
+        (
+            owner.to_owned(),
+            e.id.clone(),
+            e.color,
+            category,
+            e.sort_order,
+        )
     }));
     if !set
         && brewing::mod_effects()
@@ -1378,6 +1409,7 @@ fn register_menu_types(
     {
         log::warn!("Horizon: the mods' menu types changed; restart the game to use them");
     }
+    containers::register_mod_block_menus(horizon_client::mod_content::block_menus(mods));
     Ok(())
 }
 

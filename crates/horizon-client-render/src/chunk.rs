@@ -877,6 +877,9 @@ pub struct Chunk {
     pub generated: bool,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
+    /// On a save snapshot, the store revision each of `block_entities` had
+    /// when it was copied, by index ([`Self::block_entity_revision`]).
+    block_entity_revisions: Vec<((i32, i32, i32), Option<u64>)>,
     /// `CustomName` of the container block entities (shown as the screen title).
     pub block_names: Vec<((i32, i32, i32), Tag)>,
     /// Generation postprocessing marks (ProtoChunk.postProcessing) as world
@@ -904,6 +907,35 @@ pub struct Chunk {
     pub dynamic_pending: bool,
 }
 impl Chunk {
+    /// Sets the block entities of a save snapshot with the store revision of
+    /// each (`BlockEntities::revision`), in the same order. A revision says
+    /// the copy is the one the store had then; `None` says nothing. Take
+    /// revisions only from `BlockEntities::revision`, a process-wide counter
+    /// that never repeats, not hand-made values: saves cache tags by them.
+    pub fn set_revised_block_entities(
+        &mut self,
+        entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
+        revisions: impl IntoIterator<Item = Option<u64>>,
+    ) {
+        self.block_entity_revisions = entities
+            .iter()
+            .zip(revisions)
+            .map(|((pos, _), revision)| (*pos, revision))
+            .collect();
+        self.block_entities = entities;
+    }
+    /// The store revision of `block_entities[index]` as it was copied, if it
+    /// is still the entry at that index. An entry replaced in the list since
+    /// has none; one changed in place keeps it, so a snapshot is not changed
+    /// after it is made.
+    pub fn block_entity_revision(&self, index: usize) -> Option<u64> {
+        let (pos, _) = self.block_entities.get(index)?;
+        if self.block_entity_revisions.len() != self.block_entities.len() {
+            return None;
+        }
+        let (at, revision) = self.block_entity_revisions[index];
+        revision.filter(|_| at == *pos)
+    }
     /// An all-air chunk in the current `layout`.
     pub fn empty(x: i32, z: i32) -> Self {
         Self::with_layout(x, z, ColumnLayout::VANILLA)
@@ -987,6 +1019,7 @@ impl Chunk {
             fresh: false,
             generated: false,
             block_entities: Vec::new(),
+            block_entity_revisions: Vec::new(),
             block_names: Vec::new(),
             structure_refs: Vec::new(),
             structure_starts: Vec::new(),
@@ -1290,10 +1323,7 @@ impl Chunk {
     /// the quart y clamped to the column).
     #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
-        let qy = ((y - self.min_y) >> 2).clamp(0, self.sections.len() as i32 * 4 - 1);
-        self.sections[(qy >> 2) as usize]
-            .biomes
-            .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+        biome_in_sections(self.min_y, &self.sections, x, y, z)
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
@@ -1303,6 +1333,21 @@ impl Chunk {
             u32::from(biome),
         );
     }
+}
+
+/// [`Chunk::biome`] over a detached column snapshot.
+#[inline(always)]
+pub(crate) fn biome_in_sections(
+    min_y: i32,
+    sections: &[Arc<Section>],
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u16 {
+    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
+    sections[(qy >> 2) as usize]
+        .biomes
+        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a
@@ -1387,6 +1432,7 @@ pub struct ChunkExtras {
     /// The NBT of the modelled block entities as loaded, to restore the fields and
     /// detail Horizon does not model when it saves them (`block_entity_nbt::overlay`).
     pub block_entity_sources: Vec<((i32, i32, i32), Tag)>,
+    pub block_stack_ids: Vec<((i32, i32, i32), horizon_core::provenance::StackId)>,
     /// Every saved block entity's position in the order of the save's list,
     /// the order `SerializableChunkData` puts them in the chunk's maps.
     pub block_entity_order: Vec<(i32, i32, i32)>,
@@ -1398,7 +1444,7 @@ pub struct ChunkExtras {
     /// Game time written as `LastUpdate`.
     pub last_update: i64,
     /// Unopened tables, owned only here and indexed by absolute block position.
-    pub pending_loot: std::collections::HashMap<(i32, i32, i32), PendingContainerLoot>,
+    pub pending_loot: crate::fast_hash::FxHashMap<(i32, i32, i32), PendingContainerLoot>,
 }
 
 #[cfg(test)]

@@ -58,6 +58,13 @@ Each harness runs unmodified under a tracer that records the files it depended o
 
 Vanilla oracle runs are reused as well. `tools/parity_shim.py` stands in for `java` and `javac`: it records each oracle run's outputs and the content of every file under the paths its arguments name, and replays the run while those are unchanged. After a Rust-only change a harness pays only for its Rust side (`block_update`: 53 s to 5 s). Files an oracle writes outside its named paths aren't tracked, so a harness that fails while reusing oracle results is rerun fresh, and stops reusing them if it then passes. `--all` and `--fresh` never reuse them.
 
+The `chunk_preset_corpus` harness checks fixed block and quart-biome digests across
+noise presets, seeds and datapack selections. It runs without Java or a game jar once
+the 26.3 resources are prepared. `chunk_dump` accepts `HORIZON_PRESET` (default
+`minecraft:normal`); the separate `HORIZON_FLAT` selector still takes precedence.
+Use `python3 tools/test_chunk_preset_corpus_parity.py --record` to print the
+replacement corpus when an intentional generator change moves those digests.
+
 Probes build into `.local/parity-target/` with release optimisation but no LTO and 16 codegen units. On a 24-thread Linux machine that rebuilds every `horizon-world` probe in 3 seconds after a one-line change, against 122 seconds with the release profile. Rust gives these settings identical results (no fast-math; overflow checks as in release), and the full harness suite passes under them. Probes that harnesses build in the dev profile get `opt-level = 3` too, keeping their overflow checks and debug assertions. Harnesses must locate binaries through `cargo metadata` or `lab.cargo_target()`, never a hard-coded `target/`.
 
 The probes of `horizon-world` and of `horizon-client` are one binary per crate, `world_probe` and `client_probe` (`cargo build --profile fast -p horizon-world --example world_probe`): a harness runs `world_probe <name> [arguments]`, and `<name>` is a module in `crates/<crate>/examples/probe/` (add it to the `mod` list and the `probes!` list in its `main.rs`; read arguments with `crate::args()` or `crate::args_os()`, which drop the name). Code several probes share goes in `examples/probe/support/` or a module of its own. Linking one binary instead of ~250 examples is most of what a probe build used to cost. Each crate's probe has its own target name (set in its `Cargo.toml`, `protocol_probe` too): Cargo copies every crate's examples into one `<profile>/examples/` directory, and with one shared name a harness could run the binary another harness had just copied there. The runner counts only the probes a harness ran, the probes and support modules they name, their own subdirectories and `dispatch.rs` as its dependencies, not `main.rs`, which only lists the probes: editing one probe reruns only its harnesses, and adding one reruns none.
@@ -210,6 +217,7 @@ python3 tools/parity_fuzz.py --replay scenarios.json                            
   run([['items', '--ordinary', '--seed', '1', '--count', '200', '--batch', '25', '--shrink-rounds', '0'],
        ['items', '--seed', '318', '--count', '1', '--shrink-rounds', '3']])
   ```
+- **A workflow of its own.** `parity-fuzz.yml` (docs/ci-runners.md, "The fuzzer's workflow") needs no probe branch or stub: `gh workflow run parity-fuzz.yml --ref <branch> -f family=commands -f seed=1 -f count=200 -f runners=2` builds the game and the preparer once, in a job without the data, runs 8 slices of `count` seeds on each runner (`tools/parity_fuzz_probe.py slices`), and its summary job merges every slice's `found.json` into the clusters. `-f seeds=1017,1325 -f shrink_rounds=4` runs those seeds again, one slice each, shrunk (on the commit that found them: a change to a generator changes what a seed makes). A seed may be named once (`1` and `01` are one seed). A slice that found differences is a result; the run fails only when a slice compared nothing, or when the secrets for the data are missing. An entity's `Tags` are compared as a set (vanilla keeps them in a hash set).
 - **Triage before filing.** A group is a lead, not a bug: read the vanilla source for the field, check it isn't a seed-sync limit (above) or harness noise, and search existing issues first.
 
 ## Reading vanilla
