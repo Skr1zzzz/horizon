@@ -73,6 +73,43 @@ impl EnchantmentInfo {
     }
 }
 
+/// The registry facts for a jukebox song (`JukeboxSong`), as resolved from a
+/// music disc stack's `minecraft:jukebox_playable` component.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct JukeboxSongInfo {
+    /// Registry name, including namespace (for example `minecraft:13`).
+    pub id: Identifier,
+    /// Sound event played when the disc is inserted (`sound_event`).
+    pub sound_event: Identifier,
+    /// Song length in ticks (`ceil(length_in_seconds * 20)`).
+    pub length_ticks: u32,
+    /// Redstone comparator signal strength while playing (`0..=15`).
+    pub comparator_output: u8,
+    /// Song title shown in the disc tooltip and "Now Playing" overlay.
+    pub description: Text,
+}
+
+impl JukeboxSongInfo {
+    /// Construct registry facts for a jukebox song.
+    pub fn new(
+        id: Identifier,
+        sound_event: Identifier,
+        length_ticks: u32,
+        comparator_output: u8,
+        description: Text,
+    ) -> Self {
+        Self {
+            id,
+            sound_event,
+            length_ticks,
+            comparator_output,
+            description,
+        }
+    }
+}
+
 /// One armor slot of an `ArmorHurtEvent`: the piece in `slot`, the durability
 /// damage vanilla works out for it (`damage`, `max(1, hit / 4)`) and the damage it
 /// takes (`new_damage`, starts equal; a mod may change it, below 1 for none; the
@@ -436,7 +473,11 @@ impl ItemAttributeModifier {
     }
     /// `modifier` on `attribute`, in a mod-defined slot group. `slot` is
     /// `Any` for such an entry: readers use `named_slot` instead.
-    pub fn named(attribute: Identifier, modifier: AttributeModifier, group: NamedSlotGroup) -> Self {
+    pub fn named(
+        attribute: Identifier,
+        modifier: AttributeModifier,
+        group: NamedSlotGroup,
+    ) -> Self {
         Self {
             attribute,
             modifier,
@@ -901,7 +942,11 @@ mod tests {
     use super::*;
 
     fn modifier(id: &str) -> AttributeModifier {
-        AttributeModifier::new(Identifier::parse(id).unwrap(), 1.0, AttributeOperation::AddValue)
+        AttributeModifier::new(
+            Identifier::parse(id).unwrap(),
+            1.0,
+            AttributeOperation::AddValue,
+        )
     }
 
     #[test]
@@ -929,12 +974,18 @@ mod tests {
         let group = NamedSlotGroup::new("curios:ring").unwrap();
         let mut out = Writer::new();
         out.put(&group);
-        assert_eq!(Reader::decode::<NamedSlotGroup>(out.bytes()).unwrap(), group);
+        assert_eq!(
+            Reader::decode::<NamedSlotGroup>(out.bytes()).unwrap(),
+            group
+        );
 
         for bad in ["a:b:c", "a:", ":b", "Upper"] {
             let mut out = Writer::new();
             out.put_str(bad);
-            assert!(Reader::decode::<NamedSlotGroup>(out.bytes()).is_err(), "{bad:?}");
+            assert!(
+                Reader::decode::<NamedSlotGroup>(out.bytes()).is_err(),
+                "{bad:?}"
+            );
         }
     }
 
@@ -950,15 +1001,29 @@ mod tests {
         assert_eq!(entry.slot, EquipmentSlotGroup::Any);
         assert_eq!(entry.named_slot.as_ref(), Some(&ring));
 
-        list.replace_named(attribute.clone(), modifier("example:charm"), NamedSlotGroup::new("curios:necklace").unwrap());
+        list.replace_named(
+            attribute.clone(),
+            modifier("example:charm"),
+            NamedSlotGroup::new("curios:necklace").unwrap(),
+        );
         assert_eq!(list.len(), 1);
         assert_eq!(
-            list.iter().next().unwrap().named_slot.as_ref().unwrap().as_str(),
+            list.iter()
+                .next()
+                .unwrap()
+                .named_slot
+                .as_ref()
+                .unwrap()
+                .as_str(),
             "curios:necklace"
         );
 
         // A vanilla modifier and a named one can coexist under different ids.
-        assert!(list.add(attribute, modifier("example:belt"), EquipmentSlotGroup::Chest));
+        assert!(list.add(
+            attribute,
+            modifier("example:belt"),
+            EquipmentSlotGroup::Chest
+        ));
         assert_eq!(list.len(), 2);
         assert!(list.iter().any(|e| e.named_slot.is_none()));
         assert!(list.iter().any(|e| e.named_slot.is_some()));

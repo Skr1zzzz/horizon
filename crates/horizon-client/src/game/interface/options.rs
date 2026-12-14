@@ -17,7 +17,7 @@ pub(super) const ACCESSIBILITY_HELP_LINK: &str = "https://aka.ms/MinecraftJavaAc
 
 pub(super) const CONTROL_HELP: &[&str] = &[
     "options-get [KEY...]           options.txt values by key, with their type, range or choices",
-    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON), apply and save it",
+    "options-set KEY VALUE          set an option (enums by name, keys as key.keyboard.w, lists as JSON; pickedShaderPack: a pack file or id; horizon-graphics.txt keys as that file writes them), apply and save it",
 ];
 
 impl Game<'_> {
@@ -57,6 +57,31 @@ impl Game<'_> {
                 }
                 Ok(Some(json!({ "options": options })))
             }
+            // The picked shader pack is horizon-graphics.txt's, not options.txt's: set it through
+            // the Shader Packs screen's path (a file in shaderpacks/, a pack id, or empty for none).
+            "options-set" if words.get(1) == Some(&"pickedShaderPack") => {
+                // From the line, as the value below: a file's name keeps its spaces.
+                let picked = line
+                    .trim_start()
+                    .strip_prefix("options-set")
+                    .and_then(|rest| rest.trim_start().strip_prefix("pickedShaderPack"))
+                    .map_or("", str::trim)
+                    .to_owned();
+                let (key, _) =
+                    horizon_client::shader_pack_list::resolve(&Self::shader_packs_dir(), &picked);
+                let events = self
+                    .ui
+                    .options
+                    .pick_shader_pack(&mut self.settings, key.clone());
+                self.handle_option_events(events)?;
+                self.ui_wait.clicked();
+                Ok(Some(json!({
+                    "ok": true,
+                    "key": "pickedShaderPack",
+                    "option": key,
+                    "file": horizon_client::graphics::FILE,
+                })))
+            }
             "options-set" => {
                 let key = words.get(1).ok_or("options-set KEY VALUE")?;
                 // The value runs to the end of the line (lists, server names).
@@ -67,6 +92,9 @@ impl Game<'_> {
                     .map(str::trim)
                     .filter(|v| !v.is_empty())
                     .ok_or("options-set KEY VALUE: missing the value")?;
+                if !horizon_client::options_file::keys().contains(key) {
+                    return self.set_graphics_option(key, value).map(Some);
+                }
                 let narrator = self.settings.narrator();
                 let reduced = self.settings.reduced_debug_info;
                 self.settings = self.settings.with_option(key, value)?;
@@ -92,6 +120,20 @@ impl Game<'_> {
             }
             _ => Ok(None),
         }
+    }
+    /// `options-set` for a key options.txt doesn't have: Horizon's own graphics settings
+    /// (`horizon-graphics.txt`), routed through the Graphics settings screen's side effects
+    /// (`graphics_ui::set_key`) and `Event::Changed`.
+    fn set_graphics_option(&mut self, key: &str, value: &str) -> Result<Value> {
+        horizon_client::graphics_ui::set_key(&mut self.settings, key, value)?;
+        self.handle_option_events(vec![Event::Changed])?;
+        self.ui_wait.clicked();
+        Ok(json!({
+            "ok": true,
+            "key": key,
+            "option": value,
+            "file": horizon_client::graphics::FILE,
+        }))
     }
     /// This player's `options.txt`: in the game folder, or in `--player-dir` when several
     /// players share one (`logging::set_player_dir`).
@@ -180,6 +222,11 @@ impl Game<'_> {
     }
     pub(super) fn draw_options(&mut self, batch: &mut HudBatch) {
         self.watch_pack_folder();
+        let tuning =
+            (self.title.is_some() && self.options.benchmark.is_none() && !self.options.offscreen)
+                .then(|| super::graphics_tuning::view(&self.settings))
+                .flatten();
+        self.ui.options.set_graphics_benchmark(tuning);
         let context = self.controller_settings_context();
         if self.ui.options.controller_open() {
             self.ui.options.set_controller_context(context);
@@ -377,6 +424,15 @@ impl Game<'_> {
         for e in events {
             match e {
                 Event::ButtonClick => self.audio.play_button_click(),
+                Event::GraphicsBenchmark(action) => {
+                    // The title remains interactive after resource loading hands it off to Game.
+                    if self.title.is_some()
+                        && super::graphics_tuning::action(action, &mut self.settings)
+                    {
+                        self.settings.save(&Self::options_path());
+                        self.apply_settings();
+                    }
+                }
                 Event::DebugEntriesChanged => self.debug_entries.invalidate(),
                 Event::Changed => {
                     self.settings.save(&Self::options_path());
@@ -791,6 +847,11 @@ impl Game<'_> {
             .settings
             .horizon
             .battery_limit(limit, self.title.is_none(), self.focused);
+        let limit = if self.title.is_some() && super::graphics_tuning::running() {
+            limit.min(8)
+        } else {
+            limit
+        };
         // A native mod may only lower it (`native_framerate_limit`).
         let mut hooked = limit;
         self.native_framerate_limit(

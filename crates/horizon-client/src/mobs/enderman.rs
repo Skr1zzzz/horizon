@@ -135,6 +135,7 @@ pub fn teleport_to(
         w,
         Vec3::new(x, y, z),
         Some("minecraft:enderman_does_not_teleport_to"),
+        true,
         events,
     ) {
         return false;
@@ -785,6 +786,7 @@ mod tests {
             vehicle: None,
             mob_drops,
             world_seed: 0,
+            raid_at: false,
         };
         let mut sequences = RandomSequences::default();
         let mut random = horizon_core::random::LegacyRandom::new(0);

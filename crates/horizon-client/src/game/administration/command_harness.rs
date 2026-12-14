@@ -90,13 +90,12 @@ impl Game<'_> {
         let Some(guest) = guest else {
             return Err("command harness: owner is not connected".into());
         };
-        let (conn, dim, back) = (guest.conn, super::Dim::from_id(&guest.dimension), self.dim);
+        let (conn, dim, back) = (guest.conn, super::Dim::from_name(guest.dimension), self.dim);
         self.enter_level(dim)?;
         let swap = self
             .enter_guest_in_dimension(conn, back)
             .ok_or("command harness: owner is already acting")?;
-        let result = f(self);
-        self.leave_guest(swap);
+        let result = self.in_entered_turn(swap, f);
         if let Some(host) = self.lan.as_mut() {
             host.hub.sync_all_effects();
         }
@@ -522,9 +521,7 @@ impl Game<'_> {
                 }
                 "player_loop" => {
                     let ticks = op["n"].as_u64().unwrap_or(1);
-                    let count = |g: &mut Self| {
-                        Ok(g.stats.get("custom", "minecraft:play_time"))
-                    };
+                    let count = |g: &mut Self| Ok(g.stats.get("custom", "minecraft:play_time"));
                     let before = self.harness_owner(count)?;
                     self.chat_capture = Some(Vec::new());
                     for _ in 0..ticks {
@@ -544,6 +541,9 @@ impl Game<'_> {
                 }
                 "player_state" => {
                     let state = self.harness_owner(|g| {
+                        if op["observe"] == "fishing_cast" {
+                            return Ok(json!(g.fishing_cast_settings()));
+                        }
                         let p = g.player.as_ref().ok_or("player state: no actor")?;
                         let mut loaded = Vec::new();
                         let mut done = std::collections::BTreeMap::new();
@@ -799,6 +799,12 @@ impl Game<'_> {
                         Ok(())
                     })?;
                 }
+                "release_item" => {
+                    self.harness_owner(|g| {
+                        g.release_using_item();
+                        Ok(())
+                    })?;
+                }
                 "frame_map_state" => {
                     // Read saved-map association and live decorations, not network delivery.
                     let uuid = u128::from_str_radix(
@@ -921,7 +927,7 @@ impl Game<'_> {
                         let directory = g.world_root.join("data/minecraft/maps");
                         let maps: Vec<_> = op["ids"].as_array().ok_or("map IDs")?.iter().map(|id| {
                             let path = directory.join(format!("{}.dat", id.as_i64().unwrap()));
-                            horizon_client::save::read_dat(&path).map(|root| {
+                            horizon_client::save::read_saved_dat(&path).map(|root| {
                                 let data = root.get("data").unwrap_or(&root);
                                 let number = |key| match data.get(key) {
                                     Some(Tag::Int(v)) => *v, Some(Tag::Byte(v)) => i32::from(*v), _ => 0,
@@ -935,7 +941,8 @@ impl Game<'_> {
                                     "byte_array_length": colors})
                             })
                         }).collect();
-                        let last = horizon_client::save::read_dat(&directory.join("last_id.dat"))
+                        let last =
+                            horizon_client::save::read_saved_dat(&directory.join("last_id.dat"))
                             .and_then(|tag| match tag.get("data").and_then(|d| d.get("map")) {
                                 Some(Tag::Int(v)) => Some(*v), _ => None,
                             });

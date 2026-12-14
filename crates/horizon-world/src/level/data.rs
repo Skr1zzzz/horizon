@@ -11,12 +11,19 @@ use crate::{
     registry::{BlockRegistry, BlockStateId, BlockTableFile},
     worldgen::tags::TagDefinitions,
 };
+pub(crate) use cache::keyed as keyed_snapshots;
 use horizon_core::geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape};
 use serde_json::Value;
-use std::{collections::HashMap, fs, io, path::Path, sync::Arc};
+use std::{
+    collections::{HashMap, HashSet},
+    fs, io,
+    path::{Path, PathBuf},
+    sync::Arc,
+};
 #[path = "data/cache.rs"]
 mod cache;
 pub(super) use cache::set_dir as set_cache_dir;
+pub use cache::shared as snapshots;
 
 /// Per-state flags read from vanilla accessors over an empty level.
 pub mod state_flags {
@@ -205,6 +212,10 @@ pub struct BlockData {
     pub feature: Option<Arc<str>>,
     pub grow_probability: f64,
     pub growth_direction: Direction,
+    /// Declared head/body pair for a custom growing-plant family.
+    pub growing_plant_head: Option<BlockId>,
+    pub growing_plant_body: Option<BlockId>,
+    pub growing_plant_kelp: bool,
     pub schedule_fluid_ticks: bool,
     pub weather: u8,
     pub ignite_odds: i32,
@@ -345,7 +356,6 @@ named_blocks! {
     torchflower = "torchflower",
     pitcher_plant = "pitcher_plant",
     pitcher_crop = "pitcher_crop",
-    moss_block = "moss_block",
     short_grass = "short_grass",
     tall_grass = "tall_grass",
     fern = "fern",
@@ -830,6 +840,57 @@ fn build_with_gameplay<G: GameplayStateSource>(
         bubble_column_can_occupy: fluid_mask("minecraft:bubble_column_can_occupy"),
     };
 
+    // Item tags, read like the fluid ones from the prepared data (nested tag
+    // files included). A root without them (synthetic fixtures) leaves every
+    // tag empty instead of failing the load.
+    let mut item_definitions = TagDefinitions::default();
+    let item_dir = root.join("data/minecraft/tags/item");
+    if item_dir.is_dir() {
+        let mut pending = vec![(item_dir.clone(), PathBuf::new())];
+        while let Some((dir, relative)) = pending.pop() {
+            for entry in fs::read_dir(&dir)? {
+                let path = entry?.path();
+                if path.is_dir() {
+                    let Some(file_name) = path.file_name() else {
+                        continue;
+                    };
+                    let mut nested = relative.clone();
+                    nested.push(file_name);
+                    pending.push((path, nested));
+                    continue;
+                }
+                let Some(stem) = path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                let mut id = relative.clone();
+                id.push(stem);
+                // Join with `/`: identifiers reject the platform separator
+                // (`\` on Windows) that `to_string_lossy` would produce for
+                // nested tags like `enchantable/weapon`.
+                let name = id
+                    .components()
+                    .map(|c| c.as_os_str().to_string_lossy())
+                    .collect::<Vec<_>>()
+                    .join("/");
+                item_definitions
+                    .apply_json(
+                        &format!("minecraft:{name}"),
+                        "vanilla",
+                        &fs::read_to_string(&path)?,
+                    )
+                    .map_err(|e| invalid(e.to_string()))?;
+            }
+        }
+    }
+    let item_built = item_definitions
+        .build(|name, _| Some(name.to_owned()))
+        .map_err(|e| invalid(e.to_string()))?;
+    let item_tags: HashMap<String, HashSet<String>> = item_built
+        .tags
+        .into_iter()
+        .map(|(name, members)| (name, members.into_iter().collect()))
+        .collect();
+
     // Per-state facts.
     let mut facts = Vec::with_capacity(table.state_count());
     for (id, (exported, game)) in states_json.iter().zip(gameplay_states).enumerate() {
@@ -990,9 +1051,14 @@ fn build_with_gameplay<G: GameplayStateSource>(
             })
             .map(|s| interned(&mut strings, s));
         let growth_direction = match field("growthDirection").and_then(Value::as_str) {
-            Some("DOWN") => Direction::Down,
+            Some("DOWN" | "down") => Direction::Down,
             _ => Direction::Up,
         };
+        let growing_plant_head = block_field("growingPlantHead");
+        let growing_plant_body = block_field("growingPlantBody");
+        let growing_plant_kelp = field("growingPlantKelp")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
         let default = table.default_state(block);
         let sound = &gameplay_states[default.0 as usize];
         let sounds = Arc::new(Sounds {
@@ -1025,6 +1091,9 @@ fn build_with_gameplay<G: GameplayStateSource>(
                 .and_then(Value::as_f64)
                 .unwrap_or(0.0),
             growth_direction,
+            growing_plant_head,
+            growing_plant_body,
+            growing_plant_kelp,
             schedule_fluid_ticks: field("scheduleFluidTicks")
                 .and_then(Value::as_bool)
                 .unwrap_or(false),
@@ -1134,6 +1203,7 @@ fn build_with_gameplay<G: GameplayStateSource>(
         fluid_definitions: fluid_state_definitions,
         blocks,
         items,
+        item_tags,
         potted_by_content,
         liquid_blocks,
         dynamic,

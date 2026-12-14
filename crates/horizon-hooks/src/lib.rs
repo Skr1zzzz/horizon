@@ -14,11 +14,15 @@
 //!
 //! The platform registries (docs/layers.md, "Platform registries") have the same shape:
 //! [`settings`] for the settings each crate keeps in its own lines, [`pages`] for its settings
-//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text.
+//! pages, [`hud`] for what it draws on the HUD, [`lang`] for the lang files with its text,
+//! [`input`] for the factory of the game's input source, [`glyphs`] for the provider of its
+//! controller glyphs.
 #![forbid(unsafe_code)]
 
 pub mod actions;
+pub mod glyphs;
 pub mod hud;
+pub mod input;
 pub mod lang;
 pub mod mod_links;
 pub mod pages;
@@ -26,6 +30,7 @@ pub mod perf;
 pub mod players;
 mod registry;
 pub mod settings;
+pub mod title;
 pub mod tunnel;
 
 use registry::Registry;
@@ -118,6 +123,13 @@ pub trait Hooks: Sync {
     /// the engine shows it when any hook says so, and still never in first person, asleep, as a
     /// spectator or while invisible.
     fn own_name_tag(&self) -> bool {
+        false
+    }
+
+    /// Whether this window's own worlds (single-player and hosted LAN) offer `/pregen`, with its
+    /// cheat and permission checks (Horizon's chunk pregeneration). Asked when such a world opens
+    /// and after the player changes a setting; `--pregen` offers it for the whole run anyway.
+    fn pregen_command(&self) -> bool {
         false
     }
 }
@@ -264,6 +276,7 @@ pub mod engine {
         crate::pages::engine::all();
         crate::hud::engine::all();
         crate::lang::all();
+        crate::title::engine::all();
     }
 
     /// [`Hooks::started`].
@@ -389,6 +402,11 @@ pub mod engine {
     /// [`Hooks::own_name_tag`]: whether any hook says so.
     pub fn own_name_tag() -> bool {
         all().iter().any(|hooks| hooks.own_name_tag())
+    }
+
+    /// [`Hooks::pregen_command`]: whether any hook says so.
+    pub fn pregen_command() -> bool {
+        all().iter().any(|hooks| hooks.pregen_command())
     }
 }
 

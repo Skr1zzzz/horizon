@@ -638,6 +638,57 @@ pub enum DragonPhase {
     Hover,
 }
 
+/// A stage of the ender dragon respawn sequence (`DragonRespawnStage`), in vanilla's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DragonRespawnStage {
+    /// The four portal crystals start the sequence (`START`).
+    Start,
+    /// Charging above the podium before rebuilding the pillars (`PREPARING_TO_SUMMON_PILLARS`).
+    PreparingToSummonPillars,
+    /// Rebuilding each obsidian pillar and its crystal (`SUMMONING_PILLARS`).
+    SummoningPillars,
+    /// Final countdown before the new dragon spawns (`SUMMONING_DRAGON`).
+    SummoningDragon,
+    /// The respawn finishes and the new dragon flies (`END`).
+    End,
+}
+
+/// Snapshot of the End's dragon fight (`EnderDragonFight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct DragonFightState {
+    /// Whether the current fight has been won (`EnderDragonFight.dragonKilled`).
+    pub dragon_killed: bool,
+    /// Whether a dragon of this fight was ever killed (`EnderDragonFight.hasPreviouslyKilledDragon`).
+    pub previously_killed: bool,
+    /// The respawn stage running now, or `None` when no respawn is in progress.
+    pub respawn_stage: Option<DragonRespawnStage>,
+    /// The crystals left on the obsidian pillars from the last scan (`EnderDragonFight.getCrystalsAlive`).
+    pub alive_crystals: i32,
+}
+
+impl DragonFightState {
+    /// Construct a snapshot for the game.
+    // hidden: a game-side helper, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(
+        dragon_killed: bool,
+        previously_killed: bool,
+        respawn_stage: Option<DragonRespawnStage>,
+        alive_crystals: i32,
+    ) -> Self {
+        Self {
+            dragon_killed,
+            previously_killed,
+            respawn_stage,
+            alive_crystals,
+        }
+    }
+}
+
 impl DragonPhase {
     const ALL: [Self; 11] = [
         Self::HoldingPattern,
@@ -1406,11 +1457,7 @@ mod apply_effect_tick_tests {
             fn subscribed(&self) -> &'static [Option<crate::HookId>] {
                 &[Some(crate::HookId::ApplyEffectTick)]
             }
-            fn apply_effect_tick(
-                &self,
-                _: &dyn crate::Host,
-                event: &mut ApplyEffectTickEvent<'_>,
-            ) {
+            fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
                 self.calls.fetch_add(1, Ordering::SeqCst);
                 self.saw_present
                     .store(event.has_effect(self.present), Ordering::SeqCst);
@@ -1725,6 +1772,23 @@ impl MoveCause {
         Self::ShulkerBox,
         Self::Shulker,
     ];
+}
+
+/// Which check refused a player's move, for the `player_move_check` hook (Paper's
+/// `PlayerFailMoveEvent.FailReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MoveFail {
+    /// `moved too quickly!`: the move covers more ground than the packet limit allows
+    /// (`ServerGamePacketListenerImpl.handleMovePlayer`, 100 squared blocks a packet, 300 while
+    /// gliding).
+    TooQuickly,
+    /// `moved wrongly!`: the blocks stopped the move short of where the client claims to be.
+    Wrongly,
+    /// The move would put the player's box into a block it did not already touch
+    /// (`isEntityCollidingWithAnythingNew`): the client is sent back to where it was.
+    ClippedIntoBlock,
 }
 
 /// How a declared attribute's modifier lines read on item tooltips: NeoForge's

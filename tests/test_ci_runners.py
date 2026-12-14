@@ -33,6 +33,34 @@ WINDOWS_WASM_JOB = "verify-windows-wasm-cache"
 VERIFY_NEEDS = (*VERIFY_PARTS, WINDOWS_WASM_JOB, "native-clippy")
 # On Windows the bash on PATH is Git's; a bare "bash" there would be WSL's (tests/test_pr_ready.py).
 BASH = shutil.which("bash")
+
+
+def bash_at_least(major: int, minor: int) -> bool:
+    """Whether the bash on PATH is this version or later. `set -u` treats an empty array as unbound before 4.4, and
+    macOS ships 3.2; the plan step expands one."""
+    if not BASH:
+        return False
+    result = subprocess.run([BASH, "-c", 'echo "${BASH_VERSINFO[0]}.${BASH_VERSINFO[1]}"'],
+                            capture_output=True, text=True)
+    try:
+        return tuple(int(part) for part in result.stdout.strip().split(".")) >= (major, minor)
+    except ValueError:
+        return False
+
+
+def gnu_date() -> bool:
+    """Whether the spacing step's `date -u -d` reads its stamps: BSD's (macOS's) date takes no -d, and BusyBox's
+    takes `@0` but not the `YYYY-MM-DDTHH:MM:SSZ` stamps the step reads. Probed in the bash the test runs it under,
+    whose PATH is where the step's `date` comes from."""
+    if not BASH:
+        return False
+    try:
+        return subprocess.run([BASH, "-c", "date -u -d 2000-01-01T00:00:00Z +%s"],
+                              capture_output=True).returncode == 0
+    except OSError:
+        return False
+
+
 # verify's parts: our checks runners only with SELF_HOSTED_CI=all, Blacksmith's otherwise.
 ONLY_WITH_ALL = re.compile(r"^\$\{\{ vars\.SELF_HOSTED_CI == 'all' && fromJSON\('\[\"self-hosted\", \"linux\", "
                            r"\"horizon-checks\"\]'\) \|\| 'blacksmith-\d+vcpu-ubuntu-2404' \}\}$")
@@ -384,6 +412,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertEqual(Path(f"{out}.home").read_text(), "")
             self.assertFalse(marker.exists())
 
+    @unittest.skipUnless(BASH, "needs bash")
     def test_the_plans_key_values_are_checked_before_they_name_anything(self):
         # They come from the tested tree (the plan job): the step's own check, run with good and bad values.
         script = self.step("Cache keys")["run"].split("\nh() {", 1)[0]
@@ -540,6 +569,7 @@ class HostedParityTests(unittest.TestCase):
             self.assertNotIn("concurrency", job, name)
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(bash_at_least(4, 4), "the plan step expands an empty array under set -u: needs bash 4.4")
     def test_a_push_plans_every_harness_and_tests_its_own_commit(self):
         # The plan step's selection, with tools/parity_plan.py replaced by a stub that prints its arguments.
         run = self.step("The harnesses, in shards by probe", self.plan)["run"].split("\npython3 - <<'EOF'", 1)[0]
@@ -687,6 +717,8 @@ class HostedParityTests(unittest.TestCase):
             (folder / ".local/parity-runner/state.json").write_text(json.dumps({"harnesses": records}))
             env = {"PATH": os.environ.get("PATH", ""), "SYSTEMROOT": os.environ.get("SYSTEMROOT", ""),
                    "RUNNER_TEMP": str(folder), "HARNESSES": "food light sculk crafter", "SHARD": "3"}
+            if "TZ" in os.environ:
+                env["TZ"] = os.environ["TZ"]
             subprocess.run([sys.executable, "-c", program], cwd=folder, env=env, check=True)
             written = json.loads((folder / "parity-hosted-logs/results-3.json").read_text())
             self.assertEqual(written, {"food": {"status": "pass", "retried": True},
@@ -719,6 +751,8 @@ class HostedParityTests(unittest.TestCase):
         self.assertEqual(marker["if"], "steps.spacing.outputs.marker == 'true'")
 
     @unittest.skipUnless(BASH, "needs bash")
+    @unittest.skipUnless(gnu_date(), "the spacing step reads stamps with GNU date -d, which BSD's date lacks and "
+                                     "BusyBox's cannot parse")
     def test_a_push_runs_in_full_only_three_hours_after_the_last_full_push(self):
         step = self.step("Whether this run is due", self.workflow["jobs"]["spacing"]["steps"])
         run = step["run"]
@@ -824,7 +858,7 @@ class VerifyGateTests(unittest.TestCase):
         sys.path.insert(0, str(ROOT / "tools/ci/vendor/pyyaml-6.0.3.zip"))
         import yaml
         cls.jobs = yaml.safe_load((WORKFLOWS / "ci.yml").read_text())["jobs"]
-        (cls.gate,) = cls.jobs["verify"]["steps"]
+        (cls.gate,) = [step for step in cls.jobs["verify"]["steps"] if step.get("id") == "verify-parts"]
         (cls.answers,) = [step for step in cls.jobs["verify-scope"]["steps"] if step.get("id") == "answers"]
 
     def bash(self, script, env):
@@ -876,18 +910,20 @@ class VerifyGateTests(unittest.TestCase):
                                                "MOD_API": "${{ steps.rust.outputs.mod_api }}",
                                                "WINDOWS_WASM_CACHE": "${{ steps.rust.outputs.windows_wasm_cache }}"})
 
-    def test_windows_cache_tests_run_natively_only_on_selected_pull_requests(self):
+    def test_windows_cache_and_store_tests_run_natively_only_on_selected_pull_requests(self):
         job = self.jobs[WINDOWS_WASM_JOB]
         self.assertEqual(job["needs"], "verify-scope")
         self.assertEqual(job["if"],
                          "github.event_name == 'pull_request' && needs.verify-scope.outputs.windows_wasm_cache != 'false'")
         self.assertEqual(job["runs-on"], "windows-latest")
         self.assertEqual(job["permissions"], {"contents": "read"})
-        checkout, version, toolchain, test = job["steps"]
+        checkout, version, toolchain, test, store_test = job["steps"]
         self.assertIs(checkout["with"]["persist-credentials"], False)
         self.assertIn("tools/ci/rust-version", version["run"])
         self.assertEqual(toolchain["with"]["toolchain"], "${{ steps.rust.outputs.version }}-x86_64-pc-windows-msvc")
         self.assertEqual(test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-mod-wasm --lib module_cache")
+        self.assertEqual(store_test["env"]["CARGO_PROFILE_TEST_OPT_LEVEL"], "2")
+        self.assertEqual(store_test["run"], "cargo test --locked --target x86_64-pc-windows-msvc -p horizon-chunk-store --features test-support")
 
     def test_verify_requires_the_windows_cache_result_only_on_selected_pull_requests(self):
         for event in ("push", "merge_group", "workflow_dispatch"):
@@ -1051,6 +1087,23 @@ class InstallRustTests(unittest.TestCase):
         self.assertIn("sudo timeout -k 30 300 apt-get update", result.stdout)
         self.assertIn(f"sudo timeout -k 30 300 {install}", result.stdout)
 
+    def test_update_fetches_only_binary_indexes(self):
+        # #20384: translations, AppStream Components, command-not-found and deb-src Sources are not inputs to the
+        # binary install, so the bounded update switches each off; the install invocation itself stays unchanged.
+        result = self.install("libudev-dev")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        lines = result.stdout.splitlines()
+        updates = [line for line in lines if "apt-get update" in line]
+        installs = [line for line in lines if "apt-get install" in line]
+        self.assertTrue(updates, result.stdout)
+        self.assertTrue(installs, result.stdout)
+        for option in ("-o Acquire::Languages=none",
+                       "-o Acquire::IndexTargets::deb::DEP-11::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb::CNF::DefaultEnabled=false",
+                       "-o Acquire::IndexTargets::deb-src::Sources::DefaultEnabled=false"):
+            self.assertTrue(all(option in line for line in updates), updates)
+            self.assertTrue(all(option not in line for line in installs), installs)
+
     def test_a_rustup_failure_still_reaps_apt_and_shows_it(self):
         result = self.install("libudev-dev", FAKE_RUSTUP="3", FAKE_APT_SLEEP="1")
         self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
@@ -1135,7 +1188,7 @@ class TryRunTests(unittest.TestCase):
 
 
 class NativeClippyTests(unittest.TestCase):
-    """native-clippy lints the platform-specific crates on hosted Windows and macOS. It follows verify-lint's Rust
+    """native-clippy lints the platform-specific crates on hosted Windows and Blacksmith macOS. It follows verify-lint's Rust
     answer, and the required verify aggregate judges it like the other parts that may be left out."""
 
     @classmethod
@@ -1154,8 +1207,11 @@ class NativeClippyTests(unittest.TestCase):
         self.assertNotIn("outputs:", workflow["verify"])
         self.assertIn("needs: verify-lint", native)
         self.assertIn("if: needs.verify-lint.outputs.rust != 'false'", native)
-        self.assertEqual(parsed["runs-on"], "${{ matrix.os }}")
-        self.assertEqual(set(parsed["strategy"]["matrix"]["os"]), {"windows-latest", "macos-latest"})
+        self.assertEqual(parsed["runs-on"], "${{ matrix.runner }}")
+        self.assertEqual(parsed["strategy"]["matrix"]["include"], [
+            {"os": "windows-latest", "runner": "windows-latest"},
+            {"os": "macos-15", "runner": "blacksmith-6vcpu-macos-15"},
+        ])
         self.assertIn("contents: read", native)
         self.assertIn("persist-credentials: false", native)
         self.assertNotRegex(native, r":\s*write|secrets\.|self-hosted")

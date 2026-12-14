@@ -26,6 +26,7 @@
 use crate::chunk::block_entity::{BlockEntity, ModContainer, ModEnergyBuffer, ModFluidTanks};
 use crate::fast_hash::{FxHashMap, FxHashSet};
 use horizon_mod_runtime::attachments::{Attachments, observer::AttachmentObserver};
+#[cfg(test)]
 use std::collections::HashMap;
 use std::sync::{
     Arc,
@@ -33,6 +34,7 @@ use std::sync::{
 };
 
 mod carry;
+mod revised;
 pub use carry::Carried;
 
 static NEXT_TOKEN: AtomicU64 = AtomicU64::new(1);
@@ -76,6 +78,20 @@ pub struct BlockEntityLease {
 
 pub type Pos = (i32, i32, i32);
 
+/// How a block entity's ticker stands: a slot in `Level.blockEntityTickers`, one waiting for the
+/// next promotion, or none. A transaction keeps it with a block entity it removes, so an abort
+/// puts the same registration back instead of queueing a new one.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum TickerRegistration {
+    /// Neither made nor pending.
+    #[default]
+    None,
+    /// The slot it ticks in.
+    Live(u32),
+    /// The token of its pending entry.
+    Pending(u32),
+}
+
 /// What a block state's block entity does each tick (`BlockState.getTicker`).
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Ticking {
@@ -91,7 +107,7 @@ pub enum Ticking {
 
 #[derive(Default)]
 pub struct BlockEntities {
-    map: HashMap<Pos, BlockEntity>,
+    map: revised::Revised,
     generations: FxHashMap<Pos, u64>,
     on_load: std::collections::VecDeque<(Pos, u64)>,
     on_load_enabled: bool,
@@ -104,19 +120,33 @@ pub struct BlockEntities {
     retiring: Option<Vec<(Pos, u64, Attachments)>>,
     /// `Level.blockEntityTickers`: positions and the slot each was given.
     tickers: Arc<Vec<(Pos, u32)>>,
-    /// Monotonic insertion order aligned 1:1 with `tickers` so mid-pass wakes resume by
-    /// list order even when `u32` slot IDs wrap.
+    /// The live tickers that already warned their block entity's type is
+    /// invalid for the block state at their position
+    /// (`BoundTickingBlockEntity.loggedInvalidBlockState`, once per ticker
+    /// until a valid tick resets it).
+    invalid_warned: FxHashSet<(Pos, u32)>,
+    /// When each live ticker joined the list
+    /// ([`horizon_core::ticker_seq`], taken when its slot was requested in
+    /// [`Self::add`]), aligned 1:1 with `tickers` so mid-pass wakes resume by
+    /// list order even when `u32` slot IDs wrap, and so a ticker orders
+    /// against moving pistons, whose ids are the same sequence. The Vec
+    /// stays ascending: slots are promoted in request order.
     ticker_orders: Vec<u64>,
-    next_order: u64,
     /// `LevelChunk.tickersInLevel`: the live slot of each ticking position.
     live: FxHashMap<Pos, u32>,
     /// Positions that may need a slot, in the order vanilla would have made
-    /// it (`pendingBlockEntityTickers`), each with a token; decided at the
-    /// next promotion from the block state then.
-    added: Vec<(Pos, u32)>,
+    /// it (`pendingBlockEntityTickers`), each with a token and the ticker
+    /// sequence of its request (kept for the slot promotion makes); decided
+    /// at the next promotion from the block state then.
+    added: Vec<(Pos, u32, u64)>,
     /// The token of each position's pending entry: an entry whose token is
     /// not here any more was cancelled.
     pending: FxHashMap<Pos, u32>,
+    /// The live slots `cancel` freed, still in `tickers` until the next sweep: a removal an
+    /// aborted transaction puts back takes its slot again from here.
+    released: FxHashMap<Pos, u32>,
+    /// The pending tokens `cancel` withdrew, still in `added` until the next promotion.
+    withdrawn: FxHashMap<Pos, u32>,
     next_slot: u32,
     /// Whether a slot was freed since the list was last swept: otherwise
     /// every slot in it is still live, unless its block entity is `out`.
@@ -320,7 +350,7 @@ fn forget_mod(mods: &mut FxHashMap<(i32, i32), FxHashSet<Pos>>, pos: Pos) {
 }
 
 impl std::ops::Deref for BlockEntities {
-    type Target = HashMap<Pos, BlockEntity>;
+    type Target = FxHashMap<Pos, BlockEntity>;
     fn deref(&self) -> &Self::Target {
         &self.map
     }
@@ -528,11 +558,16 @@ impl BlockEntities {
         self.next_slot = n.wrapping_add(1);
         n
     }
-    /// A ticker may be made for `pos` now (`updateBlockEntityTicker`).
+    /// A ticker may be made for `pos` now (`updateBlockEntityTicker`). Its
+    /// join number is taken now, in request order, not at promotion: a
+    /// ticker requested before a moving piston started moving joined
+    /// `Level.blockEntityTickers` before it, though its slot is only made
+    /// at the next promotion.
     fn add(&mut self, pos: Pos) {
         let token = self.next();
+        let joined = horizon_core::ticker_seq::next();
         self.pending.insert(pos, token);
-        self.added.push((pos, token));
+        self.added.push((pos, token, joined));
     }
     fn wake(&mut self, pos: &Pos) {
         if self.asleep.remove(pos) {
@@ -550,8 +585,14 @@ impl BlockEntities {
     /// `removeBlockEntityTicker`: no slot, made or pending.
     fn cancel(&mut self, pos: &Pos) {
         self.wake(pos);
-        self.freed |= self.live.remove(pos).is_some();
-        self.pending.remove(pos);
+        if let Some(slot) = self.live.remove(pos) {
+            self.freed = true;
+            self.released.insert(*pos, slot);
+            self.invalid_warned.remove(&(*pos, slot));
+        }
+        if let Some(token) = self.pending.remove(pos) {
+            self.withdrawn.insert(*pos, token);
+        }
     }
 
     /// Attachment map for a live block entity.
@@ -821,6 +862,11 @@ impl BlockEntities {
     pub fn get(&self, pos: &Pos) -> Option<&BlockEntity> {
         self.map.get(pos)
     }
+    /// What a save of the block entity at `pos` may key its output on: a new
+    /// value after every change, or chance of one (each `&mut` it lends).
+    pub fn revision(&self, pos: &Pos) -> Option<u64> {
+        self.map.revision(pos)
+    }
     pub fn get_mut(&mut self, pos: &Pos) -> Option<&mut BlockEntity> {
         self.wake(pos);
         let entity = self.map.get_mut(pos)?;
@@ -833,6 +879,11 @@ impl BlockEntities {
         self.wake_all();
         self.bump_sign_revision();
         self.map.iter_mut()
+    }
+    /// Every block entity, read-only and without the revision bumps `iter_mut`
+    /// makes: the shared state dump enumerates them without waking anything.
+    pub fn entries(&self) -> impl Iterator<Item = (&Pos, &BlockEntity)> {
+        self.map.iter()
     }
     pub fn values_mut(&mut self) -> impl Iterator<Item = &mut BlockEntity> {
         self.wake_all();
@@ -853,15 +904,20 @@ impl BlockEntities {
         }
     }
     /// `LevelChunk.setBlockEntity` (+ `addAndRegisterBlockEntity`): a new
-    /// block entity may get a slot; one replacing another keeps its slot.
-    /// One of the same type rewrites it in place (a jukebox taking a disc,
-    /// `/data merge block`), where vanilla keeps the object, so its
-    /// attachments stay; any other replacement starts them over.
+    /// block entity may get a slot. One of the same type rewrites it in
+    /// place (a jukebox taking a disc, `/data merge block`), where vanilla
+    /// loads into the existing object (`loadWithComponents`), so its slot,
+    /// generation and attachments stay. A replacement of another type is a
+    /// new instance: the old one is removed (generation and attachments
+    /// retired), and its slot stays only while the block state at `pos`
+    /// ticks, decided at the next promotion as `updateBlockEntityTicker`
+    /// rebinds or drops the ticker.
     pub fn insert(&mut self, pos: Pos, entity: BlockEntity) -> Option<BlockEntity> {
         self.insert_impl(pos, entity, false)
     }
-    /// Attach a different instance, even when its type matches the old instance.
-    /// Payload-only writes use `insert` and retain their identity instead.
+    /// Attach a different instance, even when its type matches the old
+    /// instance: the old one is removed as above. Payload-only writes use
+    /// `insert` and retain their identity instead.
     pub fn replace(&mut self, pos: Pos, entity: BlockEntity) -> Option<BlockEntity> {
         self.insert_impl(pos, entity, true)
     }
@@ -889,6 +945,12 @@ impl BlockEntities {
         self.wake(&pos);
         index_chunk(&mut self.by_chunk, pos);
         let old = self.map.insert(pos, entity);
+        if new_identity && old.is_some() {
+            // `setBlockEntity` removed the old instance: its ticker slot is
+            // decided by the block state at the next promotion, as a loaded
+            // chunk's replacement is (`replaced`).
+            self.replaced.insert(pos);
+        }
         if new_is_sign || matches!(old, Some(BlockEntity::Sign(_))) {
             self.bump_sign_revision();
         }
@@ -927,7 +989,7 @@ impl BlockEntities {
         }
         self.wake(&pos);
         index_chunk(&mut self.by_chunk, pos);
-        let entity = self.map.entry(pos).or_insert_with(make);
+        let entity = self.map.get_or_insert_with(pos, make);
         if absent && matches!(entity, BlockEntity::Mod(_)) {
             if self.on_load_enabled {
                 self.on_load.push_back((pos, self.generations[&pos]));
@@ -975,6 +1037,60 @@ impl BlockEntities {
     /// Drop the held data: every handle to it is stale from now on.
     pub fn release_broken(&mut self) {
         self.broken = None;
+    }
+    /// The ticker registration of the block entity at `pos`.
+    pub fn ticker_registration(&self, pos: &Pos) -> TickerRegistration {
+        if let Some(&slot) = self.live.get(pos) {
+            TickerRegistration::Live(slot)
+        } else if let Some(&token) = self.pending.get(pos) {
+            TickerRegistration::Pending(token)
+        } else {
+            TickerRegistration::None
+        }
+    }
+    /// Puts back a block entity a transaction removed from `pos` as it was: its `generation` and
+    /// its ticker as `ticker` kept it, while that slot or pending entry is still in the lists;
+    /// a new one where it isn't, as `insert` makes. Nothing else is queued: no load notice, as
+    /// the block entity never left for anyone outside the aborted transaction.
+    pub fn restore_removed(
+        &mut self,
+        pos: Pos,
+        entity: BlockEntity,
+        generation: u64,
+        ticker: TickerRegistration,
+    ) {
+        let is_mod = matches!(entity, BlockEntity::Mod(_));
+        let shown = shows_box(&entity);
+        self.replace_taken(pos);
+        self.note_sign_editor(pos, &entity);
+        note_listed(&mut self.listed, pos, Some(&entity));
+        index_chunk(&mut self.by_chunk, pos);
+        self.map.insert(pos, entity);
+        self.generations.insert(pos, generation);
+        match ticker {
+            TickerRegistration::None => {}
+            TickerRegistration::Live(slot) if self.released.get(&pos) == Some(&slot) => {
+                self.released.remove(&pos);
+                self.live.insert(pos, slot);
+                // The slot never left `tickers`; drop the awake cache all the same.
+                self.awake_tickers = None;
+            }
+            TickerRegistration::Pending(token) if self.withdrawn.get(&pos) == Some(&token) => {
+                self.withdrawn.remove(&pos);
+                self.pending.insert(pos, token);
+            }
+            _ => self.add(pos),
+        }
+        if shown {
+            self.boxes.insert(pos);
+        } else {
+            self.boxes.remove(&pos);
+        }
+        if is_mod {
+            self.mods.entry(chunk_of(pos)).or_default().insert(pos);
+        } else {
+            forget_mod(&mut self.mods, pos);
+        }
     }
     /// `LevelChunk.removeBlockEntity`: the block entity and its slot.
     pub fn remove(&mut self, pos: &Pos) -> Option<BlockEntity> {
@@ -1073,7 +1189,17 @@ impl BlockEntities {
     pub fn unload(&mut self, mut gone: impl FnMut(&Pos) -> bool) {
         self.carried.retain(|p, _| !gone(p));
         let asleep = std::mem::take(&mut self.asleep);
-        self.retain_impl(|p, _| !gone(p), false);
+        // A sign that goes moves the sign revision; the kept ones are not
+        // lent out, so they keep theirs.
+        let sign_dropped = self
+            .map
+            .iter()
+            .any(|(p, e)| matches!(e, BlockEntity::Sign(_)) && gone(p));
+        let dropped = self.map.retain_keys(|p| !gone(p));
+        self.forget_dropped(&dropped);
+        if sign_dropped {
+            self.bump_sign_revision();
+        }
         self.retire_taken(gone);
         self.asleep = asleep;
         let map = &self.map;
@@ -1126,6 +1252,25 @@ impl BlockEntities {
         });
         if sign_changed {
             self.bump_sign_revision();
+        }
+    }
+    /// What [`Self::unload`] forgets of the block entities it dropped from the map.
+    fn forget_dropped(&mut self, dropped: &[Pos]) {
+        for p in dropped {
+            retire_attachments(
+                &mut self.attachments,
+                self.attachment_observer.as_ref(),
+                &self.generations,
+                p,
+            );
+            self.generations.remove(p);
+            self.freed |= self.live.remove(p).is_some();
+            self.pending.remove(p);
+            forget_mod(&mut self.mods, *p);
+            self.boxes.remove(p);
+            forget_listed(&mut self.listed, p);
+            unindex_chunk(&mut self.by_chunk, p);
+            self.sign_editors.remove(p);
         }
     }
     /// [`Self::unload`] of the block entities in `chunks`, reading theirs alone ([`Self::by_chunk`])
@@ -1188,6 +1333,8 @@ impl BlockEntities {
         self.live.clear();
         self.added.clear();
         self.pending.clear();
+        self.released.clear();
+        self.withdrawn.clear();
         self.out.clear();
         self.replaced.clear();
         self.carried.clear();
@@ -1264,8 +1411,10 @@ impl BlockEntities {
     /// Returns the slots to tick, in order; check each with `is_live` before
     /// ticking it, as the ticks before it can free it.
     pub fn tickers(&mut self, state: impl Fn(Pos) -> u32) -> Arc<Vec<(Pos, u32)>> {
+        // Every entry `added` held leaves it now, the withdrawn ones with it.
+        self.withdrawn.clear();
         let mut tickers_changed = false;
-        for (pos, token) in std::mem::take(&mut self.added) {
+        for (pos, token, order) in std::mem::take(&mut self.added) {
             if self.pending.get(&pos) != Some(&token) {
                 continue;
             }
@@ -1277,8 +1426,6 @@ impl BlockEntities {
                 continue;
             }
             let slot = self.next();
-            let order = self.next_order;
-            self.next_order += 1;
             self.live.insert(pos, slot);
             Arc::make_mut(&mut self.tickers).push((pos, slot));
             self.ticker_orders.push(order);
@@ -1316,6 +1463,13 @@ impl BlockEntities {
         });
         self.ticker_orders.truncate(write);
         self.awake_tickers = None;
+        // The freed slots left the list with the sweep.
+        self.released.clear();
+        if !self.invalid_warned.is_empty() {
+            let live = &self.live;
+            self.invalid_warned
+                .retain(|(pos, slot)| live.get(pos) == Some(slot));
+        }
         Arc::clone(&self.tickers)
     }
     /// Monotonic counter bumped whenever any sleeping entity wakes (`wake` / `wake_all`).
@@ -1354,6 +1508,17 @@ impl BlockEntities {
     pub fn ticker_slots(&self) -> Arc<Vec<(Pos, u32)>> {
         Arc::clone(&self.tickers)
     }
+    /// When the live ticker `ticker` joined the list, as a
+    /// [`horizon_core::ticker_seq`] number (a moving piston's `id` is one),
+    /// taken when its slot was requested. A scan of the ticker list: for the
+    /// rare pass that must order one ticker against the moving pistons.
+    pub fn ticker_order(&self, ticker: (Pos, u32)) -> Option<u64> {
+        if self.live.get(&ticker.0) != Some(&ticker.1) {
+            return None;
+        }
+        let idx = self.tickers.iter().position(|slot| *slot == ticker)?;
+        self.ticker_orders.get(idx).copied()
+    }
     /// Whether a slot from `tickers` still ticks.
     pub fn is_live(&self, (pos, slot): (Pos, u32)) -> bool {
         self.live.get(&pos) == Some(&slot) && self.map.contains_key(&pos)
@@ -1362,6 +1527,17 @@ impl BlockEntities {
     pub fn forget(&mut self, pos: &Pos) {
         self.cancel(pos);
     }
+    /// `BoundTickingBlockEntity.tick`'s once-only invalid-state warning:
+    /// true only the first time this live ticker is reported invalid (a
+    /// removed or replaced ticker warns afresh under its own slot).
+    pub fn warn_invalid_once(&mut self, ticker: (Pos, u32)) -> bool {
+        self.invalid_warned.insert(ticker)
+    }
+    /// A valid tick resets the warning (`loggedInvalidBlockState = false`),
+    /// so the next invalid state warns again.
+    pub fn clear_invalid_warned(&mut self, ticker: (Pos, u32)) {
+        self.invalid_warned.remove(&ticker);
+    }
 }
 
 #[cfg(test)]
@@ -1369,6 +1545,9 @@ mod attachment_tests;
 
 #[cfg(test)]
 mod lease_tests;
+
+#[cfg(test)]
+mod revision_tests;
 
 #[cfg(test)]
 mod tests {
@@ -1388,6 +1567,108 @@ mod tests {
             .iter()
             .map(|(p, _)| *p)
             .collect()
+    }
+
+    /// `BoundTickingBlockEntity.loggedInvalidBlockState`: one warning per
+    /// live ticker, reset by a valid tick, fresh again for a new slot.
+    #[test]
+    fn an_invalid_state_warns_once_per_ticker() {
+        let mut b = level();
+        let states: HashMap<Pos, u32> = [((1, 64, 1), 1)].into();
+        b.insert((1, 64, 1), hopper());
+        let ticker = b.tickers(|p| states.get(&p).copied().unwrap_or(0))[0];
+        assert!(b.warn_invalid_once(ticker));
+        assert!(!b.warn_invalid_once(ticker));
+        b.clear_invalid_warned(ticker);
+        assert!(b.warn_invalid_once(ticker));
+        b.forget(&(1, 64, 1));
+        assert!(b.warn_invalid_once(ticker), "a freed slot warns afresh");
+    }
+
+    #[test]
+    fn a_restored_removal_keeps_its_ticker_and_queues_nothing() {
+        let mut b = level();
+        b.set_on_load_enabled(true);
+        let states: HashMap<Pos, u32> = [((1, 64, 1), 1), ((2, 64, 1), 1)].into();
+        let ticking = (1, 64, 1);
+        let modded = (2, 64, 1);
+        b.insert(ticking, hopper());
+        b.insert(modded, BlockEntity::Mod(Box::default()));
+        assert_eq!(order(&mut b, &states), vec![ticking, modded]);
+        while b.next_on_load().is_some() {}
+        for _ in 0..50 {
+            for pos in [ticking, modded] {
+                let generation = b.generation(&pos).unwrap();
+                let ticker = b.ticker_registration(&pos);
+                let entity = b.remove(&pos).unwrap();
+                b.restore_removed(pos, entity, generation, ticker);
+                assert_eq!(b.generation(&pos), Some(generation));
+                assert_eq!(b.ticker_registration(&pos), ticker);
+            }
+        }
+        assert!(b.added.is_empty(), "no ticker queued");
+        assert_eq!(b.pending_on_load_len(), 0, "no load notice queued");
+        assert_eq!(
+            order(&mut b, &states),
+            vec![ticking, modded],
+            "the same slots, in order"
+        );
+
+        // One still pending gets its pending entry back, not a second one.
+        let fresh = (3, 64, 1);
+        b.insert(fresh, hopper());
+        let generation = b.generation(&fresh).unwrap();
+        let ticker = b.ticker_registration(&fresh);
+        assert!(matches!(ticker, TickerRegistration::Pending(_)));
+        let entity = b.remove(&fresh).unwrap();
+        b.restore_removed(fresh, entity, generation, ticker);
+        assert_eq!(b.ticker_registration(&fresh), ticker);
+        assert_eq!(b.added.len(), 1);
+        let states: HashMap<Pos, u32> = [(ticking, 1), (modded, 1), (fresh, 1)].into();
+        assert_eq!(order(&mut b, &states), vec![ticking, modded, fresh]);
+
+        // Once its slot is swept, a restored block entity gets a new one at the end.
+        let generation = b.generation(&ticking).unwrap();
+        let ticker = b.ticker_registration(&ticking);
+        let entity = b.remove(&ticking).unwrap();
+        assert_eq!(order(&mut b, &states), vec![modded, fresh]);
+        b.restore_removed(ticking, entity, generation, ticker);
+        assert_eq!(order(&mut b, &states), vec![modded, fresh, ticking]);
+    }
+
+    /// A ticker's join number is taken when its slot is requested, not when
+    /// promotion makes it: a moving piston that starts (taking the next
+    /// number) between two requests orders between them, though both slots
+    /// are only made at the next promotion.
+    #[test]
+    fn ticker_order_is_taken_at_request_not_at_promotion() {
+        let mut b = level();
+        let states: HashMap<Pos, u32> = [((1, 64, 1), 1), ((2, 64, 1), 1)].into();
+        let state = |p: Pos| states.get(&p).copied().unwrap_or(0);
+        b.insert((1, 64, 1), hopper());
+        let piston_between = horizon_core::ticker_seq::next();
+        b.insert((2, 64, 1), hopper());
+        let slot = |b: &BlockEntities, p: Pos| {
+            b.ticker_slots()
+                .iter()
+                .find(|(q, _)| *q == p)
+                .map(|&(_, s)| s)
+                .unwrap()
+        };
+        let _ = b.tickers(state);
+        let first = b.ticker_order(((1, 64, 1), slot(&b, (1, 64, 1)))).unwrap();
+        let second = b.ticker_order(((2, 64, 1), slot(&b, (2, 64, 1)))).unwrap();
+        assert!(first < piston_between && piston_between < second);
+
+        // A removed ticker's order goes with it; a later one joins at the end.
+        let gone = ((1, 64, 1), slot(&b, (1, 64, 1)));
+        b.remove(&(1, 64, 1));
+        assert_eq!(b.ticker_order(gone), None);
+        let _ = b.tickers(state);
+        b.insert((1, 64, 1), hopper());
+        let _ = b.tickers(state);
+        let rejoined = b.ticker_order(((1, 64, 1), slot(&b, (1, 64, 1)))).unwrap();
+        assert!(rejoined > second);
     }
 
     #[test]
@@ -1627,13 +1908,22 @@ mod tests {
         // Set next_slot right before promotion so promoted slot IDs wrap across u32::MAX -> 0 -> 1.
         b.next_slot = u32::MAX;
         let initial = b.awake_tickers(|_| 1);
-        assert_eq!(initial[0], (p0, u32::MAX, 0));
-        assert_eq!(initial[1], (p1, 0, 1));
-        assert_eq!(initial[2], (p2, 1, 2));
+        assert_eq!(initial[0].0, p0);
+        assert_eq!(initial[0].1, u32::MAX);
+        assert_eq!(initial[1].0, p1);
+        assert_eq!(initial[1].1, 0);
+        assert_eq!(initial[2].0, p2);
+        assert_eq!(initial[2].1, 1);
+        // Orders come from the shared `ticker_seq`, so only their relative
+        // order (insertion order, never the wrapped slot ids) is pinned.
+        assert!(initial[0].2 < initial[1].2 && initial[1].2 < initial[2].2);
 
         b.sleep(p2);
         let before_wake = b.awake_tickers(|_| 1);
-        assert_eq!(before_wake.as_slice(), [(p0, u32::MAX, 0), (p1, 0, 1)]);
+        assert_eq!(
+            before_wake.as_slice(),
+            [(p0, u32::MAX, initial[0].2), (p1, 0, initial[1].2)]
+        );
         let prev_order = before_wake[0].2;
 
         // Waking p2 (slot 1 < prev slot u32::MAX) must still resume after p0 via insertion order.
@@ -1824,6 +2114,51 @@ mod tests {
         s.insert(p, 1);
         b.state_changed(p, 2, 1);
         assert_eq!(order(&mut b, &s), [q, p]);
+    }
+
+    /// A new instance (`replace`, or another type by `insert`) removes the old
+    /// one: the slot stays only while the block state ticks, as
+    /// `updateBlockEntityTicker` rebinds or drops the ticker. A same-type
+    /// `insert` loads in place: slot and generation stay.
+    #[test]
+    fn replacement_keeps_its_slot_only_while_the_state_ticks() {
+        let mut b = level();
+        let (p, q, r, w) = ((0, 0, 0), (1, 0, 0), (2, 0, 0), (3, 0, 0));
+        let mut s: HashMap<Pos, u32> = [(p, 1), (q, 1), (r, 1), (w, 1)].into();
+        for pos in [p, q, r, w] {
+            b.insert(pos, hopper());
+        }
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        let slots = |b: &BlockEntities, pos: Pos| {
+            b.ticker_slots()
+                .iter()
+                .find(|(p2, _)| *p2 == pos)
+                .map(|&(_, slot)| slot)
+        };
+        // Replaced by a new instance where the state still ticks: the slot
+        // stays in its place, under a new generation.
+        let (slot_p, generation_p) = (slots(&b, p), b.generation(&p));
+        b.replace(p, hopper());
+        assert_ne!(b.generation(&p), generation_p);
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        assert_eq!(slots(&b, p), slot_p);
+        // A same-type insert rewrites in place: generation and slot stay.
+        let generation_q = b.generation(&q);
+        b.insert(q, hopper());
+        assert_eq!(b.generation(&q), generation_q);
+        assert_eq!(order(&mut b, &s), [p, q, r, w]);
+        // Replaced where the state has no ticker: the slot is freed.
+        s.insert(r, 0);
+        let generation_r = b.generation(&r);
+        b.replace(r, BlockEntity::Chest(vec![None; 27]));
+        assert_ne!(b.generation(&r), generation_r);
+        assert_eq!(order(&mut b, &s), [p, q, w]);
+        assert_eq!(slots(&b, r), None);
+        // Another type by insert is a replacement too.
+        s.insert(w, 0);
+        b.insert(w, BlockEntity::Jukebox(Default::default()));
+        assert_eq!(order(&mut b, &s), [p, q]);
+        assert_eq!(slots(&b, w), None);
     }
 
     #[test]

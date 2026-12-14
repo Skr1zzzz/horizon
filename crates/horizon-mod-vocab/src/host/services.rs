@@ -90,6 +90,18 @@ pub trait ClientSession {
         )
     }
     /// Side: client.
+    /// The connected server's brand as it sent it on `minecraft:brand`
+    /// (`ClientPacketListener.serverBrand`): "vanilla", "Paper", "horizon" and so on, its
+    /// integrated server's in single player. None outside a logged-in client world or before
+    /// the server sends one. Sends nothing.
+    fn client_server_brand(&self) -> Option<String> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_server_brand",
+            "client_server_brand",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
     /// The player list as the Tab overlay draws it: each listed player's drawn name, profile
     /// name, UUID, game mode and latency in drawn order, at most the 80 it draws, with the
     /// header and footer. What this client has been sent; None outside a logged-in client
@@ -109,6 +121,40 @@ pub trait ClientSession {
         crate::world::phase::unprovided(
             "ClientSession::client_waypoints",
             "client_waypoints",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// Side: client.
+    /// The title, subtitle and action bar on screen now. Each is None once its timer has run
+    /// out; the subtitle shows only with a title. What this client has been sent; None outside
+    /// a logged-in client world. Sends nothing.
+    fn client_titles(&self) -> Option<ClientTitles> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_titles",
+            "client_titles",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The boss bars the window shows, in the order the server added them: each bar's name and
+    /// progress (0 to 1, as drawn). What this client has been sent; None outside a logged-in
+    /// client world. Sends nothing.
+    fn client_boss_bars(&self) -> Option<Vec<ClientBossBarEntry>> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_boss_bars",
+            "client_boss_bars",
+            crate::world::phase::LoadAccess::ClientSetup,
+        )
+    }
+    /// Side: client.
+    /// The local player's fishing hook: its position and whether a fish is biting. What
+    /// this client tracks; None outside a logged-in client world or when no hook is out.
+    /// Sends nothing.
+    fn client_fishing_hook(&self) -> Option<ClientFishingHook> {
+        crate::world::phase::unprovided(
+            "ClientSession::client_fishing_hook",
+            "client_fishing_hook",
             crate::world::phase::LoadAccess::ClientSetup,
         )
     }
@@ -191,6 +237,41 @@ pub trait Commands {
         )
     }
     /// Side: server.
+    /// Side: server.
+    /// Keeps the source of the mod command whose `run_mod_command` listener is running, so the
+    /// mod can answer it after the command has returned (`reply_later`): a long job's result, an
+    /// answer that needs a tick or a thread's work. Paper's `CommandSender` object that a plugin
+    /// keeps and writes to from a task. `None` outside a `run_mod_command` listener, and where
+    /// there is no source to answer: the source is kept as the command stood, its silence
+    /// (`execute ... run` under a silenced source) included. One handle may answer many times.
+    fn detach_reply(&mut self) -> Option<CommandReplyHandle> {
+        crate::world::phase::unprovided(
+            "Commands::detach_reply",
+            "detach_reply",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// Answers the source `handle` kept with `line`, as `feedback` would have inside the command,
+    /// by what the source is: the console and its log (a dedicated server's console prints it),
+    /// the player's chat, or a command block's or minecart's last output. A silenced source, a
+    /// command block that is gone or one that does not track output take the line and drop it, as
+    /// vanilla's sources do; so does a player's source while `send_command_feedback` is off.
+    /// Refuses with `CommandReplyRefusal::Unknown` for a handle the game did not give out or
+    /// has let go, `SourceGone` for a player who has left, and `BadText` for text deeper than
+    /// 512 component nodes; nothing is delivered then.
+    fn reply_later(
+        &mut self,
+        handle: CommandReplyHandle,
+        line: Text,
+    ) -> Result<(), CommandReplyRefusal> {
+        crate::world::phase::unprovided(
+            "Commands::reply_later",
+            "reply_later",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
     /// The command `label` names (Paper's `Server.getCommandMap().getCommand(label)`), a leading
     /// slash dropped: a usage a native mod registered (`register_commands`), else vanilla's root
     /// command, an alias resolved to its target (`tp` gives `teleport`, with `aliases` naming
@@ -230,9 +311,10 @@ pub trait Levels {
 /// The messages service, reached through its host.
 pub trait Messages {
     /// Side: server.
-    /// Whether the server's chat filter (`server.toml` `[chat_filter]`)
-    /// lets `text` through: true without a filter, None inside a player's
-    /// hook (where the server is out of reach).
+    /// Whether the server's word list (`server.toml` `[chat_filter]`, on by
+    /// default on a dedicated server) lets `text` through: true without one,
+    /// None inside a player's hook (where the server is out of reach). Horizon
+    /// filters no chat with it: the chat-guard server mod filters chat.
     fn text_allowed(&self, text: &str) -> Option<bool> {
         crate::world::phase::unprovided(
             "Messages::text_allowed",
@@ -304,6 +386,18 @@ pub trait Players {
         crate::world::phase::unprovided(
             "Players::acting_player",
             "acting_player",
+            crate::world::phase::LoadAccess::WorldOnly,
+        )
+    }
+    /// Side: server.
+    /// `IntegratedServer.getSingleplayerProfile`: the profile the integrated
+    /// server launched with (its name, UUID and the account's properties once
+    /// fetched). Available before the owner joins and after they leave.
+    /// `None` on a dedicated server or a client.
+    fn singleplayer_profile(&self) -> Option<GameProfile> {
+        crate::world::phase::unprovided(
+            "Players::singleplayer_profile",
+            "singleplayer_profile",
             crate::world::phase::LoadAccess::WorldOnly,
         )
     }

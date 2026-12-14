@@ -600,6 +600,14 @@ impl Game<'_> {
         self.hold_fullbright();
         if running || !self.clock.still() {
             self.fog.tick_flicker();
+            if let Some(e) = self.camera_eye_position() {
+                // Gui.tick eases the HUD vignette every client tick, including under /tick freeze,
+                // from the camera entity's eye (Hud.updateVignetteBrightness reads
+                // `getCameraEntity()`'s `getEyeY`), so spectating eases from the viewed entity.
+                // HORIZON_STILL holds it with the frozen world, like the fog flicker.
+                let brightness = self.eye_brightness(e);
+                self.screen_fx.tick_vignette(brightness);
+            }
         }
         if running {
             self.texture_ticks += 1;
@@ -664,10 +672,13 @@ impl Game<'_> {
         self.update_animation_inputs();
         let mut laps = horizon_client::spans::laps();
         let eye = self.eye_position();
+        // `block_animate_tick`: collect the picks only when a mod listens;
+        // with no listener this is one check and the loop records nothing.
+        let mut animate_picks = mod_api::__private::listened(mod_api::HookId::BlockAnimateTick)
+            .then(|| Vec::with_capacity(1334));
         if let Some(e) = eye {
-            let brightness = self.eye_brightness(e);
             let inside_portal = self.client_portal_effect();
-            self.screen_fx.tick(brightness, inside_portal);
+            self.screen_fx.tick_portal(inside_portal);
             // LocalPlayer.aiStep: processPortalCooldown after the transition
             // effect (a local world's player counts down in handlePortal).
             if self.remote.is_some() && self.portals.player.cooldown > 0 {
@@ -755,7 +766,13 @@ impl Game<'_> {
             if let Some(registry) = &self.pack.polytone_particles {
                 registry.set_biomes(biomes);
             }
-            animate_tick(self.res.animate(), &mut self.particles, &ctx, block);
+            animate_tick(
+                self.res.animate(),
+                &mut self.particles,
+                &ctx,
+                block,
+                animate_picks.as_mut(),
+            );
             laps.lap("tp_animate");
             // The Horizon Weather option off means no rain visuals or sounds at all.
             if rain > 0.0 && self.settings.horizon.weather {
@@ -848,6 +865,12 @@ impl Game<'_> {
             );
         }
         laps.lap("tp_rain_campfire");
+        // Tell `block_animate_tick` listeners this tick's picks, in pick
+        // order, now the vanilla animate ticks are done and the borrows
+        // they needed are over.
+        if let Some(picks) = animate_picks {
+            self.fire_block_animate_picks(picks);
+        }
     }
 
     /// A server's client's `ParticleEngine.tick`, while the level runs normally: in
