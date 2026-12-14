@@ -62,6 +62,15 @@ pub trait ItemsHost {
     /// overflow the parser.
     #[access(WorldOnly)]
     fn item_from_snbt(&self, snbt: &str) -> Option<ItemStack>;
+    /// Side: both.
+    /// The jukebox song facts (`JukeboxSong`) resolved from `stack`'s effective
+    /// `minecraft:jukebox_playable` component (per-stack override, else item default),
+    /// looked up in the loaded `minecraft:jukebox_song` registry (vanilla, data packs,
+    /// mods, and on a remote client the server's synced registry). Returns `None` when
+    /// the stack has no song, the component was removed (`!minecraft:jukebox_playable`),
+    /// the component is an inline song without a registry id, or the song id is unknown.
+    #[access(WorldOnly)]
+    fn jukebox_song(&self, stack: &ItemStack) -> Option<JukeboxSongInfo>;
 }
 /// The server host's methods of the `items` area, implemented by the game and reached through [`ServerHost`].
 #[horizon_mod_api_macros::host_area]
@@ -402,6 +411,16 @@ pub trait ItemsBackendMut {
         level: LevelRef,
         power: i32,
         pool: &Identifier,
+    ) -> Result<Option<ItemStack>, StackWriteError>;
+    /// Side: server. Wear `stack` through the game's durability logic (enchantments,
+    /// breakage, `ItemPart::damage_item`, and optional responsible player).
+    #[access(WorldOnly)]
+    fn item_stack_hurt_and_break(
+        &mut self,
+        stack: &ItemStack,
+        level: LevelRef,
+        amount: i32,
+        player: Option<PlayerRef>,
     ) -> Result<Option<ItemStack>, StackWriteError>;
     /// Side: server.
     /// Puts up to `amount` of `resource` into slot `slot` of those `at`'s side reaches, as a hopper
