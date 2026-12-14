@@ -4,6 +4,7 @@
 use crate::lang;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::ops::ControlFlow;
 
 /// ChatFormatting colours by legacy code index 0..=15.
 pub const COLORS: [(char, &str, u32); 16] = [
@@ -389,19 +390,21 @@ impl Text {
     pub fn colored(s: impl Into<String>, color: u32) -> Self {
         Self::styled(s, Style::color(color))
     }
-    /// ComponentUtils.copyOnClickText: a green, bracketed clipboard link.
+    /// ComponentUtils.copyOnClickText: a green clipboard link, whose value a
+    /// Shift-click also types into the chat box (`withInsertion`), wrapped in
+    /// `chat.square_brackets` (`ComponentUtils.wrapInSquareBrackets`).
     pub fn copyable(s: impl Into<String>) -> Self {
         let s = s.into();
-        Self::literal("[")
-            .append(Self::styled(
-                s.clone(),
-                Style {
-                    click: Some(ClickEvent::CopyToClipboard(s)),
-                    hover: Some(std::sync::Arc::new(Self::translate("chat.copy.click", &[]))),
-                    ..Style::color(GREEN)
-                },
-            ))
-            .append("]")
+        let link = Self::styled(
+            s.clone(),
+            Style {
+                click: Some(ClickEvent::CopyToClipboard(s.clone())),
+                hover: Some(std::sync::Arc::new(Self::translate("chat.copy.click", &[]))),
+                insertion: Some(s),
+                ..Style::color(GREEN)
+            },
+        );
+        Self::translate("chat.square_brackets", &[link])
     }
     /// LocateCommand's coordinate link: suggest a teleport without executing it.
     /// Structure and POI results preserve the player's current height (`~`).
@@ -851,11 +854,48 @@ impl Text {
             })
             .collect()
     }
+    /// Zero-allocation equivalent of `self.plain() == target`.
+    pub fn eq_plain(&self, mut target: &str) -> bool {
+        for s in &self.rendered.spans {
+            let piece = match &s.style.inline_object {
+                Some(object) if s.text == "\u{fffc}" => object.fallback(),
+                _ => s.text.as_str(),
+            };
+            let Some(rest) = target.strip_prefix(piece) else {
+                return false;
+            };
+            target = rest;
+        }
+        target.is_empty()
+    }
     pub fn is_empty(&self) -> bool {
         self.rendered.spans.iter().all(|s| s.text.is_empty())
     }
     /// Parse legacy formatting codes (`§a`, `§l`, `§r`...) as the font does.
     pub fn legacy(s: &str) -> Self {
+        Self::legacy_codes(s, false)
+    }
+    /// [`Text::legacy`], also reading the hex colour form Bukkit's `ChatColor.of("#rrggbb")`
+    /// writes: `§x` and then six `§` plus hex digit pairs (`§x§f§f§0§0§a§a`). It sets that
+    /// colour and, as a colour code does, clears the decorations. A `§x` not followed by all
+    /// six pairs is dropped like any unknown code. The font itself does not read this form.
+    pub fn legacy_with_hex(s: &str) -> Self {
+        Self::legacy_codes(s, true)
+    }
+    /// The six hex digits `§x` is followed by (`§f§f§0§0§a§a`, each digit behind a `§`), as one
+    /// colour; None unless all six pairs are there.
+    fn legacy_hex_run(rest: std::str::Chars<'_>) -> Option<u32> {
+        let mut rgb = 0u32;
+        let mut it = rest;
+        for _ in 0..6 {
+            if it.next()? != '§' {
+                return None;
+            }
+            rgb = (rgb << 4) | it.next()?.to_digit(16)?;
+        }
+        Some(rgb)
+    }
+    fn legacy_codes(s: &str, hex: bool) -> Self {
         let mut out = Text::default();
         let mut style = Style::default();
         let mut current = String::new();
@@ -877,6 +917,11 @@ impl Text {
             if let Some(c) = COLORS.iter().find(|c| c.0 == code) {
                 // Colour codes reset decorations (Style.applyLegacyFormat).
                 style = Style::color(c.2);
+            } else if let (true, 'x', Some(rgb)) = (hex, code, Self::legacy_hex_run(chars.clone()))
+            {
+                // Six `§d` pairs: twelve characters.
+                chars.nth(11);
+                style = Style::color(rgb);
             } else {
                 match code {
                     'k' => style.obfuscated = Some(true),
@@ -1221,16 +1266,45 @@ pub fn format_translation(template: &str, args: &[Text]) -> Text {
     let text = format_translation_origin(template, args, Origin::Local);
     Text::from_spans(text.rendered.spans)
 }
-pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: Origin) -> Text {
-    let mut out = Text::default();
-    let mut bytes = 0usize;
-    let mut literal = String::new();
+
+/// One part of a translation template as [`format_translation`] reads it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TemplatePiece<'a> {
+    /// Text shown as it is (the first of a `%%`, or a `%` that starts no conversion, included).
+    Literal(&'a str),
+    /// A field filled with the argument at this index (`%0$s` asks for `usize::MAX`, which no
+    /// call has).
+    Argument(usize),
+}
+
+/// How [`walk_template`] ended.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TemplateWalk {
+    /// Every piece was visited.
+    Done,
+    /// The visitor stopped the walk.
+    Stopped,
+    /// The template is one [`format_translation`] shows as written whatever its arguments: a
+    /// conversion other than `%s` or `%%` (`%d`, `%q`), a `%` at the end, `%1$` or `%1$%`.
+    Malformed,
+}
+
+/// TranslatableContents.decomposeTemplate as a walk: hands each piece of `template` to `visit`
+/// in order, as it reaches it, and stops where `visit` breaks or the template turns out
+/// malformed. [`format_translation`] renders with it; the lang checks read templates with it.
+pub(crate) fn walk_template<'a>(
+    template: &'a str,
+    mut visit: impl FnMut(TemplatePiece<'a>) -> ControlFlow<()>,
+) -> TemplateWalk {
+    // Every byte the grammar looks at is ASCII, so byte offsets are char boundaries, and a
+    // non-ASCII character after `%` is "not a conversion" as it is char by char.
+    let bytes = template.as_bytes();
     let mut next = 0usize;
-    let chars: Vec<char> = template.chars().collect();
+    // Where the literal text not yet handed to `visit` starts.
+    let mut start = 0;
     let mut i = 0;
-    while i < chars.len() {
-        if chars[i] != '%' {
-            literal.push(chars[i]);
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
             i += 1;
             continue;
         }
@@ -1238,31 +1312,27 @@ pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: O
         let mut j = i + 1;
         let mut number = None;
         let digits_start = j;
-        while j < chars.len() && chars[j].is_ascii_digit() {
+        while j < bytes.len() && bytes[j].is_ascii_digit() {
             j += 1;
         }
-        if j > digits_start && j < chars.len() && chars[j] == '$' {
-            number = chars[digits_start..j]
-                .iter()
-                .collect::<String>()
-                .parse::<usize>()
-                .ok();
+        if j > digits_start && j < bytes.len() && bytes[j] == b'$' {
+            number = template[digits_start..j].parse::<usize>().ok();
             j += 1;
         } else {
             j = digits_start;
         }
-        let conversion = chars.get(j).copied();
-        match conversion {
-            Some('%') if number.is_none() => {
-                literal.push('%');
+        match bytes.get(j).copied() {
+            // `%%`: the text so far and one percent sign; the second is skipped.
+            Some(b'%') if number.is_none() => {
+                if visit(TemplatePiece::Literal(&template[start..=i])).is_break() {
+                    return TemplateWalk::Stopped;
+                }
+                start = j + 1;
                 i = j + 1;
             }
-            // Not a format specifier at all: the percent sign is literal.
-            Some(c) if !c.is_ascii_alphabetic() && c != '%' => {
-                literal.push('%');
-                i += 1;
-            }
-            Some('s') => {
+            // Not a format specifier at all: the percent sign stays in the literal text.
+            Some(c) if !c.is_ascii_alphabetic() && c != b'%' => i += 1,
+            Some(b's') => {
                 let index = match number {
                     Some(n) => n.wrapping_sub(1),
                     None => {
@@ -1270,50 +1340,72 @@ pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: O
                         next - 1
                     }
                 };
-                let Some(arg) = args.get(index) else {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
-                };
-                bytes = bytes
-                    .saturating_add(literal.len())
-                    .saturating_add(arg.rendered.spans.iter().map(|s| s.text.len()).sum());
-                if out
-                    .rendered
-                    .spans
-                    .len()
-                    .saturating_add(arg.rendered.spans.len())
-                    >= MAX_TRANSLATION_SPANS
-                    || bytes > MAX_TRANSLATION_BYTES
-                {
-                    return Text::from_spans(vec![Span {
-                        text: template.into(),
-                        style: Style::default(),
-                        origin,
-                    }]);
+                if start < i && visit(TemplatePiece::Literal(&template[start..i])).is_break() {
+                    return TemplateWalk::Stopped;
                 }
-                if !literal.is_empty() {
-                    out.rendered.spans.push(Span {
-                        origin,
-                        text: std::mem::take(&mut literal),
-                        style: Style::default(),
-                    });
+                if visit(TemplatePiece::Argument(index)).is_break() {
+                    return TemplateWalk::Stopped;
                 }
-                out.rendered
-                    .spans
-                    .extend(arg.rendered.spans.iter().cloned());
+                start = j + 1;
                 i = j + 1;
             }
-            _ => {
-                return Text::from_spans(vec![Span {
-                    text: template.into(),
-                    style: Style::default(),
-                    origin,
-                }]);
-            }
+            _ => return TemplateWalk::Malformed,
         }
+    }
+    if start < bytes.len() && visit(TemplatePiece::Literal(&template[start..])).is_break() {
+        return TemplateWalk::Stopped;
+    }
+    TemplateWalk::Done
+}
+
+pub(crate) fn format_translation_origin(template: &str, args: &[Text], origin: Origin) -> Text {
+    let mut out = Text::default();
+    let mut bytes = 0usize;
+    let mut literal = String::new();
+    // Stops at the first argument the call lacks or the first that passes a limit, as the
+    // template is read; the walk itself stops at the first malformed specifier.
+    let walk = walk_template(template, |piece| {
+        let index = match piece {
+            TemplatePiece::Literal(text) => {
+                literal.push_str(text);
+                return ControlFlow::Continue(());
+            }
+            TemplatePiece::Argument(index) => index,
+        };
+        let Some(arg) = args.get(index) else {
+            return ControlFlow::Break(());
+        };
+        bytes = bytes
+            .saturating_add(literal.len())
+            .saturating_add(arg.rendered.spans.iter().map(|s| s.text.len()).sum());
+        if out
+            .rendered
+            .spans
+            .len()
+            .saturating_add(arg.rendered.spans.len())
+            >= MAX_TRANSLATION_SPANS
+            || bytes > MAX_TRANSLATION_BYTES
+        {
+            return ControlFlow::Break(());
+        }
+        if !literal.is_empty() {
+            out.rendered.spans.push(Span {
+                origin,
+                text: std::mem::take(&mut literal),
+                style: Style::default(),
+            });
+        }
+        out.rendered
+            .spans
+            .extend(arg.rendered.spans.iter().cloned());
+        ControlFlow::Continue(())
+    });
+    if walk != TemplateWalk::Done {
+        return Text::from_spans(vec![Span {
+            text: template.into(),
+            style: Style::default(),
+            origin,
+        }]);
     }
     if !literal.is_empty() {
         out.rendered.spans.push(Span {
@@ -1808,6 +1900,43 @@ mod tests {
         assert!(started.elapsed() < std::time::Duration::from_secs(5));
     }
     #[test]
+    fn copy_on_click_text_carries_the_value_as_its_insertion() {
+        // ComponentUtils.copyOnClickText: the same text is the click event, the hover
+        // and the style's insertion, which ChatScreen.handleComponentClicked types into
+        // the chat box on a Shift-click.
+        let seed = "-9223372036854775808";
+        for (wrapper, plain) in [
+            ("[%s]", format!("[{seed}]")),
+            ("〈%s〉", format!("〈{seed}〉")),
+        ] {
+            let language = lang::Language::of(
+                lang::DEFAULT,
+                [("chat.square_brackets".to_owned(), wrapper.to_owned())],
+            );
+            let (link, _) = lang::scoped(language, || Text::copyable(seed));
+            // The language's own brackets (ComponentUtils.wrapInSquareBrackets).
+            assert_eq!(link.plain(), plain);
+            let value = link
+                .spans
+                .iter()
+                .find(|span| span.style.click.is_some())
+                .expect("the value is a link");
+            assert_eq!(value.text, seed);
+            assert_eq!(value.style.insertion.as_deref(), Some(seed));
+            assert_eq!(
+                value.style.click,
+                Some(ClickEvent::CopyToClipboard(seed.into()))
+            );
+            // The brackets wrap the link without taking its style.
+            for span in link.spans.iter().filter(|span| span.text != seed) {
+                assert_eq!(span.style.insertion, None);
+            }
+            let component = link.component();
+            assert_eq!(component["translate"], json!("chat.square_brackets"));
+            assert_eq!(component["with"][0]["insertion"], json!(seed));
+        }
+    }
+    #[test]
     fn click_events_serialize_and_inherit_as_one_style_field() {
         for (event, json) in [
             (
@@ -1830,13 +1959,22 @@ mod tests {
             let text = Text::literal("link").with_style(&style);
             assert_eq!(text.component()["click_event"], json);
             assert_eq!(text.rendered.spans[0].style.click, Some(event));
-            let child = Text::copyable("42").with_style(&style);
+            let brackets = lang::Language::of(
+                lang::DEFAULT,
+                [("chat.square_brackets".to_owned(), "[%s]".to_owned())],
+            );
+            let (child, _) = lang::scoped(brackets, || Text::copyable("42").with_style(&style));
             assert_eq!(
-                child.rendered.spans[1].style.click,
-                Some(ClickEvent::CopyToClipboard("42".into()))
+                child
+                    .rendered
+                    .spans
+                    .iter()
+                    .find(|span| span.text == "42")
+                    .map(|span| span.style.click.clone()),
+                Some(Some(ClickEvent::CopyToClipboard("42".into())))
             );
             assert_eq!(
-                child.component()["extra"][0]["click_event"],
+                child.component()["with"][0]["click_event"],
                 json!({"action": "copy_to_clipboard", "value": "42"})
             );
         }
@@ -1867,6 +2005,64 @@ mod tests {
         assert_eq!(format_translation("end %", &a).plain(), "end %");
         let t = format_translation("%s was slain by %s", &a);
         assert_eq!(t.rendered.spans.last().unwrap().style.color, Some(RED));
+    }
+    /// The cases `tools/lang_coverage.py` mirrors this formatter on, so the lang checks there
+    /// cannot drift from the game.
+    #[test]
+    fn formats_the_shared_template_cases() {
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../tests/fixtures/translation_templates.json"
+        );
+        let fixture: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        for case in fixture["cases"].as_array().unwrap() {
+            let template = case["template"].as_str().unwrap();
+            let args: Vec<Text> = case["args"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|arg| Text::literal(arg.as_str().unwrap()))
+                .collect();
+            assert_eq!(
+                format_translation(template, &args).plain(),
+                case["out"].as_str().unwrap(),
+                "{template:?}"
+            );
+            let mut indices = Vec::new();
+            let walk = walk_template(template, |piece| {
+                if let TemplatePiece::Argument(index) = piece {
+                    indices.push(index);
+                }
+                ControlFlow::Continue(())
+            });
+            let fields = (walk == TemplateWalk::Done).then_some(indices);
+            let want: Option<Vec<usize>> = serde_json::from_value(case["fields"].clone()).unwrap();
+            assert_eq!(fields, want, "{template:?}");
+        }
+    }
+    /// The walk hands over each piece as it reaches it and stops where its visitor does, so a
+    /// long template the formatter refuses at its first argument costs one piece, not all of
+    /// them (a server's `fallback` template is any text it likes).
+    #[test]
+    fn the_template_walk_stops_where_its_visitor_does() {
+        let template = "x%s".repeat(20_000);
+        let mut visits = 0;
+        let walk = walk_template(&template, |piece| {
+            visits += 1;
+            match piece {
+                TemplatePiece::Argument(_) => ControlFlow::Break(()),
+                TemplatePiece::Literal(_) => ControlFlow::Continue(()),
+            }
+        });
+        assert_eq!((walk, visits), (TemplateWalk::Stopped, 2));
+        let mut visits = 0;
+        let walk = walk_template("a%%b%s%q%s", |_| {
+            visits += 1;
+            ControlFlow::Continue(())
+        });
+        assert_eq!((walk, visits), (TemplateWalk::Malformed, 3));
+        assert_eq!(format_translation(&template, &[]).plain(), template);
     }
     #[test]
     fn legacy_codes_and_inheritance() {
@@ -1949,5 +2145,31 @@ mod tests {
             ..Style::default()
         });
         assert!(text.spans[0].style.click.is_none());
+    }
+    #[test]
+    fn eq_plain_matches_plain_across_multi_span_and_inline_objects() {
+        let multi = Text::from(json!([{"text":"dead"}, {"text":"mau5","color":"gold"}]));
+        assert!(multi.eq_plain("deadmau5"));
+        assert!(!multi.eq_plain("deadmau"));
+        assert!(!multi.eq_plain("deadmau5!"));
+        assert!(!multi.eq_plain(""));
+
+        let empty = Text::from(json!(""));
+        assert!(empty.eq_plain(""));
+        assert!(!empty.eq_plain("x"));
+
+        let inline = Text::styled(
+            "\u{fffc}",
+            Style {
+                inline_object: Some(InlineObject::Atlas {
+                    atlas: "a".into(),
+                    sprite: "b".into(),
+                    fallback: "deadmau5".into(),
+                }),
+                ..Style::default()
+            },
+        );
+        assert!(inline.eq_plain("deadmau5"));
+        assert!(!inline.eq_plain("\u{fffc}"));
     }
 }

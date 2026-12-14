@@ -2,16 +2,107 @@
 use crate::{
     Result,
     resource_source::{ResourceRoot, ResourceSource},
+    sprite_cache::Decoded,
 };
 use horizon_assets::animation::{AnimationClip, AnimationMetadata};
 #[cfg(test)]
 use std::path::Path;
-use std::{collections::BTreeMap, sync::Arc};
+use std::{
+    collections::BTreeMap,
+    sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    },
+};
+
+#[derive(Clone)]
+enum AnimationFrames {
+    Raw(Arc<Vec<Vec<u8>>>),
+    Packed(Arc<PackedFrames>),
+}
+struct PackedFrames {
+    frame_lens: Vec<usize>,
+    compressed: Vec<u8>,
+    /// Decompressed lazily if [`SpriteAnimation::pixels`] is ever called after
+    /// [`SpriteAnimation::pack`] (for example, on renderer rebuild after device loss).
+    unpacked: std::sync::OnceLock<Vec<Vec<u8>>>,
+}
+impl PackedFrames {
+    fn compress(frames: &[Vec<u8>]) -> Self {
+        let frame_lens: Vec<usize> = frames.iter().map(Vec::len).collect();
+        let total: usize = frame_lens.iter().sum();
+        let mut flat = Vec::with_capacity(total);
+        for frame in frames {
+            flat.extend_from_slice(frame);
+        }
+        let mut compressed = lz4_flex::compress_prepend_size(&flat);
+        compressed.shrink_to_fit();
+        Self {
+            frame_lens,
+            compressed,
+            unpacked: std::sync::OnceLock::new(),
+        }
+    }
+    fn frames(&self) -> &[Vec<u8>] {
+        self.unpacked.get_or_init(|| {
+            let expected: usize = self.frame_lens.iter().sum();
+            let raw = lz4_flex::decompress_size_prepended(&self.compressed)
+                .ok()
+                .filter(|b| b.len() == expected)
+                .unwrap_or_else(|| vec![0; expected]);
+            let mut out = Vec::with_capacity(self.frame_lens.len());
+            let mut offset = 0;
+            for &len in &self.frame_lens {
+                out.push(raw[offset..offset + len].to_vec());
+                offset += len;
+            }
+            out
+        })
+    }
+}
+impl AnimationFrames {
+    fn len(&self) -> usize {
+        match self {
+            Self::Raw(frames) => frames.len(),
+            Self::Packed(packed) => packed.frame_lens.len(),
+        }
+    }
+    fn pixels(&self, frame: usize) -> &[u8] {
+        match self {
+            Self::Raw(frames) => &frames[frame],
+            Self::Packed(packed) => &packed.frames()[frame],
+        }
+    }
+    fn is_packed(&self) -> bool {
+        matches!(self, Self::Packed(_))
+    }
+    fn ram_bytes(&self) -> usize {
+        match self {
+            Self::Raw(frames) => frames.iter().map(Vec::capacity).sum(),
+            Self::Packed(packed) => {
+                let base = packed.compressed.capacity()
+                    + packed.frame_lens.capacity() * std::mem::size_of::<usize>();
+                let unpacked = packed
+                    .unpacked
+                    .get()
+                    .map_or(0, |v| v.iter().map(Vec::capacity).sum());
+                base + unpacked
+            }
+        }
+    }
+    #[cfg(test)]
+    fn raw_arc(&self) -> Option<&Arc<Vec<Vec<u8>>>> {
+        match self {
+            Self::Raw(frames) => Some(frames),
+            Self::Packed(_) => None,
+        }
+    }
+}
 
 #[derive(Clone)]
 pub struct SpriteAnimation {
     pub layer: u32,
-    frames: Arc<Vec<Vec<u8>>>,
+    frames: AnimationFrames,
     clip: Arc<AnimationClip>,
     materials: [Option<Arc<Vec<Vec<u8>>>>; 2],
     /// The frames' width and height when they are not square; `None` for square frames. Frames
@@ -88,22 +179,38 @@ impl SpriteAnimation {
         let [fw, fh] = self
             .shape
             .unwrap_or_else(|| [(source.len() / 4).isqrt() as u32; 2]);
+        if width == 0 || height == 0 || fw == 0 || fh == 0 {
+            return Vec::new();
+        }
+        if fw == fh {
+            if width == fw && height == fh {
+                return source.to_vec();
+            }
+            if width == height {
+                let mut out = Vec::with_capacity(width as usize * height as usize * 4);
+                resample_into(source, fw, width, &mut out);
+                return out;
+            }
+        }
         let side = u64::from(fw.max(fh));
         let pick = |i: u32, extent: u32, along: u32| {
-            u64::from(i) * side / u64::from(extent) * u64::from(along) / side
+            (u64::from(i) * side / u64::from(extent) * u64::from(along) / side) as usize
         };
+        let col_map: smallvec::SmallVec<[usize; 64]> =
+            (0..width).map(|x| pick(x, width, fw)).collect();
+        let fw_usize = fw as usize;
         let mut out = Vec::with_capacity(width as usize * height as usize * 4);
         for y in 0..height {
-            let row = pick(y, height, fh) * u64::from(fw);
-            for x in 0..width {
-                let offset = ((row + pick(x, width, fw)) * 4) as usize;
+            let row = pick(y, height, fh) * fw_usize;
+            for &sx in &col_map {
+                let offset = (row + sx) * 4;
                 out.extend_from_slice(&source[offset..offset + 4]);
             }
         }
         out
     }
     pub fn pixels(&self, frame: usize) -> &[u8] {
-        &self.frames[frame]
+        self.frames.pixels(frame)
     }
     /// A frame as its layer shows it at `side` x `side`: its square of its longer side,
     /// nearest-resampled to `side` (the texels squaring then `resample` picked).
@@ -117,6 +224,27 @@ impl SpriteAnimation {
     pub fn frame_count(&self) -> usize {
         self.frames.len()
     }
+    /// Whether any texel across all frames has alpha > 252 (`> 0.99`, OIT's
+    /// `OIT_FULLY_OPAQUE_ALPHA` threshold).
+    pub fn has_opaque_alpha(&self) -> bool {
+        (0..self.frame_count())
+            .any(|f| self.pixels(f).as_chunks::<4>().0.iter().any(|p| p[3] > 252))
+    }
+    /// Compress CPU frame buffers with LZ4 once the GPU holds the animation frames.
+    /// Subsequent [`Self::pixels`] calls transparently decompress on demand.
+    pub fn pack(&mut self) {
+        if let AnimationFrames::Raw(frames) = &self.frames {
+            self.frames = AnimationFrames::Packed(Arc::new(PackedFrames::compress(frames)));
+        }
+    }
+    /// Whether this animation's CPU frame buffers are LZ4-packed.
+    pub fn is_packed(&self) -> bool {
+        self.frames.is_packed()
+    }
+    /// Heap bytes currently retained by this animation's colour frames.
+    pub fn frame_ram_bytes(&self) -> usize {
+        self.frames.ram_bytes()
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
@@ -128,6 +256,47 @@ struct StillKey {
     flags: [bool; 4],
 }
 
+/// Colour sprite limits, separate from HUD/entity PNGs and the final GPU array budget.
+/// Stock colour sheets top out at 128 KiB RGBA; 32 MiB also admits a 2048² sprite and
+/// long strips of small frames. Only actual texels count here, not a strip's squared side.
+const MAX_SPRITE_RGBA_BYTES: usize = 32 << 20;
+// A 16-bit RGBA source can use twice the bytes of the decoded RGBA8 image.
+const MAX_SPRITE_PNG_BYTES: u64 = 72 << 20;
+/// Allow frame tables and animation sequences as well as RGBA, without letting a
+/// single small-pixel strip allocate unbounded per-frame bookkeeping.
+const MAX_SPRITE_STORAGE_BYTES: usize = 64 << 20;
+/// Bound metadata parsing independently of the decoded pixels.
+const MAX_SPRITE_METADATA_BYTES: u64 = 64 << 10;
+const SPRITE_PNG_SCRATCH_BYTES: usize = 4 << 20;
+const PREFETCH_WORKERS: usize = 8;
+
+struct SpriteMemory {
+    sheet: usize,
+    ready: usize,
+    native: usize,
+}
+impl Default for SpriteMemory {
+    fn default() -> Self {
+        Self {
+            sheet: MAX_SPRITE_RGBA_BYTES,
+            ready: 128 << 20,
+            // Holds ordinary 256x packs as well as smaller packs with many animations.
+            native: 512 << 20,
+        }
+    }
+}
+
+fn native_colour_bytes(
+    frames: usize,
+    animation: Option<&AnimationMetadata>,
+    physical: usize,
+) -> usize {
+    // Each sequence entry is two u32s and a cumulative u64. For a filtered explicit
+    // sequence, allow spare capacity and charge even the entries the clip discards.
+    let entries = animation.map_or(0, |a| a.frames.as_ref().map_or(physical, Vec::len));
+    frames.saturating_add(entries.saturating_mul(32))
+}
+
 #[derive(Default)]
 pub struct Sprites {
     source: ResourceSource,
@@ -137,6 +306,10 @@ pub struct Sprites {
     /// Smallest native layer before array-size resampling.
     pub minimum_size: u32,
     pub pixels: Vec<u8>,
+    /// Native-resolution first frames (square RGBA8, at the layer's native longer side) retained by
+    /// [`Sprites::finish`] for layers whose native side exceeded [`Self::size`]. Empty when every
+    /// texture fits in the chosen array edge.
+    pub oversized_pixels: BTreeMap<u32, Vec<u8>>,
     pub layers: BTreeMap<String, u32>,
     pub animations: Vec<SpriteAnimation>,
     pub opaque: Vec<bool>,
@@ -151,7 +324,7 @@ pub struct Sprites {
     shapes: std::collections::HashMap<u32, [u32; 2]>,
     /// Each layer's LabPBR maps (`_n` normals, `_s` specular) beside its texture: their
     /// frames at their own resolution (square).
-    pbr: Vec<[Option<(u32, Vec<Vec<u8>>)>; 2]>,
+    pbr: Vec<[Option<(u32, Arc<Vec<Vec<u8>>>)>; 2]>,
     /// The layers' normal and specular maps at `pbr_size`, layer after layer, set by
     /// [`Sprites::finish`]: empty when no texture has either.
     pub normals: Vec<u8>,
@@ -168,19 +341,25 @@ pub struct Sprites {
     disk: Option<crate::sprite_cache::SpriteCache>,
     /// Textures [`Sprites::prefetch`] decoded ahead of their insert, by sprite name or
     /// resource path.
-    ready: std::collections::HashMap<String, crate::sprite_cache::Decoded>,
+    ready: std::collections::HashMap<String, Decoded>,
+    ready_bytes: usize,
+    /// Retained colour frames and animation data, independent of the resampled array.
+    native_bytes: usize,
+    /// Per-layer charge currently attributed to `native_bytes` (parallel to `native`).
+    native_charges: Vec<usize>,
+    memory: SpriteMemory,
     /// Textures past [`max_layers`] that the missing texture stands in for
     /// ([`Sprites::plan_within_capacity`]).
     dropped: std::collections::HashSet<String>,
     /// The one missing texture layer those share.
     overflow_layer: Option<u32>,
 }
-/// The most block sprite layers the renderer draws from: its arrays
-/// (`gfx::SPRITE_ARRAYS`) of the layers known before the GPU is (`gfx::sprite_split`,
-/// 2048 unless `HORIZON_SPRITE_SPLIT` asks for fewer). A GPU that holds fewer per array
-/// still refuses more, as before.
+/// The most block sprite layers the renderer draws from: the arrays the opened adapter binds
+/// (`gfx::adapter_sprite_arrays`, eight until one is open) of the layers known before the GPU
+/// is (`gfx::sprite_split`, 2048 unless `HORIZON_SPRITE_SPLIT` asks for fewer). A GPU that
+/// holds fewer layers per array still refuses more, as before.
 pub fn max_layers() -> usize {
-    crate::gfx::SPRITE_ARRAYS as usize * crate::gfx::sprite_split() as usize
+    crate::gfx::adapter_sprite_arrays() as usize * crate::gfx::sprite_split() as usize
 }
 /// Layers [`Sprites::plan_within_capacity`] keeps free for what later loaders add
 /// (connected-texture tiles, run-time sprites).
@@ -193,11 +372,20 @@ pub const DEFAULT_TEXTURE_BUDGET: u64 = 256 << 20;
 /// The budget in bytes the next resource load keeps to (`set_texture_budget`).
 static TEXTURE_BUDGET: std::sync::atomic::AtomicU64 =
     std::sync::atomic::AtomicU64::new(DEFAULT_TEXTURE_BUDGET);
+/// Scales the default texture budget on low-RAM machines when the user leaves
+/// `textureBudgetMiB` at 0 (Auto).
+pub fn default_texture_budget_for_ram(ram_bytes: Option<u64>) -> u64 {
+    match ram_bytes {
+        Some(b) if b <= (4u64 << 30) => 64 << 20,
+        Some(b) if b <= (8u64 << 30) => 128 << 20,
+        _ => DEFAULT_TEXTURE_BUDGET,
+    }
+}
 /// The block textures' budget from the `textureBudgetMiB` setting (0 for the default), for
 /// resources loaded from now on.
 pub fn set_texture_budget(mib: u32) {
     let bytes = match mib {
-        0 => DEFAULT_TEXTURE_BUDGET,
+        0 => default_texture_budget_for_ram(horizon_system::ram_bytes()),
         mib => u64::from(mib) << 20,
     };
     TEXTURE_BUDGET.store(bytes, std::sync::atomic::Ordering::Relaxed);
@@ -214,14 +402,50 @@ pub fn set_labpbr_maps(on: bool) {
 pub fn labpbr_maps() -> bool {
     LABPBR_MAPS.load(std::sync::atomic::Ordering::Relaxed)
 }
+/// The LabPBR maps' budget in bytes from the `pbrBudgetMiB` setting (0 follows the block
+/// textures' budget), for resources loaded from now on.
+static PBR_BUDGET: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The LabPBR maps' budget from the `pbrBudgetMiB` setting, so a pack's colours and its maps
+/// can be sized apart; 0 gives the maps their share of the block textures' budget again.
+pub fn set_pbr_budget(mib: u32) {
+    PBR_BUDGET.store(u64::from(mib) << 20, std::sync::atomic::Ordering::Relaxed);
+}
 /// Budget for either complete normal or specular image set: a quarter of the block textures'
 /// budget, so raising `textureBudgetMiB` sharpens a pack's LabPBR maps along with its colours.
 fn map_bytes(texture_budget: u64) -> u64 {
     texture_budget / 4
 }
-/// [`map_bytes`] for the budget the next resource load keeps to.
+/// The budget the next resource load keeps a map set to: `pbrBudgetMiB` when set, else
+/// [`map_bytes`] of the block textures' budget.
 fn max_map_bytes() -> u64 {
-    map_bytes(TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed))
+    map_budget(
+        TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+        PBR_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+    )
+}
+/// The side a sheet's LabPBR maps are laid out at, from its largest map and its colours' side,
+/// for given budgets in bytes (`pbr_budget` 0 for unset). An explicit `pbrBudgetMiB` may keep
+/// maps sharper than the colours; without it the maps never exceed them.
+fn pbr_side(
+    largest_map: u32,
+    colour_side: u32,
+    layers: u64,
+    texture_budget: u64,
+    pbr_budget: u64,
+) -> u32 {
+    let cap = if pbr_budget == 0 {
+        largest_map.min(colour_side)
+    } else {
+        largest_map
+    };
+    side_within(cap, layers, map_budget(texture_budget, pbr_budget))
+}
+/// [`max_map_bytes`] for given budgets: `pbr_budget` in bytes, 0 for unset.
+fn map_budget(texture_budget: u64, pbr_budget: u64) -> u64 {
+    match pbr_budget {
+        0 => map_bytes(texture_budget),
+        bytes => bytes,
+    }
 }
 /// Fewer layers than any game has (vanilla's are about 1300): what a map is kept at while
 /// loading assumes at least these many share the array.
@@ -233,10 +457,20 @@ pub const NO_SPECULAR: [u8; 4] = [0, 0, 0, 0];
 /// The largest power-of-two side from `start` down (at least `SPRITE_SIZE`, at most a full
 /// atlas side, whatever the budget) at which `layers` square RGBA layers take at most `bytes`.
 fn side_within(start: u32, layers: u64, bytes: u64) -> u32 {
+    side_within_scaled(start, layers, bytes, false)
+}
+/// Same as [`side_within`], but accounts for the ~33% extra memory of a full mipmap chain.
+fn side_within_mipped(start: u32, layers: u64, bytes: u64) -> u32 {
+    side_within_scaled(start, layers, bytes, true)
+}
+fn side_within_scaled(start: u32, layers: u64, bytes: u64, mipped: bool) -> u32 {
     let mut size = start
         .clamp(SPRITE_SIZE, crate::hud::MAX_ATLAS_SIZE)
         .next_power_of_two();
-    let take = |size: u32| u128::from(layers) * u128::from(size).pow(2) * 4;
+    let take = |size: u32| {
+        let mip0 = u128::from(layers) * u128::from(size).pow(2) * 4;
+        if mipped { mip0 * 4 / 3 } else { mip0 }
+    };
     while size > SPRITE_SIZE && take(size) > u128::from(bytes) {
         size /= 2;
     }
@@ -261,6 +495,13 @@ fn hash_square(frame: &[u8], [w, h]: [u32; 2], hasher: &mut impl std::hash::Hash
     }
     hasher.write_u8(0);
     hasher.write_u64(side);
+    if w == h {
+        let row_bytes = w as usize * 4;
+        for r in 0..w as usize {
+            hasher.write(&frame[r * row_bytes..(r + 1) * row_bytes]);
+        }
+        return;
+    }
     let mut row = Vec::with_capacity(side as usize * 4);
     for r in 0..side {
         let source_row = (r * u64::from(h) / side) as usize * w as usize;
@@ -272,45 +513,129 @@ fn hash_square(frame: &[u8], [w, h]: [u32; 2], hasher: &mut impl std::hash::Hash
         hasher.write(&row);
     }
 }
+/// Stream the `size` x `size` layer of the `w` x `h` region at `x, y` of RGBA `pixels` (`stride`
+/// pixels wide) directly into `out`.
+fn region_layer_into(
+    pixels: &[u8],
+    stride: u32,
+    [x, y, w, h]: [u32; 4],
+    size: u32,
+    out: &mut Vec<u8>,
+) {
+    if size == 0 || w == 0 || h == 0 {
+        return;
+    }
+    if w == h {
+        if x == 0 && y == 0 && stride == w {
+            let frame_bytes = w as usize * h as usize * 4;
+            resample_into(&pixels[..frame_bytes], w, size, out);
+            return;
+        }
+        if w == size {
+            let row_bytes = w as usize * 4;
+            let stride_bytes = stride as usize * 4;
+            let x_bytes = x as usize * 4;
+            for row in 0..h as usize {
+                let start = (y as usize + row) * stride_bytes + x_bytes;
+                out.extend_from_slice(&pixels[start..start + row_bytes]);
+            }
+            return;
+        }
+    }
+    let side = u64::from(w.max(h));
+    let pick = |i: u32, extent: u32| {
+        (u64::from(i) * side / u64::from(size) * u64::from(extent) / side) as usize
+    };
+    let col_map: smallvec::SmallVec<[usize; 64]> = (0..size)
+        .map(|column| x as usize + pick(column, w))
+        .collect();
+    let stride_usize = stride as usize;
+    for row in 0..size {
+        let row_base = (y as usize + pick(row, h)) * stride_usize;
+        for &col in &col_map {
+            let at = (row_base + col) * 4;
+            out.extend_from_slice(&pixels[at..at + 4]);
+        }
+    }
+}
 /// The `size` x `size` layer of the `w` x `h` region at `x, y` of RGBA `pixels`, `stride` pixels
 /// wide. Its texels are those of the region nearest-resampled to a square of its longer side and
 /// that square nearest-resampled to `size` (`resample`), picked in one pass, so the square of
 /// the longer side is never made.
 fn region_layer(pixels: &[u8], stride: u32, [x, y, w, h]: [u32; 4], size: u32) -> Vec<u8> {
-    let side = u64::from(w.max(h));
-    let pick = |i: u32, extent: u32| {
-        (u64::from(i) * side / u64::from(size) * u64::from(extent) / side) as usize
-    };
-    let mut out = Vec::with_capacity(size as usize * size as usize * 4);
-    for row in 0..size {
-        let source_row = y as usize + pick(row, h);
-        for column in 0..size {
-            let at = (source_row * stride as usize + x as usize + pick(column, w)) * 4;
-            out.extend_from_slice(&pixels[at..at + 4]);
-        }
+    if w == h && w == size && x == 0 && y == 0 && stride == w {
+        return pixels[..w as usize * h as usize * 4].to_vec();
     }
+    let mut out = Vec::with_capacity(size as usize * size as usize * 4);
+    region_layer_into(pixels, stride, [x, y, w, h], size, &mut out);
     out
 }
 /// Reduce data maps by selecting whole texels: material IDs and sentinel bytes cannot be averaged.
+#[allow(dead_code)]
 fn shrink_map(frame: Vec<u8>, side: u32, max: u32) -> (u32, Vec<u8>) {
     if side <= max || !side.is_power_of_two() || !max.is_power_of_two() {
         return (side, frame);
     }
     (max, resample(&frame, side, max))
 }
+/// Nearest-resample a square RGBA frame directly into `out`.
+fn resample_into(frame: &[u8], from: u32, to: u32, out: &mut Vec<u8>) {
+    if from == to {
+        out.extend_from_slice(frame);
+        return;
+    }
+    if from == 0 || to == 0 {
+        return;
+    }
+    let from_usize = from as usize;
+    let to_usize = to as usize;
+    if to > from && to.is_multiple_of(from) {
+        let scale = to_usize / from_usize;
+        let row_bytes = to_usize * 4;
+        for src_row in 0..from_usize {
+            let row_start = out.len();
+            let base = src_row * from_usize * 4;
+            for src_col in 0..from_usize {
+                let px = &frame[base + src_col * 4..base + src_col * 4 + 4];
+                for _ in 0..scale {
+                    out.extend_from_slice(px);
+                }
+            }
+            for _ in 1..scale {
+                out.extend_from_within(row_start..row_start + row_bytes);
+            }
+        }
+        return;
+    }
+    if from > to && from.is_multiple_of(to) {
+        let step = from_usize / to_usize;
+        for row in 0..to_usize {
+            let row_base = row * step * from_usize;
+            for column in 0..to_usize {
+                let offset = (row_base + column * step) * 4;
+                out.extend_from_slice(&frame[offset..offset + 4]);
+            }
+        }
+        return;
+    }
+    let col_map: smallvec::SmallVec<[usize; 64]> = (0..to)
+        .map(|column| (u64::from(column) * u64::from(from) / u64::from(to)) as usize)
+        .collect();
+    for row in 0..to {
+        let row_base = (u64::from(row) * u64::from(from) / u64::from(to)) as usize * from_usize;
+        for &src_col in &col_map {
+            let offset = (row_base + src_col) * 4;
+            out.extend_from_slice(&frame[offset..offset + 4]);
+        }
+    }
+}
 /// Nearest-resample a square RGBA frame to another square size.
 pub(crate) fn resample(frame: &[u8], from: u32, to: u32) -> Vec<u8> {
     if from == to {
         return frame.to_vec();
     }
-    let mut out = Vec::with_capacity((to * to * 4) as usize);
-    for row in 0..to {
-        let source_row = row * from / to;
-        for column in 0..to {
-            let offset = ((source_row * from + column * from / to) * 4) as usize;
-            out.extend_from_slice(&frame[offset..offset + 4]);
-        }
-    }
+    let mut out = Vec::with_capacity(to as usize * to as usize * 4);
+    resample_into(frame, from, to, &mut out);
     out
 }
 impl Sprites {
@@ -396,13 +721,17 @@ impl Sprites {
         self.lay_out(false);
     }
     fn lay_out(&mut self, pixels: bool) {
+        let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        self.lay_out_with_budget(pixels, budget);
+    }
+    fn lay_out_with_budget(&mut self, pixels: bool, budget: u64) {
         // Prefetched textures nothing inserted.
         self.ready = Default::default();
+        self.ready_bytes = 0;
         let layers = self.native.len().max(1) as u64;
         let largest = self.native.iter().map(|n| n.0).max().unwrap_or(SPRITE_SIZE);
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
-        let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
-        let size = side_within(largest, layers, budget);
+        let size = side_within_mipped(largest, layers, budget);
         if pixels {
             log::info!(
                 "Horizon: block sprites: {layers} layers at {size} px (largest {largest} px, budget {} MiB)",
@@ -411,28 +740,46 @@ impl Sprites {
         }
         if !pixels {
             self.pixels = Vec::new();
+            self.oversized_pixels.clear();
             self.animations = Vec::new();
             self.pbr = Vec::new();
             self.size = size;
             return;
         }
+        let layer_count = self.native.len();
+        let layer_bytes = size as usize * size as usize * 4;
         self.pixels.clear();
-        // Only the frame each layer shows first is made at the layers' size. Animations keep
-        // their frames as decoded (shared, not copied); the animator makes them at its own edge
-        // and charges what it builds first (`gfx::animate`).
+        self.pixels.reserve_exact(layer_count * layer_bytes);
+        self.oversized_pixels.clear();
+        // Only the frame each layer shows first is made at the layers' size, streamed directly
+        // into `self.pixels` without intermediate per-layer allocations. Layers whose native edge
+        // exceeds the chosen array edge keep their native first frame in `self.oversized_pixels`
+        // for CPU pixel readback (`block_sprites::sprite_pixels`). Animations keep their frames as
+        // decoded (shared, not copied); the animator makes them at its own edge and charges what
+        // it builds first (`gfx::animate`).
         for (layer, (from, frames, initial)) in self.native.iter().enumerate() {
             let frame = &frames[*initial];
             match self.shapes.get(&(layer as u32)) {
-                Some(&[w, h]) => self
-                    .pixels
-                    .extend(region_layer(frame, w, [0, 0, w, h], size)),
+                Some(&[w, h]) => {
+                    region_layer_into(frame, w, [0, 0, w, h], size, &mut self.pixels);
+                    if *from > size {
+                        let mut native = Vec::with_capacity(*from as usize * *from as usize * 4);
+                        region_layer_into(frame, w, [0, 0, w, h], *from, &mut native);
+                        self.oversized_pixels.insert(layer as u32, native);
+                    }
+                }
                 None if *from == size => self.pixels.extend_from_slice(frame),
-                None => self.pixels.extend(resample(frame, *from, size)),
+                None => {
+                    resample_into(frame, *from, size, &mut self.pixels);
+                    if *from > size {
+                        self.oversized_pixels.insert(layer as u32, frame.clone());
+                    }
+                }
             }
         }
         for animation in &mut self.animations {
             let layer = animation.layer;
-            animation.frames = Arc::clone(&self.native[layer as usize].1);
+            animation.frames = AnimationFrames::Raw(Arc::clone(&self.native[layer as usize].1));
             animation.shape = self.shapes.get(&layer).copied();
         }
         self.size = size;
@@ -440,36 +787,56 @@ impl Sprites {
         self.specular.clear();
         let largest_map = self.pbr.iter().flatten().flatten().map(|m| m.0).max();
         self.pbr_size = largest_map.map_or(SPRITE_SIZE, |l| {
-            side_within(l.min(size), layers, max_map_bytes())
+            pbr_side(
+                l,
+                size,
+                layers,
+                TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+                PBR_BUDGET.load(std::sync::atomic::Ordering::Relaxed),
+            )
         });
         if largest_map.is_some() {
             let pbr_size = self.pbr_size;
             log::info!("Horizon: LabPBR maps at {pbr_size} px, {layers} layers");
-            // Only each layer's initial frame is made at the shared size here. Animations keep
-            // the companion frames as stored; the material animator resamples the one frame it
-            // shows from its own side (`gfx::material_animate`), as it does for colour frames.
-            let mut stored = Vec::with_capacity(self.pbr.len());
-            for (layer, maps) in std::mem::take(&mut self.pbr).into_iter().enumerate() {
-                let mut kept: [Option<Arc<Vec<Vec<u8>>>>; 2] = [None, None];
-                for ((map, kept), (out, none)) in maps.into_iter().zip(&mut kept).zip([
+            // Only each layer's initial frame is made at the shared size here, streamed directly
+            // into pre-reserved buffers. Animations share the companion frames as stored without
+            // moving `self.pbr` out, so repeated layouts keep every map aligned with its layer.
+            let map_layer_bytes = pbr_size as usize * pbr_size as usize * 4;
+            self.normals.reserve_exact(self.pbr.len() * map_layer_bytes);
+            self.specular
+                .reserve_exact(self.pbr.len() * map_layer_bytes);
+            for (layer, maps) in self.pbr.iter().enumerate() {
+                for (map, (out, none)) in maps.iter().zip([
                     (&mut self.normals, FLAT_NORMAL),
                     (&mut self.specular, NO_SPECULAR),
                 ]) {
                     match map {
                         Some((from, frames)) => {
                             let initial = self.native[layer].2 % frames.len();
-                            let (from, pixels) =
-                                shrink_map(frames[initial].clone(), from, pbr_size);
-                            out.extend(resample(&pixels, from, pbr_size));
-                            *kept = Some(Arc::new(frames));
+                            resample_into(&frames[initial], *from, pbr_size, out);
                         }
-                        None => out.extend(none.repeat((pbr_size * pbr_size) as usize)),
+                        None => {
+                            let start = out.len();
+                            out.resize(start + map_layer_bytes, 0);
+                            if none != [0, 0, 0, 0] {
+                                for px in out[start..].as_chunks_mut::<4>().0 {
+                                    *px = none;
+                                }
+                            }
+                        }
                     }
                 }
-                stored.push(kept);
             }
             for animation in &mut self.animations {
-                animation.materials = stored[animation.layer as usize].clone();
+                if let Some(maps) = self.pbr.get(animation.layer as usize) {
+                    animation.materials = maps
+                        .each_ref()
+                        .map(|map| map.as_ref().map(|(_, frames)| Arc::clone(frames)));
+                }
+            }
+        } else {
+            for animation in &mut self.animations {
+                animation.materials = [None, None];
             }
         }
     }
@@ -562,6 +929,7 @@ impl Sprites {
         self.translucent.push(false);
         self.mips.push(crate::mipmap::Settings::default());
         self.native.push((SPRITE_SIZE, Arc::new(vec![frame]), 0));
+        self.native_charges.push(0);
         Ok(layer)
     }
     /// Whether one more layer would pass [`max_layers`] (keeping room for the shared missing
@@ -575,6 +943,19 @@ impl Sprites {
     /// in reverse name order, until the rest fit; the missing texture stands in for them.
     /// Vanilla's textures are never given up. A pack that fits is left as it is.
     pub fn plan_within_capacity<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        let names: Vec<&str> = names.into_iter().collect();
+        // Only textures this would newly insert count against the arrays known so far: a
+        // name repeated by several models, or already planned, takes no new layer.
+        let new: std::collections::BTreeSet<&str> = names
+            .iter()
+            .copied()
+            .filter(|n| !self.layers.contains_key(*n) && !self.dropped.contains(*n))
+            .collect();
+        // Past the arrays known so far, the boot renderer opening beside this load may report
+        // an adapter that binds more (#21509): wait for it rather than give textures up.
+        if self.native.len() + new.len() > max_layers().saturating_sub(LATE_LAYERS) {
+            crate::gfx::await_adapter();
+        }
         self.plan_within(names, max_layers().saturating_sub(LATE_LAYERS));
     }
     fn plan_within<'a>(&mut self, names: impl IntoIterator<Item = &'a str>, capacity: usize) {
@@ -633,13 +1014,14 @@ impl Sprites {
         self.overflow_layer = Some(layer);
         layer
     }
-    /// Decode on every thread the textures about to be inserted: sprite names, or resource
-    /// paths outside `textures/` (as [`Sprites::insert_file`] takes them). A loader that adds
-    /// many (the block models, an OptiFine pack's tiles) calls this first and then inserts
-    /// them in its own order, so the layers are the same as without it. What is already a
-    /// layer or in the disk cache is skipped; what fails to decode is left for the insert,
-    /// which reports it.
+    /// Decode the textures about to be inserted: sprite names, or resource paths outside
+    /// `textures/` (as [`Sprites::insert_file`] takes them). Nothing takes a layer until insert,
+    /// so callers still set their order. Cache hits are skipped; a failed or deferred prefetch
+    /// follows the usual on-demand insert path.
     pub fn prefetch<'a>(&mut self, names: impl IntoIterator<Item = &'a str>) {
+        if self.ready_bytes >= self.memory.ready {
+            return;
+        }
         let names: Vec<&str> = names
             .into_iter()
             .filter(|name| {
@@ -651,48 +1033,74 @@ impl Sprites {
             .collect::<std::collections::BTreeSet<_>>()
             .into_iter()
             .collect();
-        let decoded = crate::par::par_map(&names, |name| {
-            if name.contains(':') {
-                Self::decode(&self.source, name).ok()
-            } else {
-                Self::decode_file(&self.source, name, name).ok()
+        // Each lane holds one encoded input at a time, using the resource source's
+        // existing read limits. Decoded working buffers have their own shared budget.
+        let workers = PREFETCH_WORKERS
+            .min(horizon_threads::worker_count())
+            .min(names.len());
+        let next = AtomicUsize::new(0);
+        let used = AtomicUsize::new(self.ready_bytes);
+        let decoded = crate::par::par_map(&[(); PREFETCH_WORKERS][..workers], |_| {
+            let mut ready = Vec::new();
+            while used.load(Ordering::Relaxed) < self.memory.ready {
+                let Some(&name) = names.get(next.fetch_add(1, Ordering::Relaxed)) else {
+                    break;
+                };
+                let mut reserved = 0;
+                let decoded =
+                    Self::decode(&self.source, name, None, self.memory.sheet, |_, peak, _| {
+                        if used
+                            .try_update(Ordering::Relaxed, Ordering::Relaxed, |bytes| {
+                                bytes.checked_add(peak).filter(|&n| n <= self.memory.ready)
+                            })
+                            .is_ok()
+                        {
+                            reserved = peak;
+                            true
+                        } else {
+                            false
+                        }
+                    });
+                match decoded {
+                    Ok(decoded) => {
+                        let retained = Decoded::named_bytes(name) + decoded.heap_bytes();
+                        used.fetch_sub(reserved - retained, Ordering::Relaxed);
+                        ready.push((name, decoded));
+                    }
+                    Err(_) => {
+                        used.fetch_sub(reserved, Ordering::Relaxed);
+                    }
+                }
             }
+            ready
         });
-        for (name, decoded) in names.into_iter().zip(decoded) {
-            if let Some(decoded) = decoded {
-                self.ready.insert(name.to_owned(), decoded);
-            }
-        }
+        self.ready_bytes = used.into_inner();
+        self.ready.extend(
+            decoded
+                .into_iter()
+                .flatten()
+                .map(|(name, decoded)| (name.to_owned(), decoded)),
+        );
+    }
+    fn take_ready(&mut self, name: &str) -> Option<Decoded> {
+        let decoded = self.ready.remove(name)?;
+        self.ready_bytes -= Decoded::named_bytes(name) + decoded.heap_bytes();
+        Some(decoded)
     }
     fn load(&mut self, name: &str, png: Option<&[u8]>) -> Result<u32> {
         // Custom Item Textures' files are outside `textures/`, which the disk cache's
         // fingerprint covers: like `insert_file`'s, they skip it.
-        let cit = name.starts_with("horizon_cit:") || !name.contains(':');
-        let disk = self.disk.as_mut().filter(|_| !cit);
-        let cached = disk.as_ref().and_then(|d| d.get(name)).cloned();
-        let decoded = match cached {
-            Some(decoded) => decoded,
-            None => {
-                let decoded = match self.ready.remove(name) {
-                    Some(decoded) => decoded,
-                    None => match png {
-                        Some(bytes) => {
-                            let path = if name.contains(':') {
-                                crate::atlas_sources::texture_resource(name, "textures")
-                            } else {
-                                name.to_owned()
-                            };
-                            Self::decode_file_data(&self.source, &path, name, Some(bytes))?
-                        }
-                        None => Self::decode(&self.source, name)?,
-                    },
-                };
-                if let Some(disk) = disk {
-                    disk.insert(name, decoded.clone());
-                }
-                decoded
-            }
-        };
+        let use_disk = !name.starts_with("horizon_cit:") && name.contains(':');
+        if use_disk && let Some(cached) = self.disk.as_ref().and_then(|d| d.get(name)) {
+            return self.register(name, cached.clone());
+        }
+        if !name.contains(':') && png.is_none() && !self.ready.contains_key(name) {
+            return Err("invalid sprite identifier".into());
+        }
+        let decoded = self.take_or_decode(name, png)?;
+        if use_disk && let Some(disk) = &mut self.disk {
+            disk.insert(name, decoded.clone());
+        }
         self.register(name, decoded)
     }
     /// The layer of a texture outside `textures/` (an OptiFine pack's connected-texture tile),
@@ -703,11 +1111,22 @@ impl Sprites {
         if let Some(layer) = self.layers.get(resource) {
             return Ok(*layer);
         }
-        let decoded = match self.ready.remove(resource) {
-            Some(decoded) => decoded,
-            None => Self::decode_file(&self.source, resource, resource)?,
-        };
+        let decoded = self.take_or_decode(resource, None)?;
         self.register(resource, decoded)
+    }
+    fn take_or_decode(&mut self, name: &str, png: Option<&[u8]>) -> Result<Decoded> {
+        if let Some(decoded) = self.take_ready(name) {
+            return Ok(decoded);
+        }
+        let can_alias = !self.still.is_empty() && !self.apart.contains(name);
+        let remaining = self.memory.native - self.native_bytes;
+        Self::decode(
+            &self.source,
+            name,
+            png,
+            self.memory.sheet,
+            |retained, _, may_alias| retained <= remaining || (may_alias && can_alias),
+        )
     }
     /// The tiles of the texture `name` (`ns:path`) cut into a `columns` x `rows` grid, row by
     /// row from the top left: a Fusion connecting texture's sheet. Each tile is its own layer
@@ -782,7 +1201,7 @@ impl Sprites {
                 if alphas().all(|&a| a == 0) {
                     return Ok(None);
                 }
-                let decoded = crate::sprite_cache::Decoded {
+                let decoded = Decoded {
                     side,
                     frame_size: [side, side],
                     animation: animation.clone().filter(|_| frames.len() > 1),
@@ -791,7 +1210,7 @@ impl Sprites {
                     has_transparent: alphas().any(|&a| a == 0),
                     opaque: alphas().all(|&a| a == 255),
                     translucent: alphas().any(|&a| a != 0 && a != 255),
-                    frames,
+                    frames: Arc::new(frames),
                 };
                 let tile_name = format!("fusion/{}#{tile}", name.replace(':', "/"));
                 self.register(&tile_name, decoded).map(Some)
@@ -810,6 +1229,8 @@ impl Sprites {
     fn show_as(&mut self, layer: u32, source: u32) {
         self.still.retain(|_, l| *l != layer);
         let (l, s) = (layer as usize, source as usize);
+        let old_frames = Arc::clone(&self.native[l].1);
+        let old_charge = std::mem::take(&mut self.native_charges[l]);
         self.native[l] = self.native[s].clone();
         match self.shapes.get(&source).copied() {
             Some(shape) => self.shapes.insert(layer, shape),
@@ -820,6 +1241,22 @@ impl Sprites {
         self.mips[l] = self.mips[s];
         self.pbr[l] = self.pbr[s].clone();
         self.animations.retain(|a| a.layer != layer);
+        if old_charge > 0 {
+            if let Some(other) = self
+                .native
+                .iter()
+                .position(|(_, frames, _)| Arc::ptr_eq(frames, &old_frames))
+            {
+                self.native_charges[other] += old_charge;
+            } else {
+                let retained_by_anim = self.animations.iter().any(|a| {
+                    matches!(&a.frames, AnimationFrames::Raw(frames) if Arc::ptr_eq(frames, &old_frames))
+                });
+                if !retained_by_anim {
+                    self.native_bytes -= old_charge;
+                }
+            }
+        }
         if let Some(animation) = self.animations.iter().find(|a| a.layer == source) {
             let animation = SpriteAnimation {
                 layer,
@@ -829,34 +1266,73 @@ impl Sprites {
         }
     }
     /// Read and decode one texture and its `.mcmeta`.
-    fn decode(source: &ResourceSource, name: &str) -> Result<crate::sprite_cache::Decoded> {
-        if !name.contains(':') {
-            return Err("invalid sprite identifier".into());
-        }
-        // `texture_resource`, so Custom Item Textures' `horizon_cit:` sprites find their file.
-        let path = crate::atlas_sources::texture_resource(name, "textures");
-        Self::decode_file(source, &path, name)
-    }
-    fn decode_file(
+    fn decode(
         source: &ResourceSource,
-        path: &str,
-        name: &str,
-    ) -> Result<crate::sprite_cache::Decoded> {
-        Self::decode_file_data(source, path, name, None)
-    }
-    fn decode_file_data(
-        source: &ResourceSource,
-        path: &str,
         name: &str,
         png: Option<&[u8]>,
-    ) -> Result<crate::sprite_cache::Decoded> {
-        let metadata = match source.read_to_string(&format!("{path}.mcmeta")) {
-            Ok(text) => Some(crate::packs::first_json::<
-                BTreeMap<String, Box<serde_json::value::RawValue>>,
-            >(text.as_bytes())?),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
-            Err(error) => return Err(error.into()),
+        sheet_limit: usize,
+        admit: impl FnOnce(usize, usize, bool) -> bool,
+    ) -> Result<Decoded> {
+        // `texture_resource`, so Custom Item Textures' `horizon_cit:` sprites find their file.
+        let resource;
+        let path: &str = if name.contains(':') {
+            resource = crate::atlas_sources::texture_resource(name, "textures");
+            &resource
+        } else {
+            name
         };
+        let owned;
+        let png = match png {
+            Some(bytes) => bytes,
+            None => {
+                // One read of the prepared/loose file or archive entry. The archive's
+                // cumulative read budget still applies.
+                owned = source.read_limited(path, MAX_SPRITE_PNG_BYTES)?;
+                &owned
+            }
+        };
+        let (canvas_width, canvas_height) =
+            crate::hud::png_bytes_size(png).ok_or("invalid sprite PNG header")?;
+        let rgba_bytes = u64::from(canvas_width)
+            .checked_mul(u64::from(canvas_height))
+            .and_then(|area| area.checked_mul(4))
+            .filter(|&size| size != 0 && size <= sheet_limit as u64)
+            .ok_or_else(|| {
+                format!(
+                    "a {canvas_width}x{canvas_height} PNG exceeds the sprite decoded size limit"
+                )
+            })? as usize;
+        let mut decoder = png::Decoder::new_with_limits(
+            std::io::Cursor::new(png),
+            png::Limits {
+                bytes: SPRITE_PNG_SCRATCH_BYTES,
+            },
+        );
+        decoder.ignore_checksums(true);
+        // Sprite pixels do not use PNG text or colour profiles.
+        decoder.set_ignore_text_chunk(true);
+        decoder.set_ignore_iccp_chunk(true);
+        decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+        let reader = decoder.read_info()?;
+        let (png_width, png_height) = reader
+            .info()
+            .frame_control
+            .as_ref()
+            .map_or((canvas_width, canvas_height), |frame| {
+                (frame.width, frame.height)
+            });
+        let output_size = reader
+            .output_buffer_size()
+            .filter(|&size| size <= rgba_bytes)
+            .ok_or("invalid sprite PNG size")?;
+        let metadata =
+            match source.read_limited(&format!("{path}.mcmeta"), MAX_SPRITE_METADATA_BYTES) {
+                Ok(bytes) => Some(crate::packs::first_json::<
+                    BTreeMap<String, Box<serde_json::value::RawValue>>,
+                >(&bytes)?),
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+                Err(error) => return Err(error.into()),
+            };
         let animation_text = metadata
             .as_ref()
             .and_then(|v| v.get("animation"))
@@ -865,10 +1341,7 @@ impl Sprites {
             .as_deref()
             .map(AnimationMetadata::from_json)
             .transpose()?;
-        let (png_width, png_height, pixels) = match png {
-            Some(bytes) => decode_rgba(bytes)?,
-            None => read_rgba(source, path)?,
-        };
+        // Size the frames and reserve their memory before inflating PNG pixels.
         let (width, height) = if let Some(animation) = &animation {
             let [width, height] =
                 animation.frame_size(i32::try_from(png_width)?, i32::try_from(png_height)?);
@@ -876,32 +1349,98 @@ impl Sprites {
         } else {
             (png_width, png_height)
         };
-        if width == 0 || height == 0 || png_width % width != 0 || png_height % height != 0 {
+        if width == 0
+            || height == 0
+            || !png_width.is_multiple_of(width)
+            || !png_height.is_multiple_of(height)
+        {
             return Err(format!("sprite {name} has invalid frame dimensions").into());
         }
         let columns = png_width / width;
         let count = columns * (png_height / height);
-        // Layers are square; a frame of another shape is nearest-resampled to
-        // its longer side so UVs (normalized per layer) are unchanged. That square is
-        // made only at the layers' size (`lay_out`).
-        let side = width.max(height);
-        let mut frames = Vec::new();
-        // The frames keep their own shape: together exactly the decoded image's pixels.
-        for index in 0..count {
-            let x = (index % columns * width) as usize;
-            let y = index / columns * height;
-            let mut frame = Vec::with_capacity(width as usize * height as usize * 4);
-            for row in y..y + height {
-                let start = (row as usize * png_width as usize + x) * 4;
-                frame.extend_from_slice(&pixels[start..start + width as usize * 4]);
-            }
-            frames.push(frame);
+        // A frame size from `.mcmeta` can cut a valid image into millions of frames, each its
+        // own allocation (and a clip as long); refuse before any is made.
+        if count > MAX_SPRITE_FRAMES {
+            return Err(format!(
+                "sprite {name} has {count} frames, more than the {MAX_SPRITE_FRAMES} allowed"
+            )
+            .into());
         }
+        let rgba = png_width as usize * png_height as usize * 4;
+        // RGBA can reuse the canvas allocation for a single frame. Other formats need
+        // a second buffer for conversion; multi-frame sprites allocate the split frames.
+        let rgba_output = reader.output_color_type().0 == png::ColorType::Rgba;
+        let (pixels, scratch) = match (count == 1, rgba_output) {
+            (true, true) => (output_size, 0),
+            (true, false) | (false, true) => (rgba, output_size),
+            (false, false) => (rgba, output_size.max(rgba)),
+        };
+        let retained = pixels
+            + count as usize * std::mem::size_of::<Vec<u8>>()
+            + animation_text.as_ref().map_or(0, String::capacity);
+        let native = native_colour_bytes(retained, animation.as_ref(), count as usize);
+        if native > MAX_SPRITE_STORAGE_BYTES {
+            return Err("sprite frame storage exceeds the decoded size limit".into());
+        }
+        let peak = retained + scratch + Decoded::named_bytes(name);
+        let may_alias = count == 1 && animation.is_none();
+        if !admit(native, peak, may_alias) {
+            return Err("sprite decoded bytes exceed the remaining colour sprite budget".into());
+        }
+        let (_, _, pixels) = decode_rgba_frame(reader, vec![0; output_size])?;
+        // Keep the decoded frames rectangular until layout knows the atlas size. Neither
+        // prefetch nor registration allocates their hypothetical full native squares.
+        let side = width.max(height);
+        let mut has_transparent = false;
+        let mut opaque = true;
+        let mut translucent = false;
+        for p in pixels.as_chunks::<4>().0 {
+            let a = p[3];
+            if a == 0 {
+                has_transparent = true;
+                opaque = false;
+            } else if a != 255 {
+                translucent = true;
+                opaque = false;
+            }
+            if has_transparent && translucent {
+                break;
+            }
+        }
+        // The frames keep their own shape: together exactly the decoded image's pixels.
+        let frames = if count == 1 {
+            vec![pixels]
+        } else if columns == 1 {
+            let frame_bytes = width as usize * height as usize * 4;
+            let mut frames = Vec::with_capacity(count as usize);
+            frames.extend(
+                pixels
+                    .chunks_exact(frame_bytes)
+                    .take(count as usize)
+                    .map(<[u8]>::to_vec),
+            );
+            frames
+        } else {
+            let mut frames = Vec::with_capacity(count as usize);
+            let row_bytes = width as usize * 4;
+            let stride = png_width as usize * 4;
+            for index in 0..count {
+                let x = (index % columns * width) as usize * 4;
+                let y = (index / columns * height) as usize;
+                let mut frame = Vec::with_capacity(width as usize * height as usize * 4);
+                for row in 0..height as usize {
+                    let start = (y + row) * stride + x;
+                    frame.extend_from_slice(&pixels[start..start + row_bytes]);
+                }
+                frames.push(frame);
+            }
+            frames
+        };
         let texture = texture_section(metadata.as_ref());
-        Ok(crate::sprite_cache::Decoded {
+        Ok(Decoded {
             side,
             frame_size: [width, height],
-            frames,
+            frames: Arc::new(frames),
             animation: animation_text,
             strategy: texture
                 .as_ref()
@@ -912,19 +1451,16 @@ impl Sprites {
                 .as_ref()
                 .and_then(|t| t["alpha_cutoff_bias"].as_f64())
                 .unwrap_or(0.0) as f32,
-            has_transparent: pixels.as_chunks::<4>().0.iter().any(|p| p[3] == 0),
-            opaque: pixels.as_chunks::<4>().0.iter().all(|p| p[3] == 255),
-            translucent: pixels
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .any(|p| p[3] != 0 && p[3] != 255),
+            has_transparent,
+            opaque,
+            translucent,
         })
     }
     /// Give a decoded texture its layer (or the one an identical still has).
     #[horizon_mod_api_macros::replaceable]
     fn register(&mut self, name: &str, decoded: crate::sprite_cache::Decoded) -> Result<u32> {
-        let crate::sprite_cache::Decoded {
+        let frame_bytes = decoded.heap_bytes();
+        let Decoded {
             side,
             frame_size,
             frames,
@@ -940,15 +1476,20 @@ impl Sprites {
             .map(AnimationMetadata::from_json)
             .transpose()?;
         let count = frames.len() as u32;
+        let bytes = native_colour_bytes(frame_bytes, animation.as_ref(), frames.len());
         let layer = u32::try_from(self.native.len())?;
         let pbr = match name.split_once(':') {
             Some(_) if labpbr_maps() => {
                 let path = crate::atlas_sources::texture_resource(name, "textures");
-                ["_n", "_s"]
-                    .map(|suffix| pbr_map(&self.source, &path, suffix, count, animation.as_ref()))
+                ["_n", "_s"].map(|suffix| {
+                    pbr_map(&self.source, &path, suffix, count, animation.as_ref())
+                        .map(|(side, frames)| (side, Arc::new(frames)))
+                })
             }
-            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"]
-                .map(|suffix| pbr_map(&self.source, name, suffix, count, animation.as_ref())),
+            None if labpbr_maps() && !name.starts_with("fusion/") => ["_n", "_s"].map(|suffix| {
+                pbr_map(&self.source, name, suffix, count, animation.as_ref())
+                    .map(|(side, frames)| (side, Arc::new(frames)))
+            }),
             _ => [None, None],
         };
         let settings = crate::mipmap::Settings {
@@ -985,6 +1526,14 @@ impl Sprites {
             self.layers.insert(name.to_owned(), same);
             return Ok(same);
         }
+        if frame_bytes > self.memory.native - self.native_bytes {
+            return Err("sprite exceeds the remaining native colour sprite budget".into());
+        }
+        if bytes > self.memory.native - self.native_bytes {
+            return Err(
+                "sprite animation exceeds the remaining native colour sprite budget".into(),
+            );
+        }
         // Past what the renderer draws from, a texture no plan foresaw shows missing too
         // (with room for the missing texture's own layer).
         if self.full() {
@@ -992,21 +1541,21 @@ impl Sprites {
             self.layers.insert(name.to_owned(), layer);
             return Ok(layer);
         }
-        if let Some(key) = still {
-            self.still.insert(key, layer);
-        }
-        let frames = Arc::new(frames);
-        let mut initial = 0;
-        if let Some(clip) = animation
+        let clip = animation
             .as_ref()
             .map(|m| m.clip(count))
             .transpose()?
-            .flatten()
-        {
+            .flatten();
+        self.native_bytes += bytes;
+        if let Some(key) = still {
+            self.still.insert(key, layer);
+        }
+        let mut initial = 0;
+        if let Some(clip) = clip {
             initial = clip.sample(0).frame as usize;
             self.animations.push(SpriteAnimation {
                 layer,
-                frames: frames.clone(),
+                frames: AnimationFrames::Raw(frames.clone()),
                 clip: Arc::new(clip),
                 materials: [None, None],
                 shape: (frame_size != [side, side]).then_some(frame_size),
@@ -1018,12 +1567,17 @@ impl Sprites {
         self.pbr.push(pbr);
         self.layers.insert(name.to_owned(), layer);
         self.native.push((side, frames, initial));
+        self.native_charges.push(bytes);
         if frame_size != [side, side] {
             self.shapes.insert(layer, frame_size);
         }
         Ok(layer)
     }
 }
+
+/// Most frames one animated sprite may be cut into. Real sheets have a few hundred (the largest
+/// kept in tests has 16,448); the cap bounds the per-frame allocations, not the decoded pixels.
+pub(crate) const MAX_SPRITE_FRAMES: u32 = 1 << 17;
 
 /// Refuses `count` square frames of `side` before they are made: a frame of any shape becomes a
 /// square layer, so a 32768x1 image of a few hundred bytes squared at its own side would ask for
@@ -1046,20 +1600,52 @@ pub(crate) fn check_frames(side: u32, count: u32) -> std::result::Result<(), Str
 fn read_rgba(source: &ResourceSource, path: &str) -> Result<(u32, u32, Vec<u8>)> {
     decode_rgba(&source.read(path)?)
 }
+fn read_png_dimensions(source: &ResourceSource, path: &str) -> Result<(u32, u32)> {
+    let bytes = source.read(path)?;
+    let mut decoder = png::Decoder::new(std::io::Cursor::new(&bytes));
+    decoder.ignore_checksums(true);
+    let (width, height) = decoder.read_header_info()?.size();
+    let atlas = u64::from(crate::hud::MAX_ATLAS_SIZE);
+    if u64::from(width) * u64::from(height) > atlas * atlas {
+        return Err(
+            format!("a {width}x{height} PNG is larger than any texture it could fill").into(),
+        );
+    }
+    Ok((width, height))
+}
 pub(crate) fn decode_rgba(bytes: &[u8]) -> Result<(u32, u32, Vec<u8>)> {
-    let (mut reader, mut bytes) = crate::hud::read_png(bytes)?;
+    let (reader, bytes) = crate::hud::read_png(bytes)?;
+    decode_rgba_frame(reader, bytes)
+}
+
+fn decode_rgba_frame(
+    mut reader: png::Reader<std::io::Cursor<&[u8]>>,
+    mut bytes: Vec<u8>,
+) -> Result<(u32, u32, Vec<u8>)> {
     let info = reader.next_frame(&mut bytes)?;
-    let channels = info.color_type.samples();
+    if info.color_type == png::ColorType::Rgba {
+        bytes.truncate(info.buffer_size());
+        return Ok((info.width, info.height, bytes));
+    }
+    let raw = &bytes[..info.buffer_size()];
     let mut pixels = Vec::with_capacity(info.width as usize * info.height as usize * 4);
-    for pixel in bytes[..info.buffer_size()].chunks_exact(channels) {
-        let rgba = match info.color_type {
-            png::ColorType::Rgba => [pixel[0], pixel[1], pixel[2], pixel[3]],
-            png::ColorType::Rgb => [pixel[0], pixel[1], pixel[2], 255],
-            png::ColorType::Grayscale => [pixel[0], pixel[0], pixel[0], 255],
-            png::ColorType::GrayscaleAlpha => [pixel[0], pixel[0], pixel[0], pixel[1]],
-            _ => return Err("unsupported expanded sprite format".into()),
-        };
-        pixels.extend(rgba);
+    match info.color_type {
+        png::ColorType::Rgb => {
+            for pixel in raw.as_chunks::<3>().0 {
+                pixels.extend_from_slice(&[pixel[0], pixel[1], pixel[2], 255]);
+            }
+        }
+        png::ColorType::Grayscale => {
+            for &g in raw {
+                pixels.extend_from_slice(&[g, g, g, 255]);
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for pixel in raw.as_chunks::<2>().0 {
+                pixels.extend_from_slice(&[pixel[0], pixel[0], pixel[0], pixel[1]]);
+            }
+        }
+        _ => return Err("unsupported expanded sprite format".into()),
     }
     Ok((info.width, info.height, pixels))
 }
@@ -1075,7 +1661,7 @@ fn pbr_map(
     let stem = path.strip_suffix(".png")?;
     let map = format!("{stem}{suffix}.png");
     let (map_width, map_height, pixels) = read_rgba(source, &map).ok()?;
-    let (width, height, _) = read_rgba(source, path).ok()?;
+    let (width, height) = read_png_dimensions(source, path).ok()?;
     let [frame_width, frame_height] = animation.map_or([width as i32, height as i32], |a| {
         a.frame_size(width as i32, height as i32)
     });
@@ -1098,7 +1684,11 @@ fn pbr_map(
     } else {
         return None;
     };
-    if columns == 0 || rows == 0 || map_width % columns != 0 || map_height % rows != 0 {
+    if columns == 0
+        || rows == 0
+        || !map_width.is_multiple_of(columns)
+        || !map_height.is_multiple_of(rows)
+    {
         return None;
     }
     let (w, h) = (map_width / columns, map_height / rows);
@@ -1107,14 +1697,19 @@ fn pbr_map(
     }
     let side = w.max(h);
     let output_side = side_within(side, LAYERS_AT_LEAST, max_map_bytes()).min(side);
+    let total = columns * rows;
     // Only the frames at `output_side` are made.
-    check_frames(output_side, columns * rows).ok()?;
-    let frames = (0..columns * rows)
-        .map(|index| {
-            let (x, y) = (index % columns * w, index / columns * h);
-            region_layer(&pixels, map_width, [x, y, w, h], output_side)
-        })
-        .collect();
+    check_frames(output_side, total).ok()?;
+    let frames = if total == 1 && w == output_side && h == output_side {
+        vec![pixels]
+    } else {
+        (0..total)
+            .map(|index| {
+                let (x, y) = (index % columns * w, index / columns * h);
+                region_layer(&pixels, map_width, [x, y, w, h], output_side)
+            })
+            .collect()
+    };
     Some((output_side, frames))
 }
 /// SpriteContents: the `.mcmeta` `texture` section (TextureMetadataSection's
@@ -1146,7 +1741,7 @@ pub(crate) fn test_frames(layer: u32, frames: Vec<Vec<u8>>, metadata: &str) -> S
     SpriteAnimation {
         layer,
         clip: Arc::new(metadata.clip(frames.len() as u32).unwrap().unwrap()),
-        frames: Arc::new(frames),
+        frames: AnimationFrames::Raw(Arc::new(frames)),
         materials: [None, None],
         shape: None,
     }
@@ -1329,8 +1924,14 @@ mod tests {
         sprites.finish();
         // Both animations share their layers' decoded frames; a smaller one shows them
         // resampled to the layers' size.
-        assert!(Arc::ptr_eq(&sprites.animations[0].frames, &native));
-        assert!(Arc::ptr_eq(&sprites.animations[1].frames, &smaller));
+        assert!(Arc::ptr_eq(
+            sprites.animations[0].frames.raw_arc().unwrap(),
+            &native
+        ));
+        assert!(Arc::ptr_eq(
+            sprites.animations[1].frames.raw_arc().unwrap(),
+            &smaller
+        ));
         assert_eq!(sprites.animations[0].pixels(1), pixels[1].as_slice());
         let resized = resample(&smaller[0], 8, SPRITE_SIZE);
         assert_eq!(sprites.animations[1].frame_at(0, SPRITE_SIZE), resized);
@@ -1346,6 +1947,18 @@ mod tests {
         assert_eq!(side_within(512, 1300, 1), SPRITE_SIZE);
     }
     #[test]
+    fn mipmap_aware_and_ram_scaled_texture_budget() {
+        assert_eq!(default_texture_budget_for_ram(Some(4 << 30)), 64 << 20);
+        assert_eq!(default_texture_budget_for_ram(Some(8 << 30)), 128 << 20);
+        assert_eq!(
+            default_texture_budget_for_ram(Some(16 << 30)),
+            DEFAULT_TEXTURE_BUDGET
+        );
+        // 1300 layers of 512 px mip0 = ~1.36 GB; with mipmap chain (~1.82 GB) it exceeds 1.5 GiB so drops to 256.
+        assert_eq!(side_within(512, 1300, 1536 << 20), 512);
+        assert_eq!(side_within_mipped(512, 1300, 1536 << 20), 256);
+    }
+    #[test]
     fn labpbr_maps_follow_the_texture_budget() {
         // 1300 layers of 1024 px maps: 64 px at the default budget, 256 px at 1536 MiB.
         assert_eq!(
@@ -1353,6 +1966,20 @@ mod tests {
             64
         );
         assert_eq!(side_within(1024, 1300, map_bytes(1536 << 20)), 256);
+    }
+    #[test]
+    fn a_separate_pbr_budget_overrides_the_maps_without_touching_the_textures() {
+        // Unset, the maps keep their quarter of the textures' budget.
+        assert_eq!(
+            map_budget(DEFAULT_TEXTURE_BUDGET, 0),
+            map_bytes(DEFAULT_TEXTURE_BUDGET)
+        );
+        // Set, they ignore it: 1300 layers in 4 MiB pack at 16 px, in 384 MiB at 256 px.
+        assert_eq!(side_within(1024, 1300, map_budget(1536 << 20, 4 << 20)), 16);
+        assert_eq!(
+            side_within(1024, 1300, map_budget(DEFAULT_TEXTURE_BUDGET, 384 << 20)),
+            256
+        );
     }
     #[test]
     fn a_labpbr_map_selects_whole_texels_and_missing_layers_get_defaults() {
@@ -1371,7 +1998,10 @@ mod tests {
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
             ],
             pbr: vec![
-                [Some((16, vec![[9, 8, 7, 6].repeat(16 * 16)])), None],
+                [
+                    Some((16, Arc::new(vec![[9, 8, 7, 6].repeat(16 * 16)]))),
+                    None,
+                ],
                 [None, None],
             ],
             ..Default::default()
@@ -1399,8 +2029,11 @@ mod tests {
                 (128, Arc::new(vec![vec![0; 128 * 128 * 4]]), 0),
             ],
             pbr: vec![
-                [None, Some((16, maps.clone()))],
-                [None, Some((128, vec![[7, 7, 7, 255].repeat(128 * 128)]))],
+                [None, Some((16, Arc::new(maps.clone())))],
+                [
+                    None,
+                    Some((128, Arc::new(vec![[7, 7, 7, 255].repeat(128 * 128)]))),
+                ],
             ],
             animations: vec![test_frames(
                 0,
@@ -1419,6 +2052,27 @@ mod tests {
         assert_eq!(
             sprites.specular[..128 * 128 * 4],
             resample(&maps[2], 16, 128)
+        );
+    }
+    #[test]
+    fn an_explicit_pbr_budget_keeps_maps_sharper_than_the_colours() {
+        // `pbr_side` takes the budgets as arguments, so this never sets the process-wide
+        // `PBR_BUDGET` that the other `finish()` tests read in parallel.
+        let side = |pbr_mib: u64| pbr_side(64, 16, 1, DEFAULT_TEXTURE_BUDGET, pbr_mib << 20);
+        assert_eq!(side(0), 16);
+        assert_eq!(side(64), 64);
+        let mut sprites = Sprites {
+            native: vec![(16, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0)],
+            pbr: vec![[
+                Some((64, Arc::new(vec![[9, 8, 7, 6].repeat(64 * 64)]))),
+                None,
+            ]],
+            ..Default::default()
+        };
+        sprites.finish();
+        assert_eq!(
+            sprites.pbr_size, 16,
+            "without pbrBudgetMiB the maps follow the colours"
         );
     }
     #[test]
@@ -1958,7 +2612,7 @@ mod tests {
             layer: 0,
             materials: [None, None],
             shape: None,
-            frames: Arc::new(vec![vec![], vec![], vec![]]),
+            frames: AnimationFrames::Raw(Arc::new(vec![vec![], vec![], vec![]])),
             clip: Arc::new(AnimationMetadata::from_json(r#"{"frames":[{"index":2,"time":8},{"index":1,"time":3},{"index":1,"time":2},0]}"#).unwrap().clip(3).unwrap().unwrap()),
         };
         for (tick, frame) in [
@@ -1999,6 +2653,128 @@ mod tests {
         assert_eq!(stepped.blend(1), blend(0, 0, 0));
         assert_eq!(stepped.blend(5), blend(1, 1, 0));
     }
+
+    #[test]
+    fn animation_pack_compresses_frames_and_round_trips_pixels() {
+        let frames: Vec<Vec<u8>> = (0..16u8)
+            .map(|f| {
+                let mut buf = Vec::with_capacity(64 * 64 * 4);
+                for i in 0..64 * 64 {
+                    buf.extend_from_slice(&[(i & 3) as u8, ((i >> 6) & 3) as u8, f, 255]);
+                }
+                buf
+            })
+            .collect();
+        let mut animation = test_frames(3, frames.clone(), r#"{"frametime":1}"#);
+        let raw_bytes = animation.frame_ram_bytes();
+        assert!(!animation.is_packed());
+        assert_eq!(raw_bytes, 16 * 64 * 64 * 4);
+
+        animation.pack();
+        assert!(animation.is_packed());
+        let packed_bytes = animation.frame_ram_bytes();
+        assert!(
+            packed_bytes * 4 < raw_bytes,
+            "expected LZ4 pack to shrink repeated animation frames: packed={packed_bytes} raw={raw_bytes}"
+        );
+        // Packing again is idempotent.
+        animation.pack();
+        assert_eq!(animation.frame_count(), frames.len());
+        for (i, expected) in frames.iter().enumerate() {
+            assert_eq!(animation.pixels(i), expected.as_slice());
+        }
+        assert_eq!(animation.resized_pixels(2, 64, 64), frames[2]);
+        assert_eq!(
+            animation.resized_pixels(2, 32, 32),
+            resample(&frames[2], 64, 32)
+        );
+        assert_eq!(animation.frame_at(2, 32), resample(&frames[2], 64, 32));
+    }
+
+    #[test]
+    fn fast_resample_paths_match_nearest_formula() {
+        let reference = |frame: &[u8], from: u32, to: u32| -> Vec<u8> {
+            let mut out = Vec::with_capacity(to as usize * to as usize * 4);
+            for row in 0..to {
+                let source_row = row * from / to;
+                for column in 0..to {
+                    let offset = ((source_row * from + column * from / to) * 4) as usize;
+                    out.extend_from_slice(&frame[offset..offset + 4]);
+                }
+            }
+            out
+        };
+        for (from, to) in [
+            (8u32, 32u32),
+            (16, 64),
+            (32, 16),
+            (64, 16),
+            (24, 32),
+            (16, 16),
+        ] {
+            let src: Vec<u8> = (0..from * from)
+                .flat_map(|i| [i as u8, (i >> 2) as u8, (i >> 4) as u8, 255])
+                .collect();
+            assert_eq!(
+                resample(&src, from, to),
+                reference(&src, from, to),
+                "{from}->{to}"
+            );
+        }
+    }
+
+    #[test]
+    fn repeated_finish_keeps_labpbr_maps_indexed_by_layer() {
+        let normal_0 = vec![[10, 20, 30, 255].repeat(16 * 16)];
+        let spec_0 = vec![
+            [1, 2, 3, 255].repeat(16 * 16),
+            [4, 5, 6, 255].repeat(16 * 16),
+        ];
+        let normal_1 = vec![[70, 80, 90, 255].repeat(16 * 16)];
+        let mut sprites = Sprites {
+            native: vec![(16, Arc::new(vec![vec![0; 16 * 16 * 4]; 2]), 1)],
+            pbr: vec![[
+                Some((16, Arc::new(normal_0.clone()))),
+                Some((16, Arc::new(spec_0.clone()))),
+            ]],
+            animations: vec![test_frames(
+                0,
+                vec![vec![0; 16 * 16 * 4]; 2],
+                r#"{"frametime":1}"#,
+            )],
+            ..Default::default()
+        };
+        sprites.finish();
+        assert_eq!(sprites.normals[..4], [10, 20, 30, 255]);
+        assert_eq!(sprites.specular[..4], [4, 5, 6, 255]);
+        assert_eq!(
+            sprites.animations[0].material_frames(1),
+            Some(spec_0.as_slice())
+        );
+        // Adding a second layer after the first layout keeps layer 0's maps and aligns layer 1's.
+        sprites
+            .native
+            .push((16, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0));
+        sprites
+            .pbr
+            .push([Some((16, Arc::new(normal_1.clone()))), None]);
+        sprites.finish();
+        let layer_bytes = 16 * 16 * 4;
+        assert_eq!(sprites.normals.len(), 2 * layer_bytes);
+        assert_eq!(sprites.specular.len(), 2 * layer_bytes);
+        assert_eq!(sprites.normals[..4], [10, 20, 30, 255]);
+        assert_eq!(sprites.normals[layer_bytes..][..4], [70, 80, 90, 255]);
+        assert_eq!(sprites.specular[..4], [4, 5, 6, 255]);
+        assert_eq!(sprites.specular[layer_bytes..][..4], NO_SPECULAR);
+        assert_eq!(
+            sprites.animations[0].material_frames(0),
+            Some(normal_0.as_slice())
+        );
+        assert_eq!(
+            sprites.animations[0].material_frames(1),
+            Some(spec_0.as_slice())
+        );
+    }
 }
 
 #[cfg(test)]
@@ -2035,7 +2811,26 @@ mod png_size_tests {
             )
         });
         let source = super::ResourceSource::indexed(files.into_iter().collect());
-        super::Sprites::decode_file_data(&source, path, "minecraft:block/test", Some(png))
+        super::Sprites::decode(
+            &source,
+            "minecraft:block/test",
+            Some(png),
+            super::MAX_SPRITE_RGBA_BYTES,
+            |_, _, _| true,
+        )
+    }
+
+    /// A valid PNG with a 1x1 `.mcmeta` frame size would be cut into one allocation per
+    /// texel (67 million for 8192x8192); the frame count is refused before any is made.
+    #[test]
+    fn a_frame_size_that_splits_a_sprite_into_millions_of_frames_is_refused() {
+        let mcmeta = r#"{"animation":{"width":1,"height":1}}"#;
+        let Err(error) = decode_sprite(&grey_png(1024, 1024), Some(mcmeta)) else {
+            panic!("a million frames must be refused");
+        };
+        assert!(error.to_string().contains("frames"), "{error}");
+        let ok = decode_sprite(&grey_png(256, 256), Some(mcmeta)).unwrap();
+        assert_eq!(ok.frames.len(), 256 * 256);
     }
 
     /// A real 32768x1 (or 1x32768) PNG is a few hundred bytes and decodes to 128 KiB; its
@@ -2071,6 +2866,106 @@ mod png_size_tests {
         writer.finish().unwrap();
         encoded
     }
+
+    #[test]
+    fn sprite_sheet_limit_precedes_pixel_buffer_admission() {
+        let result = super::Sprites::decode(
+            &super::ResourceSource::default(),
+            "demo:block/sheet",
+            Some(&grey_png(16, 32)),
+            16 * 16 * 4,
+            |_, _, _| panic!("an over-budget sheet must not reach pixel buffer admission"),
+        );
+        assert!(
+            result
+                .err()
+                .unwrap()
+                .to_string()
+                .contains("sprite decoded size limit")
+        );
+    }
+
+    #[test]
+    fn prefetch_accounts_for_split_scratch_before_decoding_an_animation() {
+        use horizon_assets::resource_source::Resource;
+
+        let path = "assets/demo/textures/block/strip.png";
+        let image = pattern(16, 32);
+        let mut sprites = super::Sprites::new(super::ResourceSource::indexed(
+            [
+                (path.to_owned(), Resource::bytes(png_of(16, 32, &image))),
+                (
+                    format!("{path}.mcmeta"),
+                    Resource::bytes(br#"{"animation":{"frames":[1,0]}}"#.to_vec()),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+        ));
+        // Its two retained frames fit, but not while the whole sheet is also in memory.
+        sprites.memory.ready = 3000;
+        let name = "demo:block/strip";
+        sprites.prefetch([name]);
+        assert!(sprites.ready.is_empty());
+        assert_eq!(sprites.ready_bytes, 0);
+        assert_eq!(sprites.try_insert(name).unwrap(), 0);
+        let animation = &sprites.animations[0];
+        assert_eq!(animation.frame(0), 1);
+        assert_eq!(animation.pixels(1), &image[16 * 16 * 4..]);
+    }
+
+    #[test]
+    fn saturated_prefetch_keeps_insert_order_and_cannot_bypass_native_budget() {
+        use horizon_assets::resource_source::Resource;
+
+        let mut files = std::collections::BTreeMap::new();
+        let ids = [
+            "demo:block/a",
+            "demo:block/b",
+            "demo:block/c",
+            "demo:block/d",
+        ];
+        let red = |name: &str| name.as_bytes()[name.len() - 1];
+        for name in ids {
+            files.insert(
+                crate::atlas_sources::texture_resource(name, "textures"),
+                Resource::bytes(png_of(16, 16, &[red(name), 0, 0, 255].repeat(256))),
+            );
+        }
+        let mut sprites = super::Sprites::new(super::ResourceSource::indexed(files));
+        // Each PNG decodes to 1024 pixel bytes, plus its one frame table entry.
+        sprites.memory.ready = 1800;
+        sprites.memory.native = 2400;
+        sprites.prefetch(ids[..3].iter().copied());
+        assert_eq!(sprites.ready.len(), 1);
+        let ready = ids[..3]
+            .iter()
+            .copied()
+            .find(|&name| sprites.ready.contains_key(name))
+            .unwrap();
+        let deferred: Vec<_> = ids[..3].iter().copied().filter(|&id| id != ready).collect();
+        sprites.prefetch(deferred.iter().copied());
+        assert_eq!(
+            sprites.ready.len(),
+            1,
+            "a second batch must share the budget"
+        );
+        assert_eq!(sprites.try_insert(deferred[0]).unwrap(), 0);
+        assert_eq!(sprites.try_insert(ready).unwrap(), 1);
+        assert_eq!(sprites.native[0].1[0][0], red(deferred[0]));
+        assert_eq!(sprites.native[1].1[0][0], red(ready));
+        assert_eq!(sprites.ready_bytes, 0);
+
+        // Refilled readiness is only staging; an insert now has no native room.
+        sprites.prefetch([deferred[1]]);
+        assert!(sprites.ready.contains_key(deferred[1]));
+        let missing = sprites.insert(deferred[1]).unwrap();
+        assert_eq!(missing, 2);
+        assert_eq!(sprites.native[missing as usize].1[0][..4], [0, 0, 0, 255]);
+        assert!(sprites.try_insert(ids[3]).is_err());
+        assert_eq!(sprites.count(), 3);
+    }
+
     /// What Horizon did before frames kept their shape: the region squared at its longer side,
     /// then that square resampled to `size`.
     fn squared_then_resampled(
@@ -2235,7 +3130,7 @@ mod png_size_tests {
         sprites.finish();
         assert_eq!(sprites.size, 2048);
         assert!(std::sync::Arc::ptr_eq(
-            &sprites.animations[0].frames,
+            sprites.animations[0].frames.raw_arc().unwrap(),
             &native
         ));
         assert_eq!(sprites.pixels.len(), 2048 * 2048 * 4);
@@ -2345,5 +3240,138 @@ mod png_size_tests {
         assert_eq!(super::check_frames(16, atlas * atlas / 256), Ok(()));
         assert!(super::check_frames(16, atlas * atlas / 256 + 1).is_err());
         assert!(super::check_frames(u32::MAX, u32::MAX).is_err());
+    }
+
+    #[test]
+    fn read_png_dimensions_refuses_huge_claimed_size() {
+        let path = "assets/minecraft/textures/block/huge.png";
+        let source = super::ResourceSource::indexed(
+            [(
+                path.to_owned(),
+                horizon_assets::resource_source::Resource::bytes(claimed_size_png(16_385, 16_384)),
+            )]
+            .into_iter()
+            .collect(),
+        );
+        let error = super::read_png_dimensions(&source, path).unwrap_err();
+        assert!(
+            error.to_string().contains("16385x16384 PNG is larger"),
+            "{error}"
+        );
+    }
+
+    #[test]
+    fn oversized_sprites_retain_native_pixels_while_normal_packs_stay_unchanged() {
+        let oversized_32 = pattern(32, 32);
+        let normal_16 = pattern(16, 16);
+        let non_square_32x16 = pattern(32, 16);
+        let mut sprites = super::Sprites {
+            native: vec![
+                (32, std::sync::Arc::new(vec![oversized_32.clone()]), 0),
+                (16, std::sync::Arc::new(vec![normal_16.clone()]), 0),
+                (32, std::sync::Arc::new(vec![non_square_32x16.clone()]), 0),
+            ],
+            shapes: std::collections::HashMap::from([(2, [32, 16])]),
+            pbr: vec![[None, None]; 3],
+            ..Default::default()
+        };
+        let at = |layer| crate::block_sprites::SpriteRef {
+            array: 0,
+            layer,
+            animated: false,
+            cutout: false,
+        };
+
+        // Budget small enough that `side_within_mipped` chooses 16 px for 3 layers:
+        // 32x32 and 32x16 exceed the array edge, 16x16 fits.
+        sprites.lay_out_with_budget(true, 3 * 16 * 16 * 4 * 2);
+        assert_eq!(sprites.size, 16);
+        assert_eq!(sprites.pixels.len(), 3 * 16 * 16 * 4);
+        assert!(sprites.oversized_pixels.contains_key(&0));
+        assert!(!sprites.oversized_pixels.contains_key(&1));
+        assert!(sprites.oversized_pixels.contains_key(&2));
+
+        let req = [at(0), at(1), at(2)];
+        let got = crate::block_sprites::sprite_pixels(
+            &sprites.pixels,
+            &sprites.oversized_pixels,
+            sprites.size,
+            u32::MAX,
+            &req,
+        );
+        assert_eq!(got[0].as_deref(), Some(oversized_32.as_slice()));
+        assert_eq!(got[1].as_deref(), Some(normal_16.as_slice()));
+        let mut expected_non_square = Vec::new();
+        super::region_layer_into(
+            &non_square_32x16,
+            32,
+            [0, 0, 32, 16],
+            32,
+            &mut expected_non_square,
+        );
+        assert_eq!(got[2].as_deref(), Some(expected_non_square.as_slice()));
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &req,
+            ),
+            (32 * 32 * 4 + 16 * 16 * 4 + 32 * 32 * 4) as u64
+        );
+
+        // With enough budget, the array edge is 32 px: nothing is oversized and readback uses the
+        // array-edge squares.
+        sprites.lay_out_with_budget(true, super::DEFAULT_TEXTURE_BUDGET);
+        assert_eq!(sprites.size, 32);
+        assert!(sprites.oversized_pixels.is_empty());
+        let normal_pack = crate::block_sprites::sprite_pixels(
+            &sprites.pixels,
+            &sprites.oversized_pixels,
+            sprites.size,
+            u32::MAX,
+            &req,
+        );
+        assert_eq!(normal_pack[0].as_deref(), Some(oversized_32.as_slice()));
+        assert_eq!(normal_pack[1].as_ref().map(Vec::len), Some(32 * 32 * 4));
+        assert_eq!(
+            normal_pack[2].as_deref(),
+            Some(expected_non_square.as_slice())
+        );
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &req,
+            ),
+            (3 * 32 * 32 * 4) as u64
+        );
+
+        // Server / no-pixel layout drops retained oversized frames too.
+        sprites.lay_out_with_budget(false, 3 * 16 * 16 * 4 * 2);
+        assert!(sprites.oversized_pixels.is_empty());
+        assert_eq!(
+            crate::block_sprites::sprite_pixels(
+                &sprites.pixels,
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &[at(0)],
+            ),
+            [None]
+        );
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &[at(0)],
+            ),
+            0
+        );
     }
 }

@@ -18,7 +18,7 @@ use horizon_client::{
 use horizon_core::jmath;
 use horizon_protocol::{packets::configuration::ResourcePackPush, servers};
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::mpsc::{Receiver, TryRecvError},
 };
 
@@ -68,6 +68,31 @@ impl PackPrompt {
 }
 
 impl ServerPackState {
+    /// A transfer keeps the original server's pack policy, prompt, download
+    /// queue and mounted stack. Even an empty cookie map denotes a transfer.
+    /// Return whether the caller must configure a new pack connection.
+    fn begin_connection(&mut self, user: (String, u128), transferring: bool) -> bool {
+        if transferring {
+            return false;
+        }
+        self.user = user;
+        self.prompt = None;
+        self.notifiers.clear();
+        true
+    }
+
+    /// Return whether the game must process the removal reload. Transfer
+    /// leaves both in-flight work and active packs owned by the same manager.
+    fn end_connection(&mut self, transferring: bool) -> bool {
+        if transferring {
+            return false;
+        }
+        self.prompt = None;
+        self.notifiers.clear();
+        self.packs.disconnect();
+        true
+    }
+
     /// The `ToastManager` slots the download toasts hold.
     pub(super) fn toast_slots(&self) -> impl Iterator<Item = usize> + '_ {
         self.notifiers
@@ -76,6 +101,48 @@ impl ServerPackState {
             .chain(self.load_fail.as_ref())
             .chain(self.chunk_io.iter().flatten())
             .filter_map(|t| t.slot)
+    }
+
+    /// Apply the player's answer to an open pack prompt (`PackConfirmScreen`'s
+    /// callback): updates pack policy, queues per-pack requests (or reports
+    /// local decline feedback without queueing wire replies when disconnecting),
+    /// saves the server list at `servers_file`, and returns the disconnect
+    /// reason when declining a required pack.
+    fn answer_prompt(&mut self, yes: bool, servers_file: &Path) -> Option<Text> {
+        let prompt = self.prompt.take()?;
+        let (setting, disconnect_reason) = if yes {
+            self.packs.allow();
+            (Some(true), None)
+        } else {
+            self.packs.reject();
+            if prompt.required {
+                let reason = Text::translate("multiplayer.requiredTexturePrompt.disconnect", &[]);
+                (None, Some(reason))
+            } else {
+                (Some(false), None)
+            }
+        };
+        if disconnect_reason.is_some() {
+            for (id, _, _) in prompt.requests {
+                log::debug!(
+                    "Horizon: server pack {id:032x} changed status to {}",
+                    action::DECLINED
+                );
+            }
+        } else {
+            for (id, url, hash) in prompt.requests {
+                self.packs.push(id, &url, parse_sha1(&hash));
+            }
+        }
+        // ServerList.saveSingleServer: runs for every answer, including a
+        // required-pack decline (which leaves the stored accept_textures
+        // policy unchanged). Only the joined row's entry (by name and address
+        // together, or by address alone when the join named no row) takes an
+        // updated setting.
+        if let Some(address) = &self.address {
+            save_server_pack_setting(servers_file, self.server_name.as_deref(), address, setting);
+        }
+        disconnect_reason
     }
 }
 
@@ -88,6 +155,9 @@ pub(super) struct ServerPackState {
     pub(super) prompt: Option<PackPrompt>,
     /// The server list entry the setting is saved to (none: a direct join).
     pub(super) address: Option<String>,
+    /// That entry's joined row name, beside its address: with it the answer
+    /// is saved to that row alone, even when another row shares the address.
+    pub(super) server_name: Option<String>,
     /// The account the downloads are made for (the download headers).
     user: (String, u128),
     /// The packs loaded on top of the player's own, bottom first.
@@ -215,6 +285,81 @@ pub(super) fn saves() -> PathBuf {
     std::env::current_dir().unwrap_or_default().join("saves")
 }
 
+/// The saved entry a join answers for (`ServerList.set`): the first shown
+/// entry matching the joined row's name and address, else the first hidden
+/// one — so rows sharing an address keep separate settings, and duplicate
+/// name+address rows resolve to the first. Without a joined row's name (a
+/// direct, friend or Realm join) the address alone matches, which is how a
+/// direct join's hidden entry is still found.
+fn joined_entry<'a>(
+    shown: &'a [servers::ServerEntry],
+    hidden: &'a [servers::ServerEntry],
+    server_name: Option<&str>,
+    address: &str,
+) -> Option<&'a servers::ServerEntry> {
+    let matches = |entry: &servers::ServerEntry| {
+        entry.ip == address && server_name.is_none_or(|name| entry.name == name)
+    };
+    shown
+        .iter()
+        .find(|e| matches(e))
+        .or_else(|| hidden.iter().find(|e| matches(e)))
+}
+
+/// `joined_entry`, mutably.
+fn joined_entry_mut<'a>(
+    shown: &'a mut [servers::ServerEntry],
+    hidden: &'a mut [servers::ServerEntry],
+    server_name: Option<&str>,
+    address: &str,
+) -> Option<&'a mut servers::ServerEntry> {
+    let matches = |entry: &servers::ServerEntry| {
+        entry.ip == address && server_name.is_none_or(|name| entry.name == name)
+    };
+    match shown.iter_mut().find(|e| matches(e)) {
+        Some(entry) => Some(entry),
+        None => hidden.iter_mut().find(|e| matches(e)),
+    }
+}
+
+/// `ServerList.saveSingleServer`, for the texture setting alone: only the
+/// joined row's entry takes it. Whether one was found to take it.
+fn save_pack_setting(
+    shown: &mut [servers::ServerEntry],
+    hidden: &mut [servers::ServerEntry],
+    server_name: Option<&str>,
+    address: &str,
+    setting: Option<bool>,
+) -> bool {
+    match joined_entry_mut(shown, hidden, server_name, address) {
+        Some(entry) => {
+            entry.accept_textures = setting;
+            true
+        }
+        None => false,
+    }
+}
+
+/// Load `servers_file`, optionally update the joined row's `accept_textures`
+/// policy, and save the server list back out (`ServerList.saveSingleServer`).
+/// Passing `setting = None` preserves the existing policy while still running
+/// the save round-trip (as vanilla does when declining a required pack).
+fn save_server_pack_setting(
+    servers_file: &Path,
+    server_name: Option<&str>,
+    address: &str,
+    setting: Option<bool>,
+) {
+    let _guard = servers::lock();
+    let (mut list, mut hidden) = servers::load_all(servers_file);
+    if let Some(accept) = setting {
+        save_pack_setting(&mut list, &mut hidden, server_name, address, Some(accept));
+    }
+    if let Err(e) = servers::save_all(servers_file, &list, &hidden) {
+        log::warn!("Horizon: could not save {}: {e}", servers_file.display());
+    }
+}
+
 /// `WorldOpenFlows.WORLD_PACK_ID`: the id of a world's own resource pack.
 const WORLD_PACK_ID: u128 = 0x640a6a92_b6cb_48a0_b391_831586500359;
 
@@ -235,22 +380,45 @@ impl Game<'_> {
     /// `ConnectScreen`: the server's setting decides what its packs do
     /// (`configureForServerControl`); single player's own server takes them
     /// all, quietly (`configureForLocalWorld`).
-    pub(super) fn server_packs_connect(&mut self, address: Option<&str>, user: (String, u128)) {
+    pub(super) fn server_packs_connect(
+        &mut self,
+        address: Option<&str>,
+        server_name: Option<&str>,
+        user: (String, u128),
+    ) {
+        self.server_packs_connect_for(address, server_name, user, false);
+    }
+    /// `server_packs_connect` for a connection that carries a transfer's cookies: the
+    /// packs of the connection it replaces stay mounted.
+    pub(super) fn server_packs_connect_for(
+        &mut self,
+        address: Option<&str>,
+        server_name: Option<&str>,
+        user: (String, u128),
+        transferring: bool,
+    ) {
         let state = &mut self.server_packs;
-        state.user = user;
-        state.prompt = None;
-        state.notifiers.clear();
+        if !state.begin_connection(user, transferring) {
+            return;
+        }
         let Some(address) = address else {
             state.address = None;
+            state.server_name = None;
             state.packs.local_world();
             return;
         };
         let file = multiplayer::servers_file(&saves());
-        // ServerList.get: the shown entries, then the hidden ones.
+        // ServerList.get: the shown entries, then the hidden ones, by the
+        // joined row's name and address together.
         let (shown, hidden) = servers::load_all(&file);
-        let entry = shown.into_iter().chain(hidden).find(|s| s.ip == address);
-        let setting = entry.as_ref().and_then(|e| e.accept_textures);
-        state.address = entry.map(|e| e.ip);
+        let entry = joined_entry(&shown, &hidden, server_name, address);
+        let setting = entry.and_then(|e| e.accept_textures);
+        state.address = entry.as_ref().map(|e| e.ip.clone());
+        // The joined row's name beside its address, so the answer is saved
+        // to that row alone. Kept `None` when the join named no row, even
+        // though an entry matched by address: answering then falls back to
+        // the first entry with that address (a direct join's hidden one).
+        state.server_name = entry.and_then(|_| server_name.map(str::to_owned));
         state.packs.connect(Prompt::for_server(setting));
         // GetServerDetailsTask.scheduleResourcePackDownload: the Realm's own pack, which the
         // player agreed to before connecting (`allowServerPacks`, then `pushPack`).
@@ -261,10 +429,13 @@ impl Game<'_> {
     }
     /// `Minecraft.clearDownloadedResourcePacks`: every server pack goes at once.
     pub(super) fn server_packs_disconnect(&mut self) {
-        self.server_packs.prompt = None;
-        self.server_packs.notifiers.clear();
-        self.server_packs.packs.disconnect();
-        self.tick_server_packs();
+        self.server_packs_disconnect_for(false);
+    }
+    /// `server_packs_disconnect`, or for a protocol transfer (`transferring`) the packs stay.
+    pub(super) fn server_packs_disconnect_for(&mut self, transferring: bool) {
+        if self.server_packs.end_connection(transferring) {
+            self.tick_server_packs();
+        }
     }
 
     /// `handleResourcePackPush`.
@@ -273,8 +444,7 @@ impl Game<'_> {
             self.send_pack_status(p.id, action::INVALID_URL);
             return;
         }
-        let setting = self.server_setting();
-        let prompt = Prompt::for_server(setting);
+        let prompt = self.server_packs.packs.prompt();
         if prompt != Prompt::Pending && (!p.required || prompt != Prompt::Declined) {
             self.server_packs
                 .packs
@@ -316,16 +486,6 @@ impl Game<'_> {
             None => self.server_packs.packs.pop_all(),
         }
     }
-    /// The joined server's entry in the server list: its `acceptTextures`.
-    fn server_setting(&self) -> Option<bool> {
-        let address = self.server_packs.address.as_deref()?;
-        let (shown, hidden) = servers::load_all(&multiplayer::servers_file(&saves()));
-        shown
-            .into_iter()
-            .chain(hidden)
-            .find(|s| s.ip == address)?
-            .accept_textures
-    }
     fn send_pack_status(&self, id: u128, status: i32) {
         if let Some(r) = &self.remote {
             r.session.send_pack_status(id, status);
@@ -349,45 +509,16 @@ impl Game<'_> {
     /// setting follows it, declining a required pack disconnects, and every
     /// pack it asked about is pushed.
     pub(super) fn answer_pack_prompt(&mut self, yes: bool) -> Result<()> {
-        let Some(prompt) = self.server_packs.prompt.take() else {
+        if self.server_packs.prompt.is_none() {
             return Ok(());
-        };
+        }
+        let file = multiplayer::servers_file(&saves());
+        let disconnect_reason = self.server_packs.answer_prompt(yes, &file);
+        if let Some(reason) = disconnect_reason {
+            return self.leave_server(Some(reason));
+        }
         if self.player.is_some() && self.screen == super::Screen::Playing {
             self.capture(true);
-        }
-        let setting = if yes {
-            self.server_packs.packs.allow();
-            Some(true)
-        } else {
-            self.server_packs.packs.reject();
-            if prompt.required {
-                let reason = Text::translate("multiplayer.requiredTexturePrompt.disconnect", &[]);
-                return self.leave_server(Some(reason));
-            }
-            Some(false)
-        };
-        for (id, url, hash) in prompt.requests {
-            self.server_packs.packs.push(id, &url, parse_sha1(&hash));
-        }
-        // ServerList.saveSingleServer.
-        if let Some(address) = &self.server_packs.address {
-            let file = multiplayer::servers_file(&saves());
-            let _guard = servers::lock();
-            let (mut list, mut hidden) = servers::load_all(&file);
-            let mut found = false;
-            for entry in list.iter_mut().filter(|s| &s.ip == address) {
-                entry.accept_textures = setting;
-                found = true;
-            }
-            // Not among the shown entries: the hidden ones (a Direct Connection's).
-            if !found {
-                for entry in hidden.iter_mut().filter(|s| &s.ip == address) {
-                    entry.accept_textures = setting;
-                }
-            }
-            if let Err(e) = servers::save_all(&file, &list, &hidden) {
-                log::warn!("Horizon: could not save {}: {e}", file.display());
-            }
         }
         Ok(())
     }
@@ -558,6 +689,7 @@ impl Game<'_> {
     pub(super) fn draw_pack_toasts(&mut self, batch: &mut HudBatch, hidden: bool) {
         let multiplier = f64::from(self.settings.notification_display_time);
         self.add_chunk_io_toasts();
+        self.add_insecure_chat_toast();
         let mut used = self.toast_slots_used();
         let packs = &mut self.server_packs;
         for slot_toast in packs
@@ -566,6 +698,7 @@ impl Game<'_> {
             .map(|n| &mut n.toast)
             .chain(std::iter::once(&mut packs.load_fail))
             .chain(packs.chunk_io.iter_mut())
+            .chain(std::iter::once(&mut self.insecure_chat.toast))
         {
             let Some(toast) = slot_toast else {
                 continue;
@@ -615,6 +748,265 @@ impl Game<'_> {
 mod tests {
     use super::*;
     use download::Progress::*;
+
+    #[test]
+    fn transfers_keep_the_five_pack_stack_until_pop_or_real_disconnect() {
+        let mut state = ServerPackState {
+            address: Some("hub.example".into()),
+            ..Default::default()
+        };
+        let user = ("player".to_owned(), 42);
+        assert!(state.begin_connection(user.clone(), false));
+        state.packs.connect(Prompt::Allowed);
+        let files: Vec<_> = (1..=5)
+            .map(|id| (id, PathBuf::from(format!("pack-{id}.zip"))))
+            .collect();
+        for (id, path) in &files {
+            state.packs.push_local(*id, path.clone());
+        }
+        assert_eq!(state.packs.tick().reload, Some(files.clone()));
+        assert_eq!(state.packs.reloaded(true), None);
+        assert_eq!(state.packs.tick().reload, None);
+        state.packs.take_replies();
+
+        // Hub -> match -> hub, with no push from either destination.
+        for _ in 0..2 {
+            assert!(!state.end_connection(true));
+            assert!(!state.begin_connection(user.clone(), true));
+            assert_eq!(state.address.as_deref(), Some("hub.example"));
+            assert_eq!(state.user, user);
+            assert_eq!(state.packs.prompt(), Prompt::Allowed);
+            let tick = state.packs.tick();
+            assert_eq!(tick.reload, None);
+            assert!(tick.download.is_empty());
+            assert!(state.packs.take_replies().is_empty());
+        }
+        // The destination still owns the original UUIDs and may pop one.
+        state.packs.pop(3);
+        let remaining: Vec<_> = files.into_iter().filter(|(id, _)| *id != 3).collect();
+        assert_eq!(state.packs.tick().reload, Some(remaining));
+        state.packs.reloaded(true);
+        state.packs.tick();
+        assert!(state.end_connection(false));
+        assert_eq!(state.packs.tick().reload, Some(vec![]));
+        state.packs.reloaded(true);
+        state.packs.tick();
+        assert_eq!(state.packs.prompt(), Prompt::Pending);
+        assert!(state.packs.take_replies().is_empty());
+    }
+
+    #[test]
+    fn a_transfer_keeps_downloads_and_reload_callbacks_in_flight() {
+        let mut state = ServerPackState::default();
+        state.packs.connect(Prompt::Allowed);
+        state.packs.push(1, "https://example.com/pack.zip", None);
+        assert_eq!(state.packs.tick().download.len(), 1);
+        state.packs.take_replies();
+        assert!(!state.end_connection(true));
+        assert!(!state.begin_connection(("player".into(), 42), true));
+        state.packs.downloaded(horizon_client::server_packs::Batch {
+            downloaded: vec![(1, PathBuf::from("pack.zip"))],
+            failed: vec![],
+        });
+        assert_eq!(
+            state.packs.tick().reload,
+            Some(vec![(1, PathBuf::from("pack.zip"))])
+        );
+        // A second transfer while that reload is running must keep its callback.
+        assert!(!state.end_connection(true));
+        assert!(!state.begin_connection(("player".into(), 42), true));
+        assert_eq!(state.packs.reloaded(true), None);
+        assert_eq!(state.packs.tick().reload, None);
+        assert_eq!(
+            state.packs.take_replies(),
+            [(1, action::DOWNLOADED), (1, action::SUCCESSFULLY_LOADED)]
+        );
+        // Cancel/failure of a transferred connection follows ordinary cleanup.
+        assert!(state.end_connection(false));
+        assert_eq!(state.packs.tick().reload, Some(vec![]));
+    }
+
+    #[test]
+    fn transfer_keeps_pending_consent_but_an_ordinary_disconnect_clears_it() {
+        let mut state = ServerPackState {
+            prompt: Some(PackPrompt {
+                requests: vec![(9, "https://example.com/pack.zip".into(), String::new())],
+                required: true,
+                prompt: None,
+            }),
+            ..Default::default()
+        };
+        state.notifiers.push(notifier(1, &[RequestStart]));
+        assert!(!state.end_connection(true));
+        assert!(!state.begin_connection(("player".into(), 42), true));
+        assert_eq!(state.prompt.as_ref().unwrap().requests[0].0, 9);
+        assert_eq!(state.notifiers.len(), 1);
+        assert!(state.end_connection(false));
+        assert!(state.prompt.is_none());
+        assert!(state.notifiers.is_empty());
+        assert!(state.begin_connection(("other".into(), 43), false));
+        assert_eq!(state.user, ("other".into(), 43));
+    }
+
+    #[test]
+    fn a_failed_transfer_join_cleans_up_preserved_packs() {
+        let mut state = ServerPackState {
+            address: Some("lobby.example".into()),
+            ..Default::default()
+        };
+        let user = ("player".to_owned(), 42);
+        assert!(state.begin_connection(user.clone(), false));
+        state.packs.connect(Prompt::Allowed);
+        state.packs.push_local(1, PathBuf::from("pack-1.zip"));
+        assert_eq!(
+            state.packs.tick().reload,
+            Some(vec![(1, PathBuf::from("pack-1.zip"))])
+        );
+        assert_eq!(state.packs.reloaded(true), None);
+        state.packs.tick();
+
+        // Destination server transfer initiated: leaving lobby preserves packs.
+        assert!(!state.end_connection(true));
+
+        // Destination server join fails (e.g. connection timeout or refused):
+        // connect_server_with_options_body calls server_packs_disconnect().
+        // Preserved packs must be cleared and an unload reload scheduled.
+        assert!(state.end_connection(false));
+        assert_eq!(state.packs.tick().reload, Some(vec![]));
+        state.packs.reloaded(true);
+        assert_eq!(state.packs.tick().reload, None);
+        assert_eq!(state.packs.prompt(), Prompt::Pending);
+    }
+
+    #[test]
+    fn answering_a_prompt_saves_only_to_the_joined_row() {
+        // Two saved rows sharing one address, plus a duplicate of the joined
+        // row: joining the second by name starts from its own setting, and
+        // answering changes only it (the first duplicate match).
+        let entry = |name: &str, accept_textures| {
+            let mut entry = servers::ServerEntry::new(name, "hub.example:25565");
+            entry.accept_textures = accept_textures;
+            entry
+        };
+        let (mut shown, mut hidden) = (
+            vec![
+                entry("First", Some(false)),
+                entry("Second", None),
+                entry("Second", Some(false)),
+            ],
+            Vec::new(),
+        );
+        assert_eq!(
+            joined_entry(&shown, &hidden, Some("Second"), "hub.example:25565")
+                .unwrap()
+                .accept_textures,
+            None
+        );
+        assert!(save_pack_setting(
+            &mut shown,
+            &mut hidden,
+            Some("Second"),
+            "hub.example:25565",
+            Some(true),
+        ));
+        assert_eq!(shown[0].accept_textures, Some(false));
+        assert_eq!(shown[1].accept_textures, Some(true));
+        assert_eq!(shown[2].accept_textures, Some(false));
+    }
+
+    #[test]
+    fn declining_a_required_pack_saves_without_changing_policy_and_skips_wire_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.dat");
+        let mut joined = servers::ServerEntry::new("Required", "req.example:25565");
+        joined.accept_textures = None;
+        let mut other = servers::ServerEntry::new("Other", "other.example:25565");
+        other.accept_textures = Some(true);
+        let mut hidden_entry = servers::ServerEntry::new("Hidden", "hidden.example:25565");
+        hidden_entry.accept_textures = Some(false);
+        servers::save_all(&file, &[joined, other], &[hidden_entry]).unwrap();
+
+        let mut state = ServerPackState {
+            address: Some("req.example:25565".into()),
+            server_name: Some("Required".into()),
+            prompt: Some(PackPrompt {
+                requests: vec![
+                    (11, "https://example.com/req-a.zip".into(), String::new()),
+                    (12, "https://example.com/req-b.zip".into(), String::new()),
+                ],
+                required: true,
+                prompt: None,
+            }),
+            ..Default::default()
+        };
+        state.packs.connect(Prompt::Pending);
+
+        let reason = state
+            .answer_prompt(false, &file)
+            .expect("declining a required pack must disconnect");
+        assert_eq!(
+            reason.component()["translate"],
+            "multiplayer.requiredTexturePrompt.disconnect"
+        );
+        assert!(state.prompt.is_none());
+        assert_eq!(state.packs.prompt(), Prompt::Declined);
+        assert!(
+            state.packs.take_replies().is_empty(),
+            "required-pack decline disconnects without queueing per-pack wire replies"
+        );
+
+        let (shown, hidden) = servers::load_all(&file);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].name, "Required");
+        assert_eq!(shown[0].accept_textures, None);
+        assert_eq!(shown[1].name, "Other");
+        assert_eq!(shown[1].accept_textures, Some(true));
+        assert_eq!(hidden.len(), 1);
+        assert_eq!(hidden[0].name, "Hidden");
+        assert_eq!(hidden[0].accept_textures, Some(false));
+    }
+
+    #[test]
+    fn declining_an_optional_pack_stores_refusal_and_queues_declined_replies() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("servers.dat");
+        let mut joined = servers::ServerEntry::new("Optional", "opt.example:25565");
+        joined.accept_textures = None;
+        let mut other = servers::ServerEntry::new("Other", "other.example:25565");
+        other.accept_textures = Some(true);
+        servers::save_all(&file, &[joined, other], &[]).unwrap();
+
+        let mut state = ServerPackState {
+            address: Some("opt.example:25565".into()),
+            server_name: Some("Optional".into()),
+            prompt: Some(PackPrompt {
+                requests: vec![
+                    (21, "https://example.com/opt-a.zip".into(), String::new()),
+                    (22, "https://example.com/opt-b.zip".into(), String::new()),
+                ],
+                required: false,
+                prompt: None,
+            }),
+            ..Default::default()
+        };
+        state.packs.connect(Prompt::Pending);
+
+        assert!(state.answer_prompt(false, &file).is_none());
+        assert!(state.prompt.is_none());
+        assert_eq!(state.packs.prompt(), Prompt::Declined);
+        assert_eq!(
+            state.packs.take_replies(),
+            vec![(21, action::DECLINED), (22, action::DECLINED)]
+        );
+
+        let (shown, hidden) = servers::load_all(&file);
+        assert_eq!(shown.len(), 2);
+        assert_eq!(shown[0].name, "Optional");
+        assert_eq!(shown[0].accept_textures, Some(false));
+        assert_eq!(shown[1].name, "Other");
+        assert_eq!(shown[1].accept_textures, Some(true));
+        assert!(hidden.is_empty());
+    }
 
     fn notifier(total: usize, events: &[download::Progress]) -> PackNotifier {
         let (send, receive) = std::sync::mpsc::channel();
@@ -718,5 +1110,57 @@ mod tests {
         ] {
             assert_eq!(human_readable(bytes), text, "{bytes}");
         }
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn pack_push_honors_session_prompt_and_replaces_open_prompt_from_latest_push() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_core::nbt::Tag;
+        use horizon_protocol::packets::configuration::ResourcePackPush;
+
+        with_game(|game| {
+            // Direct connect: no servers.dat entry (`address == None`).
+            game.server_packs_connect_for(
+                Some("127.0.0.1:25565"),
+                None,
+                ("Player".into(), 1),
+                false,
+            );
+            assert!(game.server_packs.address.is_none());
+
+            // Pushing a replacement pack updates `required` and `prompt` from the latest push
+            // (matching vanilla's `PackConfirmScreen.update`).
+            game.handle_pack_push(ResourcePackPush {
+                id: 1,
+                url: "https://example.com/a.zip".into(),
+                hash: "0".repeat(40),
+                required: true,
+                prompt: Some(Tag::String("First".into())),
+            });
+            game.handle_pack_push(ResourcePackPush {
+                id: 2,
+                url: "https://example.com/b.zip".into(),
+                hash: "1".repeat(40),
+                required: false,
+                prompt: None,
+            });
+            let open = game.server_packs.prompt.as_ref().unwrap();
+            assert!(!open.required);
+            assert!(open.prompt.is_none());
+
+            // Accepting once sets session prompt to Allowed; a subsequent push auto-accepts
+            // even when `address` is None.
+            game.server_packs.prompt = None;
+            game.server_packs.packs.allow();
+            game.handle_pack_push(ResourcePackPush {
+                id: 3,
+                url: "https://example.com/c.zip".into(),
+                hash: "2".repeat(40),
+                required: false,
+                prompt: None,
+            });
+            assert!(game.server_packs.prompt.is_none());
+        });
     }
 }

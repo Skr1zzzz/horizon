@@ -15,7 +15,10 @@ impl Renderer {
     /// shader pack, GPU culling's records and the baked block entities stay behind: the game
     /// gives a new renderer those again.
     pub fn take_world(&mut self, from: &mut Self) -> bool {
-        if !Arc::ptr_eq(&self.reuse, &from.reuse) || self.flat.is_some() != from.flat.is_some() {
+        if !Arc::ptr_eq(&self.reuse, &from.reuse)
+            || self.flat.is_some() != from.flat.is_some()
+            || self.mesh_terrain.is_some() != from.mesh_terrain.is_some()
+        {
             return false;
         }
         // The copies of the last uploads, recorded and not yet submitted.
@@ -51,6 +54,7 @@ impl Renderer {
             lod_retiring,
             lod_leaving,
             lod_pending,
+            lod_tracker,
             detail_columns,
             detail_revision,
             upload_retries,
@@ -76,6 +80,7 @@ impl Renderer {
         self.world_held = from.external.is_some();
         // The mesher makes the layout the sections are uploaded in.
         crate::mesher::packed::pack_quads(self.packed_quads);
+        crate::mesher::meshlet::pack_meshlets(self.mesh_terrain.is_some());
         if let (Some(flat), Some(old)) = (&mut self.flat, &mut from.flat) {
             flat.take_tables(old);
         }

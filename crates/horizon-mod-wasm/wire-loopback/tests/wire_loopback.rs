@@ -119,6 +119,8 @@ impl WasmMod {
         encode: impl FnOnce(&mut Writer),
         decode: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
     ) -> Option<R> {
+        static INSTALL_HOOKS: std::sync::Once = std::sync::Once::new();
+        INSTALL_HOOKS.call_once(|| guest::set_test_hooks(&Mod));
         // Each mock Cx models a fresh store; real stores own their guest string table.
         guest::reset_static_strings();
         let mut cx = Box::new(boundary::Cx::default());
@@ -205,10 +207,6 @@ impl LoopContext for Context {
     fn mod_recipe_property_contains(&self, _: &str, _: mod_api::ItemKey) -> bool {
         false
     }
-}
-#[unsafe(no_mangle)]
-fn __horizon_mod_hooks() -> Box<dyn Hooks> {
-    Box::new(Mod)
 }
 #[derive(Debug)]
 struct Piece;
@@ -1494,6 +1492,9 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
     impl DefaultCapabilitiesCapabilityProviders for Table {
         fn block_container(&self, _: &str) -> Option<ModContainer> {
             None
+        }
+        fn block_container_keeps_contents(&self, _: &str) -> bool {
+            false
         }
         fn block_fluids(&self, _: &str) -> Option<ModFluidTanks> {
             None

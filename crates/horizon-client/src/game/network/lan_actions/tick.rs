@@ -25,12 +25,17 @@ impl Game<'_> {
         // Entity.commonTick belongs to each player, including spectators and
         // players whose client has not loaded yet, not to the server clock.
         if let Some(host) = self.lan.as_mut() {
-            for g in &host.hub.guests {
+            for i in 0..host.hub.guests.len() {
+                let g = &host.hub.guests[i];
                 if g.participates_in_player_simulation()
                     && host.hub.here(g)
                     && !self.server_trips.iter().any(|t| t.is(g.conn))
                 {
                     host.play.entry(g.conn).or_default().level_up_sound.tick();
+                    // ServerPlayer.tick: each player's own warden spawn tracker.
+                    if let Some(tracker) = host.hub.guests.warden_mut(i) {
+                        tracker.tick();
+                    }
                 }
             }
         }
@@ -79,6 +84,23 @@ impl Game<'_> {
                 || (host.hub.guests[gi].health <= 0.0 && host.hub.guests[gi].death_canceled)
             {
                 self.guest_tick_death(gi);
+                // ServerPlayer.doTick awards PLAY_TIME/TOTAL_WORLD_TIME (and
+                // TIME_SINCE_REST out of bed) and updates the score criteria
+                // dead or alive; TIME_SINCE_DEATH counts only while alive.
+                // `count_tick_stats` already carries that split.
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                let sleeping = host.hub.guests[gi].sleeping;
+                let mut recorded =
+                    std::mem::take(&mut host.play.entry(conn).or_default().score_recorded);
+                self.as_guest(conn, |g| {
+                    g.count_tick_stats(sleeping);
+                    g.record_player_scores(&mut recorded);
+                });
+                if let Some(host) = self.lan.as_mut() {
+                    host.play.entry(conn).or_default().score_recorded = recorded;
+                }
                 if let Some(host) = self.lan.as_ref() {
                     refresh_building_player(host, conn);
                 }
@@ -114,7 +136,20 @@ impl Game<'_> {
                 );
                 continue;
             }
-            // ServerPlayerGameMode.tick stops an active destroy when its block is air.
+            self.guest_return_retained_inputs(gi);
+            // ServerPlayerGameMode.tick: `gameTicks` counts on, then a delayed destroy, while one
+            // stands, runs in place of the dig's branch for the whole tick (its `else if`): the
+            // dig sends no level event 2019 or 2020 and no crack stage.
+            let Some(host) = self.lan.as_mut() else {
+                return;
+            };
+            let play = host.play.entry(conn).or_default();
+            play.game_ticks += 1;
+            let delaying = play.delayed.is_some();
+            if delaying {
+                self.guest_delayed_destroy(conn);
+            }
+            // It stops an active destroy when its block is air.
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
@@ -133,9 +168,15 @@ impl Game<'_> {
             play.creative_drops = play.creative_drops.saturating_sub(1);
             let digging = play.digging;
             let using = play.using.is_some();
+            // Only a spear's use tick (`KineticWeapon.damageEntities`) reads the
+            // players it could stab: the list is not built for any other use.
+            let stabbing = play.using.is_some_and(|(slot, _)| {
+                let g = &host.hub.guests[gi];
+                crate::game::spear_players::uses_spear(&g.inventory, g.offhand.as_ref(), slot)
+            });
             let delayed = play.destroy_delay > 0 || play.use_delay > 0 || play.attack_ticks < 100;
             if digging.is_some() || using || delayed {
-                let players = if using {
+                let players = if stabbing {
                     self.stab_players_for(conn)
                 } else {
                     Vec::new()
@@ -155,7 +196,9 @@ impl Game<'_> {
                             inside: false,
                         });
                     }
+                    g.lan_dig_events_held = delaying;
                     let _ = g.tick_mining();
+                    g.lan_dig_events_held = false;
                     g.forced_hit = None;
                     g.right = g.using.is_some();
                     g.tick_using();
@@ -165,14 +208,15 @@ impl Game<'_> {
                     }
                 });
                 self.land_player_stabs();
-                // ServerPlayerGameMode.handleBlockBreakAction: creative and
-                // instant survival STARTs finish without a STOP from the client.
-                // tick_mining clears mining on completion; forget the START too,
-                // so a flower or crop planted here later is not broken again.
+                // ServerPlayerGameMode.handleBlockBreakAction: an instant survival
+                // START finishes without a STOP from the client. tick_mining clears
+                // mining on completion; forget the START too, so a flower or crop
+                // planted here later is not broken again. A guest who switched to
+                // creative mid-dig keeps the started dig until STOP, ABORT, or air.
                 if digging.is_some()
                     && let Some(host) = self.lan.as_mut()
                     && let Some(play) = host.play.get_mut(&conn)
-                    && (host.hub.guests[gi].creative() || play.mining.is_none())
+                    && play.mining.is_none()
                 {
                     play.digging = None;
                 }
@@ -207,28 +251,26 @@ impl Game<'_> {
                 play.attack_ticks = 0;
                 play.attack_item = held.cloned();
             }
-            self.guest_delayed_destroy(conn);
-            self.guest_server_tick(conn);
-            // Player.tick's statistics and ServerPlayer.tick's triggers, then
-            // PlayerAdvancements.flushDirty.
+            // ServerPlayer.doTick's updateScoreForCriteria record, taken before the guest's turns:
+            // the tail of the tick below may run in the first of them.
             let Some(host) = self.lan.as_mut() else {
                 return;
             };
-            let sleeping = host.hub.guests[gi].sleeping;
-            // ServerPlayer.doTick's updateScoreForCriteria: the health, food,
-            // armor, experience and level objectives follow the guest.
-            let mut recorded =
-                std::mem::take(&mut host.play.entry(conn).or_default().score_recorded);
-            self.as_guest(conn, |g| {
-                g.tick_fishing();
-                g.tick_maps();
-                g.tick_lodestone_compasses();
-                g.native_inventory_ticks();
-                g.count_tick_stats(sleeping);
-                g.tick_advancements();
-                g.update_player_attributes();
-                g.record_player_scores(&mut recorded);
-            });
+            let recorded = std::mem::take(&mut host.play.entry(conn).or_default().score_recorded);
+            super::guest_body::MERGED_TAIL.set(Some(super::guest_body::MergedTail {
+                recorded,
+                ran: false,
+            }));
+            self.guest_server_tick(conn);
+            let super::guest_body::MergedTail { mut recorded, ran } =
+                super::guest_body::MERGED_TAIL.take().unwrap_or_default();
+            if !ran {
+                let Some(host) = self.lan.as_mut() else {
+                    return;
+                };
+                let sleeping = host.hub.guests[gi].sleeping;
+                self.as_guest(conn, |g| g.guest_tick_tail(sleeping, &mut recorded));
+            }
             if let Some(host) = self.lan.as_mut() {
                 host.play.entry(conn).or_default().score_recorded = recorded;
             }
@@ -236,7 +278,9 @@ impl Game<'_> {
             if let Some(host) = self.lan.as_mut() {
                 host.hub.flush_progress(conn);
             }
-            self.guest_dig_feedback(conn);
+            if !delaying {
+                self.guest_dig_feedback(conn);
+            }
             // A hand-over freezes this player's inventory until its record is released.
             if self
                 .lan
@@ -255,6 +299,23 @@ impl Game<'_> {
                 game.native_player_tick_post(mod_api::__private::PlayerTickPostCall { player })
             });
         }
+    }
+
+    /// Player.tick's statistics and ServerPlayer.tick's triggers, then
+    /// PlayerAdvancements.flushDirty, with the guest's state swapped in.
+    pub(super) fn guest_tick_tail(
+        &mut self,
+        sleeping: bool,
+        recorded: &mut crate::game::scoreboard::Recorded,
+    ) {
+        self.tick_fishing();
+        self.tick_maps();
+        self.tick_lodestone_compasses();
+        self.native_inventory_ticks();
+        self.count_tick_stats(sleeping);
+        self.tick_advancements();
+        self.update_player_attributes();
+        self.record_player_scores(recorded);
     }
 
     /// Only listeners pay for a guest swap; reuse the loop's resolved index.
@@ -355,7 +416,20 @@ impl Game<'_> {
 #[cfg(test)]
 #[path = "tests/building_cache.rs"]
 mod building_cache_tests;
+#[cfg(test)]
+#[path = "tests/dead_guest_stats_tests.rs"]
+mod dead_guest_stats_tests;
+#[cfg(test)]
+#[path = "tests/guest_turn_merge.rs"]
+mod guest_turn_merge_tests;
 
 #[cfg(test)]
 #[path = "tests/fall_sound_tests.rs"]
 mod fall_sound_tests;
+#[cfg(test)]
+#[path = "tests/player_cramming_tests.rs"]
+mod player_cramming_tests;
+
+#[cfg(test)]
+#[path = "tests/riptide_decided_tests.rs"]
+mod riptide_decided_tests;

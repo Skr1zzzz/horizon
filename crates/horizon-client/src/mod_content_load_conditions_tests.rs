@@ -100,6 +100,36 @@ fn registered_conditions_select_content_root_tags_and_structure_modifiers() {
 }
 
 #[test]
+fn code_only_mods_with_registered_conditions_reuse_their_root() {
+    let scratch = tempfile::tempdir().unwrap();
+    let base = scratch.path().join("base");
+    fs::create_dir_all(base.join("assets")).unwrap();
+    fs::write(base.join("horizon-resources.json"), b"{}").unwrap();
+    let inventory =
+        horizon_mod_package::enabled::EnabledMods::new([("codeonly".into(), mod_api::Side::Both)]);
+    let roots: Vec<PathBuf> = (0..2)
+        .map(|_| {
+            let conditions = LoadConditions::new(["codeonly"]).with_lookup(
+                BTreeMap::from([("codeonly".into(), "codeonly".into())]),
+                |_, _| Some(Ok(true)),
+            );
+            assert!(conditions.has_registered());
+            super::super::resource_root_with_conditions(
+                &base,
+                Path::new(""),
+                &[],
+                &scratch.path().join("cache"),
+                &inventory,
+                &conditions,
+            )
+            .unwrap()
+        })
+        .collect();
+    assert_ne!(roots[0], base);
+    assert_eq!(roots[0], roots[1]);
+}
+
+#[test]
 fn conditional_base_tag_does_not_gate_later_accepted_layers() {
     let base = r#"{"neoforge:conditions":[{"type":"neoforge:mod_loaded","modid":"code_only"}],"values":["minecraft:stone"]}"#;
     let more = [J::Str("minecraft:dirt".into())];
@@ -111,6 +141,7 @@ fn conditional_base_tag_does_not_gate_later_accepted_layers() {
                     values: more.as_slice(),
                     remove: &[],
                 }],
+                false,
                 "conditional",
                 &horizon_world::conditions::LoadConditions::new(if enabled {
                     vec!["code_only"]
@@ -143,6 +174,7 @@ fn tags_merge_without_repeats() {
                 values: more.as_slice(),
                 remove: &[],
             }],
+            false,
             "t",
             &horizon_world::conditions::LoadConditions::vanilla(),
         )
@@ -207,6 +239,7 @@ fn removals_follow_the_tag_file_and_a_replace_drops_them() {
                 values: &ids(&["test:ruby"]),
                 remove: &ids(&["minecraft:dirt"]),
             }],
+            false,
             "t",
             &LoadConditions::vanilla(),
         )
@@ -231,6 +264,30 @@ fn removals_follow_the_tag_file_and_a_replace_drops_them() {
     }
     merge.add("b", file, true, true, &ids(&["b:y"]));
     assert!(merge.layers.iter().all(|(_, remove)| remove.is_empty()));
+}
+
+#[test]
+fn replacing_a_content_tag_keeps_replace_for_lower_layers() {
+    let file = "data/c/tags/item/ingots/iron.json";
+    let values = [J::Str("minecraft:gold_ingot".into())];
+    let mut merge = TagMerge::default();
+    merge.add("fixture", file, true, true, &values);
+    let merged: serde_json::Value = serde_json::from_str(
+        &merge_tag(
+            None,
+            &merge.layers(),
+            merge.replaced,
+            file,
+            &LoadConditions::vanilla(),
+        )
+        .unwrap(),
+    )
+    .unwrap();
+
+    let seed = serde_json::json!({"values": ["minecraft:iron_ingot"]});
+    let mut layers = horizon_world::tag_layers::TagLayers::from_file(&seed);
+    layers.push(&merged);
+    assert_eq!(layers.build(|_| Vec::new()), ["minecraft:gold_ingot"]);
 }
 
 /// The order the mods' layers keep: a lower mod's removal, then a higher
@@ -259,6 +316,7 @@ fn a_higher_mod_adds_back_what_a_lower_one_removed() {
         &merge_tag(
             Some(r#"{"values": ["minecraft:stone", "minecraft:sand"]}"#),
             &merge.layers(),
+            false,
             "t",
             &LoadConditions::vanilla(),
         )

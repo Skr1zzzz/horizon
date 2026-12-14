@@ -17,6 +17,9 @@ use {horizon_core::nbt::Tag, horizon_world::registry::BlockStateId};
 
 struct GameHive<'g, 'a> {
     game: &'g mut Game<'a>,
+    /// The hive cell: `BeehiveBlockEntity.releaseOccupant` posts a
+    /// `block_change` game event there for every bee that leaves.
+    at: [i32; 3],
     /// `bees_stay_in_hive`, once asked: the time and weather it reads hold
     /// for the hive's turn, and every occupant whose time is up asks.
     stay: std::cell::Cell<Option<bool>>,
@@ -25,6 +28,7 @@ impl<'g, 'a> GameHive<'g, 'a> {
     fn new(game: &'g mut Game<'a>) -> Self {
         Self {
             game,
+            at: [0; 3],
             stay: Default::default(),
         }
     }
@@ -37,7 +41,11 @@ impl HiveHost for GameHive<'_, '_> {
         if let Some(stay) = self.stay.get() {
             return stay;
         }
-        let stay = bee::bees_stay_in_hive(&self.game.mob_world_base(&[]));
+        // The values `mob_world_base` would hold, without building one (its
+        // teams pass over every entity of the level).
+        let game = &*self.game;
+        let raining = game.can_have_weather() && game.weather_levels(1.0).0 > 0.2;
+        let stay = bee::bees_stay_in(game.dimension_type(), game.world.day_time, raining);
         self.stay.set(Some(stay));
         stay
     }
@@ -69,6 +77,16 @@ impl HiveHost for GameHive<'_, '_> {
         Some(self.game.mobs.remove(i))
     }
     fn add(&mut self, m: Mob) -> bool {
+        // BeehiveBlockEntity.releaseOccupant: sound, then a `block_change`
+        // game event at the hive (sculk sensors hear a bee leaving), then
+        // the entity is added. Matches `addOccupant`'s enter event.
+        let state = self.game.world.block(self.at[0], self.at[1], self.at[2]);
+        self.game.post_block_game_event(
+            "minecraft:block_change",
+            self.at,
+            Some(Who::Mob(m.id)),
+            Some(state),
+        );
         self.game.mobs.push(m);
         true
     }
@@ -78,7 +96,7 @@ impl HiveHost for GameHive<'_, '_> {
             .play(&format!("minecraft:{name}"), Some(at), 1.0, 1.0);
     }
     fn set_changed(&mut self, at: [i32; 3]) {
-        self.game.world.modified.insert((at[0] >> 4, at[2] >> 4));
+        self.game.world.mark_dirty((at[0] >> 4, at[2] >> 4));
     }
 }
 
@@ -216,6 +234,7 @@ impl Game<'_> {
             &*self.res.facts().get(state).name == "minecraft:fire"
         });
         let mut host = GameHive::new(self);
+        host.at = at;
         if fire && !hive.bees.is_empty() {
             hive.release_all(at, facing, honey, Release::Emergency, &mut host);
         }
@@ -250,7 +269,9 @@ impl Game<'_> {
         else {
             return;
         };
-        let stored = hive.add_occupant(at, tag, flower, &mut GameHive::new(self));
+        let mut host = GameHive::new(self);
+        host.at = at;
+        let stored = hive.add_occupant(at, tag, flower, &mut host);
         self.world
             .block_entities
             .put(lease, BlockEntity::Beehive(hive));
@@ -282,7 +303,9 @@ impl Game<'_> {
         else {
             return;
         };
-        hive.release_all(at, facing, None, status, &mut GameHive::new(self));
+        let mut host = GameHive::new(self);
+        host.at = at;
+        hive.release_all(at, facing, None, status, &mut host);
         self.world
             .block_entities
             .put(lease, BlockEntity::Beehive(hive));
@@ -297,14 +320,10 @@ impl Game<'_> {
         honey: Option<i32>,
         facing: [i32; 2],
     ) {
-        let released = hive.release_all(
-            at,
-            facing,
-            honey,
-            Release::Emergency,
-            &mut GameHive::new(self),
-        );
-        let sedated = beehive::smokey(&self.mob_world_base(&[]), at);
+        let mut host = GameHive::new(self);
+        host.at = at;
+        let released = hive.release_all(at, facing, honey, Release::Emergency, &mut host);
+        let sedated = self.smokey_at(at);
         if let Some(p) = self.player_view().map(|p| p.position) {
             let ids: Vec<u32> = self
                 .mobs
@@ -372,7 +391,14 @@ impl Game<'_> {
         } else {
             // shrink(1), then the honey bottle in the hand, the inventory or
             // on the ground.
-            self.audio.play("minecraft:item.bottle.fill", at, 1.0, 1.0);
+            // BeehiveBlock.useItemOn: SoundSource.BLOCKS.
+            self.audio.play_on(
+                mod_api::SoundSource::Blocks.index(),
+                "minecraft:item.bottle.fill",
+                at,
+                1.0,
+                1.0,
+            );
             self.edit_block_use_stack(|cell| {
                 if let Some(s) = cell.as_mut() {
                     s.count -= 1;
@@ -394,7 +420,7 @@ impl Game<'_> {
             self.post_block_game_event("minecraft:fluid_pickup", pos, self.sculk_actor(), None);
         }
         self.award_stat("used", &held.item, 1);
-        let smokey = beehive::smokey(&self.mob_world_base(&[]), pos);
+        let smokey = self.smokey_at(pos);
         let key = (pos[0], pos[1], pos[2]);
         if !smokey
             && matches!(self.world.block_entities.get(&key), Some(BlockEntity::Beehive(h)) if !h.bees.is_empty())
@@ -411,13 +437,9 @@ impl Game<'_> {
         {
             // emptyAllLivingFromHive: the bees within 4 blocks of the player
             // go for them.
-            let released = hive.release_all(
-                pos,
-                facing,
-                None,
-                Release::Emergency,
-                &mut GameHive::new(self),
-            );
+            let mut host = GameHive::new(self);
+            host.at = pos;
+            let released = hive.release_all(pos, facing, None, Release::Emergency, &mut host);
             self.world
                 .block_entities
                 .put(lease, BlockEntity::Beehive(hive));

@@ -701,8 +701,10 @@ pub(crate) fn replaceable(
 }
 
 /// The names a module's own items define, for explicit re-export (an explicit name outranks the
-/// module's glob imports, as the item itself did).
+/// module's glob imports, as the item itself did). Each name comes once per condition: one `use`
+/// of a path imports it in every namespace, so `pub mod render;` and `pub fn render` share it.
 fn defined(items: &[Item]) -> Vec<(syn::Ident, Vec<syn::Attribute>)> {
+    let mut seen = BTreeSet::new();
     let cfg = |attrs: &[syn::Attribute]| {
         attrs
             .iter()
@@ -740,7 +742,9 @@ fn defined(items: &[Item]) -> Vec<(syn::Ident, Vec<syn::Attribute>)> {
             Item::Struct(item) => Some((item.ident.clone(), cfg(&item.attrs))),
             Item::Enum(item) => Some((item.ident.clone(), cfg(&item.attrs))),
             Item::Union(item) => Some((item.ident.clone(), cfg(&item.attrs))),
-            Item::Const(item) => Some((item.ident.clone(), cfg(&item.attrs))),
+            // An unnamed constant (`const _: () = assert!(..);`) can't be named, so it isn't
+            // re-exported: `pub use path::_;` is not Rust (#19505).
+            Item::Const(item) if item.ident != "_" => Some((item.ident.clone(), cfg(&item.attrs))),
             Item::Static(item) => Some((item.ident.clone(), cfg(&item.attrs))),
             Item::Type(item) => Some((item.ident.clone(), cfg(&item.attrs))),
             Item::Trait(item) => Some((item.ident.clone(), cfg(&item.attrs))),
@@ -753,6 +757,7 @@ fn defined(items: &[Item]) -> Vec<(syn::Ident, Vec<syn::Attribute>)> {
                     .iter()
                     .any(|a| a.to_token_stream().to_string().contains("test"))
         })
+        .filter(|(ident, attrs)| seen.insert((ident.to_string(), quote!(#(#attrs)*).to_string())))
         .collect()
 }
 
@@ -805,6 +810,8 @@ struct Tree {
     copies: Vec<proc_macro2::TokenStream>,
     /// Names the copies define, which the mirror must not also re-export.
     own: BTreeSet<String>,
+    /// Names this build's stager made public for a marked trait method.
+    staged_exports: BTreeSet<String>,
 }
 
 /// The patch crate for `targets` (as `[[native.mixin]]` rows write them), from the pinned game source
@@ -968,6 +975,7 @@ pub fn generate(
                     }
                 }
                 sig.constness = None;
+                sized_self(&mut declared);
                 // `Game<'_>` and `Game<'g>` alike are named with elided lifetimes in expressions.
                 let mut elided = (**self_ty).clone();
                 struct Elide;
@@ -988,6 +996,7 @@ pub fn generate(
                     };
                     quote! {
                         #[doc(hidden)]
+                        #[allow(non_snake_case)]
                         pub fn #install() -> bool {
                             <#elided>::#constructor(<#elided as #trait_ref>::#method)
                         }
@@ -1072,6 +1081,18 @@ pub fn generate(
     }
     if !refusals.is_empty() {
         return Err(refusals);
+    }
+    for export in &index.staged_exports {
+        let Some((module, name)) = export.rsplit_once("::") else {
+            continue;
+        };
+        let mut segments = module.split("::");
+        let Some(root) = segments.next().and_then(|name| trees.get_mut(name)) else {
+            continue;
+        };
+        if let Some(node) = segments.try_fold(root, |node, part| node.children.get_mut(part)) {
+            node.staged_exports.insert(name.to_owned());
+        }
     }
     let mut libs = Vec::new();
     for (source_crate, tree) in &mut trees {
@@ -1504,6 +1525,72 @@ fn qualify_self_sig(
     syn::visit_mut::VisitMut::visit_signature_mut(&mut QualifySelf::new(owner, self_ty, path), sig);
 }
 
+/// A signature declared in a generated helper trait, with the `Sized` bound a by-value `Self`
+/// needs there: in the trait `Self` may be unsized, so `Option<Self>` (or `Self` itself) in a
+/// parameter or the return fails with E0277 without it. A `Self` behind a reference, a pointer
+/// or a `Box`/`Rc`/`Arc` needs no bound and gets none.
+fn sized_self(sig: &mut syn::Signature) {
+    struct ByValue(bool);
+    impl ByValue {
+        /// Behind a reference or pointer a bare `Self` may stay unsized, but a container
+        /// around it (`&Option<Self>`) still needs the bound.
+        fn visit_pointee(&mut self, ty: &syn::Type) {
+            if !matches!(ty, syn::Type::Path(path) if path.path.is_ident("Self")) {
+                syn::visit::Visit::visit_type(self, ty);
+            }
+        }
+    }
+    impl<'ast> syn::visit::Visit<'ast> for ByValue {
+        fn visit_type(&mut self, ty: &'ast syn::Type) {
+            match ty {
+                syn::Type::Reference(reference) => self.visit_pointee(&reference.elem),
+                syn::Type::Ptr(ptr) => self.visit_pointee(&ptr.elem),
+                syn::Type::Path(path) if path.path.is_ident("Self") => self.0 = true,
+                syn::Type::Path(path)
+                    if path.path.segments.last().is_some_and(|segment| {
+                        matches!(segment.ident.to_string().as_str(), "Box" | "Rc" | "Arc")
+                    }) && matches!(
+                        &path.path.segments.last().expect("a segment").arguments,
+                        syn::PathArguments::AngleBracketed(args)
+                            if args.args.len() == 1
+                                && matches!(&args.args[0], syn::GenericArgument::Type(inner) if matches!(inner, syn::Type::Path(inner) if inner.path.is_ident("Self")))
+                    ) => {}
+                _ => syn::visit::visit_type(self, ty),
+            }
+        }
+    }
+    let mut by_value = ByValue(false);
+    if let Some(receiver) = sig.receiver() {
+        if receiver.reference.is_some() {
+            by_value.visit_pointee(&receiver.ty);
+        } else {
+            syn::visit::Visit::visit_type(&mut by_value, &receiver.ty);
+        }
+    }
+    for input in &sig.inputs {
+        if let syn::FnArg::Typed(typed) = input {
+            syn::visit::Visit::visit_type(&mut by_value, &typed.ty);
+        }
+    }
+    syn::visit::Visit::visit_return_type(&mut by_value, &sig.output);
+    if !by_value.0 {
+        return;
+    }
+    let clause = sig.generics.make_where_clause();
+    let already = clause.predicates.iter().any(|predicate| {
+        matches!(predicate, syn::WherePredicate::Type(predicate)
+            if matches!(&predicate.bounded_ty, syn::Type::Path(path) if path.path.is_ident("Self"))
+                && predicate.bounds.iter().any(|bound| matches!(bound,
+                    syn::TypeParamBound::Trait(trait_bound)
+                        if matches!(trait_bound.modifier, syn::TraitBoundModifier::None)
+                            && trait_bound.path.segments.last()
+                                .is_some_and(|segment| segment.ident == "Sized"))))
+    });
+    if !already {
+        clause.predicates.push(syn::parse_quote!(Self: Sized));
+    }
+}
+
 /// An invoker's signature moves into a trait of its own, where `Self::Item` names nothing: an
 /// item of the trait `owner` implements is written `<Type as Trait>::Item`, and any other is
 /// refused, naming it.
@@ -1632,7 +1719,8 @@ fn mirror_rooted(
         .cloned()
         .chain(tree.own.iter().cloned())
         .collect();
-    // The crate root is not widened: only its public items are there to re-export.
+    // The root and lower-crate ancestors re-export public items, including names the
+    // stager widened for a copied trait method.
     let public: BTreeSet<String> = items
         .iter()
         .filter_map(|item| match item {
@@ -1672,7 +1760,11 @@ fn mirror_rooted(
     let explicit = defined(&items)
         .into_iter()
         .filter(|(ident, _)| !reserved.contains(&ident.to_string()))
-        .filter(|(ident, _)| !only_public || public.contains(&ident.to_string()))
+        .filter(|(ident, _)| {
+            !only_public
+                || public.contains(&ident.to_string())
+                || tree.staged_exports.contains(&ident.to_string())
+        })
         .map(|(ident, cfg)| quote!(#(#cfg)* pub use #original::#ident;));
     let mut uses = Vec::new();
     for item in self::uses(&items) {
@@ -1823,6 +1915,7 @@ fn bridge_trait(
             }
         }
         sig.ident = method.clone();
+        sized_self(&mut sig);
         invoker_self_items(&mut sig, owner).map_err(|why| ("E_MIXIN_BRIDGE_TARGET", why))?;
         let call = match &owner.trait_ {
             Some((_, path, _)) => quote!(<#self_ty as #path>::#original(#(#args),*)),
@@ -2215,6 +2308,21 @@ fn collect_names(tree: &syn::UseTree, out: &mut Vec<String>) {
 mod tests {
     use super::*;
 
+    /// A module with `const _` (`game/modding/payload_transport.rs`) re-exports its named items
+    /// only: `pub use path::_;` would not build the patch workspace (#19505).
+    #[test]
+    fn an_unnamed_constant_is_not_re_exported() {
+        let file = syn::parse_file(
+            "const _: () = assert!(true);\npub const LIMIT: usize = 256;\npub fn receive() {}\n",
+        )
+        .unwrap();
+        let names: Vec<String> = defined(&file.items)
+            .into_iter()
+            .map(|(ident, _)| ident.to_string())
+            .collect();
+        assert_eq!(names, ["LIMIT", "receive"]);
+    }
+
     #[test]
     fn a_lower_crate_is_mirrored_through_its_library_name() {
         let root = tempfile::tempdir().unwrap();
@@ -2406,6 +2514,45 @@ mod tests {
             .unwrap()
             .to_string()
             .contains("game_helper")
+        );
+    }
+
+    #[test]
+    fn a_module_and_a_function_of_one_name_are_re_exported_once() {
+        // `mobs.rs` has `pub mod render;` and `pub fn render`: one `use` imports both.
+        let mut source = Source {
+            root: PathBuf::new(),
+            loaded: BTreeSet::new(),
+            files: BTreeMap::new(),
+            parsed: BTreeMap::from([(
+                "lower::mobs".to_owned(),
+                Module {
+                    items: syn::parse_file("pub mod render {} pub fn render() {}")
+                        .unwrap()
+                        .items,
+                },
+            )]),
+            local_macros: BTreeSet::new(),
+            libraries: BTreeMap::new(),
+            owners: BTreeMap::new(),
+            cache: Cache::default(),
+            hashes: BTreeMap::new(),
+            stale: None,
+        };
+        let out = mirror(
+            &mut source,
+            "lower::mobs",
+            &Tree::default(),
+            false,
+            None,
+            None,
+        )
+        .unwrap()
+        .to_string();
+        assert_eq!(
+            out.matches("pub use :: lower :: mobs :: render ;").count(),
+            1,
+            "{out}"
         );
     }
 
@@ -2921,6 +3068,69 @@ mod census {
         assert_eq!(
             invoker_self_items(&mut sig, &owner).unwrap_err(),
             "an invoker's signature names `Self::Other`, which a bridge cannot name; bridge a function whose signature spells the type out"
+        );
+    }
+
+    #[test]
+    fn a_by_value_self_in_a_helper_declaration_gets_its_sized_bound() {
+        let declared = |sig: syn::Signature| {
+            let mut sig = sig;
+            sized_self(&mut sig);
+            sig.to_token_stream().to_string().replace(' ', "")
+        };
+        // The #18578 case: `Option<Self>` in a helper trait is E0277 without the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self>)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn take(&self, other: Self) -> bool)),
+            "fntake(&self,other:Self)->boolwhereSelf:Sized"
+        );
+        // Behind a reference or a box, `Self` may stay unsized: no bound is added.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> Option<&Self>)),
+            "fnpeek(&self)->Option<&Self>"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(&self) -> Box<Self>)),
+            "fnboxed(&self)->Box<Self>"
+        );
+        // A bound already written is not written twice.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: Clone + Sized)),
+            "fnnext(&self)->Option<Self>whereSelf:Clone+Sized"
+        );
+        // A trait whose name merely starts with `Sized` is not the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn next(&self) -> Option<Self> where Self: SizedMarker)),
+            "fnnext(&self)->Option<Self>whereSelf:SizedMarker,Self:Sized"
+        );
+        // A boxed receiver may stay unsized; a bare one may not.
+        assert_eq!(
+            declared(syn::parse_quote!(fn boxed(self: Box<Self>) -> bool)),
+            "fnboxed(self:Box<Self>)->bool"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn owned(self) -> bool)),
+            "fnowned(self)->boolwhereSelf:Sized"
+        );
+        // A container behind a reference or pointer still needs the bound.
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> &Option<Self>)),
+            "fnpeek(&self)->&Option<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Option<Self>)),
+            "fnpeek(&self)->*constOption<Self>whereSelf:Sized"
+        );
+        assert_eq!(
+            declared(syn::parse_quote!(fn peek(&self) -> *const Self)),
+            "fnpeek(&self)->*constSelf"
         );
     }
 }

@@ -23,14 +23,16 @@ toolchains change; otherwise its last pass stands.
 Vanilla oracles are reused too: tools/parity_shim.py stands in for java and
 javac and replays an oracle run whose inputs are unchanged, so a Rust-only
 change costs only the Rust side. A harness that fails while reusing oracle
-results is rerun fresh, and stops reusing them if it then passes. --all and
---fresh never reuse them. The summary says what the shim did with each Java
-call: replayed, or run and why.
+results is recorded as failed at once and rerun fresh as a diagnostic; if the
+fresh rerun passes, the harness stops reusing oracle results next time, but
+the failure still stands. --all and --fresh never reuse them. The summary says
+what the shim did with each Java call: replayed, or run and why.
 
 A harness listed in parity_hosts.json's "known_flaky" (each with its reason)
-that fails runs once more from scratch instead, and a pass then counts. Every
-retry is printed as a RETRIED line in the summary and in the CI job's summary.
-Fix the cause, then take the harness off the list: nothing else gets this retry.
+that fails is recorded as failed at once and runs once more from scratch as a
+diagnostic. Every diagnostic rerun is printed as a RETRIED line in the summary
+and in the CI job's summary, while the recorded result remains failed. Fix the
+cause, then take the harness off the list: nothing else gets this retry.
 
 A harness or shard (datafix#2) listed in parity_hosts.json's "known_failing"
 ("#issue: what differs") runs and reports as usual, but its failure, of any kind,
@@ -71,11 +73,13 @@ import time
 try:
     from . import parity_reach
     from . import compile_lock
+    from . import fast_bins
     from . import file_lock
     from . import process_tree
 except ImportError:
     import parity_reach
     import compile_lock
+    import fast_bins
     import file_lock
     import process_tree
 
@@ -306,6 +310,74 @@ def artifacts_of(arguments):
         index += 1
     examples = any(kind in ("example", "examples") for kind, _ in found)
     return [[kind, name, profile, selection, examples] for kind, name in found]
+
+
+TEST_TARGETS = {"--lib", "--bins", "--tests", "--examples", "--benches", "--all-targets"}
+TEST_TARGET_FLAGS = {"--bin", "--test", "--example", "--bench"}  # followed by a value
+TEST_UNKEYED = {"--locked", "--no-run", "--no-fail-fast", "-q", "--quiet", "-v", "--verbose"}
+TEST_UNKEYED_FLAGS = {"-j", "--jobs", "--message-format", "--color"}  # followed by a value
+
+
+def test_selection(arguments):
+    """The arguments a `cargo test` command line compiles with: its profile flag as written, its package and feature
+    selection and its target filters, in that order. `cargo test --no-run` with them builds the very units that
+    command builds (--no-run only skips running them), so the harness then finds every one fresh: Cargo keys a unit on
+    its profile, features, target and mode, which these decide, and on the environment, which the prebuild shares with
+    the harnesses (run_environment). What it leaves out keys nothing: --locked, -j, --message-format, test name
+    filters and the test binary's own arguments after `--`. --offline (or --frozen) is kept as --offline: it keys no
+    unit, but a harness that forbids the network must not have its prebuild fetch.
+
+    None when the build can't be repeated exactly: an unknown flag, --doc (compiled when run), no -p or --workspace
+    (the selection would depend on the harness's working folder) or another workspace's --manifest-path."""
+    if len(arguments) < 2 or Path(arguments[0]).name.removesuffix(".exe") != "cargo" or arguments[1] != "test":
+        return None
+    arguments = arguments[2:arguments.index("--")] if "--" in arguments else arguments[2:]
+    profile, selection, targets, offline = [], [], [], []
+    index = 0
+    while index < len(arguments):
+        argument = arguments[index]
+        flag, sep, value = argument.partition("=") if argument.startswith("--") else (argument, "", "")
+        if not sep and flag[:2] in ("-p", "-F", "-j") and len(flag) > 2:
+            flag, value, sep = flag[:2], flag[2:], "="
+        if not sep and flag in {*SELECTION_FLAGS, *TEST_TARGET_FLAGS, *TEST_UNKEYED_FLAGS, "--profile", "--manifest-path",
+                                "--exclude"}:
+            if index + 1 >= len(arguments):
+                return None
+            value = arguments[index + 1]
+            index += 1
+        if flag in ("--offline", "--frozen"):
+            offline = ["--offline"]
+        elif flag in ("--release", "-r"):
+            profile = ["--release"]
+        elif flag == "--profile":
+            profile = ["--profile", value]
+        elif flag in SELECTION_FLAGS | {"--exclude"}:
+            selection += ["-p" if flag == "--package" else "--features" if flag == "-F" else flag, value]
+        elif flag in SELECTION_SWITCHES:
+            selection.append("--workspace" if flag == "--all" else flag)
+        elif flag in TEST_TARGETS:
+            targets.append(flag)
+        elif flag in TEST_TARGET_FLAGS:
+            targets += [flag, value]
+        elif flag == "--manifest-path":
+            if not Path(value).is_absolute() or Path(value).resolve() != (ROOT / "Cargo.toml").resolve():
+                return None
+        elif flag.startswith("-") and flag not in TEST_UNKEYED | TEST_UNKEYED_FLAGS:
+            return None
+        index += 1  # anything else is a test name filter
+    if "-p" not in selection and "--workspace" not in selection:
+        return None
+    return [*offline, *profile, *selection, *targets]
+
+
+def cargo_tests(commands):
+    """The distinct test_selection of each `cargo test` a traced harness ran, for the prebuild."""
+    found = []
+    for arguments in commands:
+        selection = test_selection(arguments)
+        if selection is not None and selection not in found:
+            found.append(selection)
+    return found
 
 
 RUST_PATH = re.compile(r"(?<![\w:])((?:crate|self|super)(?:::super)*|[a-z_][a-z0-9_]*)::((?:[A-Za-z_]\w*::)*[A-Za-z_]\w*)")
@@ -707,17 +779,24 @@ def target_packages():
             for target in package["targets"] for kind in target["kind"] if kind in ("example", "bin")}
 
 
-def prebuild_commands(artifacts, packages=None):
+def prebuild_commands(artifacts, packages=None, tests=()):
     """The Cargo runs that build the recorded probes exactly as their harnesses do: one per profile, package and
-    feature selection, and whether examples are among the command's targets (see artifacts_of)."""
+    feature selection, and whether examples are among the command's targets (see artifacts_of).
+
+    tests: recorded test_selection lists, each built by one `cargo test --no-run` of its own, before the builds. A test
+    selection of binaries builds them with its dev-dependencies' features and copies them to the profile folder,
+    where the builds after it put the harnesses' own back."""
+    builds = [["cargo", "test", "--locked", "--no-run", *selection]
+              for selection in sorted({tuple(fast_test_selection(selection)) for selection in tests})]
     groups = {}
     for kind, name, profile, selection, examples in selected_builds(artifacts, packages):
         targets = groups.setdefault((profile, tuple(selection), examples), [])
         target = [f"--{kind}", name] if name else [f"--{kind}"]
         if target not in targets:
             targets.append(target)
-    return [["cargo", "build", "--locked", "--profile", profile, *selection, *(part for target in targets for part in target)]
-            for (profile, selection, _), targets in sorted(groups.items())]
+    return builds + [["cargo", "build", "--locked", "--profile", profile, *selection,
+                      *(part for target in targets for part in target)]
+                     for (profile, selection, _), targets in sorted(groups.items())]
 
 
 def executables(artifacts, packages):
@@ -749,6 +828,12 @@ def selected_builds(artifacts, packages=None):
         if len(artifact) < 5:
             continue
         kind, name, profile, selection, examples = artifact
+        if profile == "release":
+            # Every harness builds in the fast profile now (#19600): a release record is
+            # from before, and is built as the harness builds it now, so the harness doesn't compile it in its own time.
+            # Removable once every runner's harnesses have run since the move to fast (one full parity-main per
+            # runner), and no open branch predates it.
+            profile = "fast"
         owner = (packages or {}).get((kind, name))
         selected = [value for flag, value in zip(selection, selection[1:]) if flag == "-p"]
         if not name and kind in ("bins", "examples") and "horizon-client" in selected \
@@ -758,7 +843,39 @@ def selected_builds(artifacts, packages=None):
         if owner and selected and owner not in selected:
             # A recorded target may have moved packages; retain its feature flags and old selections.
             selection = [*selection, "-p", owner]
+            selected.append(owner)
+        if profile == "fast" and not examples and kind in ("bin", "bins") and selected \
+                and selection == [part for package in selected for part in ("-p", package)] \
+                and set(selected) <= set(fast_bins.PACKAGES):
+            # Records from before tools/fast_bins.py (one selection for every fast program) are built as the harness
+            # builds them now, so their old selection isn't compiled as well. A --bins build is its packages'
+            # programs, named, since the shared selection's --bins would build every package's.
+            # Removable once every runner's harnesses have run since tools/fast_bins.py and recorded the shared
+            # selection (one full parity-main per runner), and no open branch predates it.
+            shared = [part for package in fast_bins.PACKAGES for part in ("-p", package)]
+            names = [name] if name else [target for (other, target), package in (packages or {}).items()
+                                         if other == "bin" and package in selected]
+            if names:
+                for target in names:
+                    yield "bin", target, profile, shared, False
+                continue
         yield kind, name, profile, selection, examples
+
+
+def fast_test_selection(selection):
+    """A recorded test_selection with the release profile (--release, -r) in the fast one, as selected_builds maps
+    release records. Removable with that mapping."""
+    result, index = [], 0
+    while index < len(selection):
+        if selection[index] in ("--release", "-r"):
+            result += ["--profile", "fast"]
+        elif selection[index] == "--profile" and selection[index + 1:index + 2] == ["release"]:
+            result += ["--profile", "fast"]
+            index += 1
+        else:
+            result.append(selection[index])
+        index += 1
+    return result
 
 
 # parity-main's probe prebuild ends the run past this, after its turn on the Mac (tools/compile_lock.py): a prebuild
@@ -766,20 +883,22 @@ def selected_builds(artifacts, packages=None):
 PREBUILD_LIMIT = {"main": 240 * 60}
 
 
-def prebuild(artifacts, jobs):
-    """Build the recorded probes before the harnesses start, so they don't serialise on Cargo's lock.
+def prebuild(artifacts, jobs, tests=()):
+    """Build the recorded probes and test selections (prebuild_commands) before the harnesses start, so they don't
+    serialise on Cargo's lock or compile within their own time limits.
 
     On the self-hosted Mac the Cargo runs wait for a turn on the machine (tools/compile_lock.py), as the job's
-    HORIZON_COMPILE_LOCK_ROLE says: `main` for parity-main, else `pr`."""
+    HORIZON_COMPILE_LOCK_ROLE says: `main` for parity-main, else `pr`. A `pr` job gives the turn back between its runs
+    while a priority job waits."""
     environment = run_environment()
     environment["CARGO_BUILD_JOBS"] = str(jobs)
     errors = ""
     packages = target_packages()
-    commands = prebuild_commands(artifacts, packages)
+    commands = prebuild_commands(artifacts, packages, tests)
     role = os.environ.get("HORIZON_COMPILE_LOCK_ROLE") or "pr"
     timings = PrebuildTimings(environment) if os.environ.get(PREBUILD_TIMINGS) == "1" else None
     try:
-        with compile_lock.Turn(role):
+        with compile_lock.Turn(role) as turn:
             limit = PREBUILD_LIMIT.get(role)
             deadline = time.monotonic() + limit if limit else None
             expired = threading.Event()
@@ -827,8 +946,11 @@ def prebuild(artifacts, jobs):
 
             if timings:
                 timings.stats = stats
-            failed = False  # with the switch on: a call's last attempt exited nonzero
+            failed = False  # a call's last attempt exited nonzero, with or without output
             for number, command in enumerate(commands, 1):
+                if number > 1:
+                    # A pull request's job lets a waiting parity-main or Mac build go first, outside the call's time.
+                    turn.yield_if_ahead()
                 if timings:
                     timings.before_call()
                 started = time.monotonic()
@@ -847,7 +969,7 @@ def prebuild(artifacts, jobs):
                     returncode, output = build(command)
                     lines = lines + output
                 if returncode:
-                    failed = failed or bool(timings)
+                    failed = True
                     errors += "".join(line for _, line in output)
                 summary = report(lambda: f"cargo {number}/{len(commands)}: "
                                          f"{describe_cargo_build(command, lines, started, time.monotonic())}")
@@ -860,6 +982,10 @@ def prebuild(artifacts, jobs):
                     timings.after_call(number, len(commands), summary, keep=not retried)
             report(lambda: describe_machine(os.cpu_count(), load, machine_load()))
             report(lambda: describe_sccache(stats, sccache_stats(environment)))
+        if timings:
+            # Here, not in finally: a cancelled, limit-stopped or raising prebuild doesn't wait on du, and a signal
+            # during du still reaches finish().
+            timings.measure_target()
     finally:
         # After the turn is released (and the limit's error line): only file work on the collection folder.
         if timings:
@@ -889,7 +1015,8 @@ def describe_cargo_build(command, lines, started, ended):
     `Blocking waiting for file lock on <what>` to its next line, or to the end of the run, so it can include silent
     work after the lock was taken."""
     lines = [(at, ANSI_ESCAPE.sub("", line)) for at, line in lines]
-    profile, selection, targets = "dev", [], 0
+    test = command[1:2] == ["test"]  # Cargo's own profile (test) unless one is named
+    profile, selection, targets = None if test else "dev", [], 0
     arguments = iter(command[2:])
     for argument in arguments:
         if argument == "--profile":
@@ -897,8 +1024,8 @@ def describe_cargo_build(command, lines, started, ended):
         elif argument in ("--example", "--bin"):
             next(arguments, None)
             targets += 1
-        elif argument != "--locked":  # --bins and --examples stay as written: how many they build isn't known here
-            selection.append(argument)
+        elif argument not in ("--locked", "--no-run"):  # --bins and --examples stay as written: how many they build
+            selection.append(argument)  # isn't known here
     compiled = sum(1 for _, line in lines if line.lstrip().startswith("Compiling "))
     waits, waiting = {}, None
     for at, line in lines:
@@ -910,7 +1037,8 @@ def describe_cargo_build(command, lines, started, ended):
             waiting = (at, lock.group(1))
     if waiting:
         waits[waiting[1]] = waits.get(waiting[1], 0) + ended - waiting[0]
-    built = " ".join([profile, *selection, *([f"{targets} target{'s' * (targets != 1)}"] if targets else [])])
+    built = " ".join([*(["test"] if test else []), *([profile] if profile else []), *selection,
+                      *([f"{targets} target{'s' * (targets != 1)}"] if targets else [])])
     text = f"{built}: {ended - started:.0f}s, {compiled} crate{'s' * (compiled != 1)} compiled"
     for lock, seconds in waits.items():
         text += f", about {seconds:.0f}s waiting for the {lock} lock (to cargo's next line)"
@@ -994,6 +1122,43 @@ def remove_collection(path):
 
 
 PREBUILD_TIMINGS_NAMES = re.compile(r"cargo-\d{2,}\.html|prebuild-calls\.txt")
+
+
+TARGET_SIZES_TIMEOUT = 30
+PROFILE_FOLDERS = {"debug", "fast", "release"}
+
+
+def target_sizes(target, timeout=TARGET_SIZES_TIMEOUT):
+    """KiB per top-level folder of the build folder (debug, fast, release, ...), from one `du -sk`, which counts each
+    file once and follows no link. runner-gc.sh's MAX_TARGET_GB is set from these (#19465)."""
+    # cargo-timings holds only these reports (kB): left out, so a folder with no build yet reports nothing.
+    folders = sorted(entry.path for entry in os.scandir(target)
+                     if entry.is_dir(follow_symlinks=False) and entry.name != "cargo-timings")
+    if not folders:
+        return {}
+    done = subprocess.run(["du", "-sk", "--", *folders], capture_output=True, text=True, timeout=timeout, check=True,
+                          creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    sizes = {}
+    for line in done.stdout.splitlines():
+        kib, _, path = line.partition("	")
+        # Only cargo's profile names go into the public report; any other folder counts as "other".
+        name = Path(path).name if Path(path).name in PROFILE_FOLDERS else "other"
+        sizes[name] = sizes.get(name, 0) + int(kib)
+    return sizes
+
+
+def describe_target_sizes(sizes):
+    if not sizes:
+        raise ValueError("no build folder yet")  # report() leaves the line out
+    gib = lambda kib: f"{kib / (1 << 20):.1f} GB"
+    parts = ", ".join(f"{name} {gib(kib)}" for name, kib in sorted(sizes.items(), key=lambda item: -item[1]))
+    return f"build folder after the prebuild: {gib(sum(sizes.values()))} ({parts})"
+
+
+def describe_free_disk(target):
+    """The free space left beside the build folder: runner-gc.sh's MAX_TARGET_GB can only grow into it (#19465)."""
+    usage = shutil.disk_usage(target)
+    return f"disk after the prebuild: {usage.free / (1 << 30):.1f} GB free of {usage.total / (1 << 30):.1f} GB"
 
 
 class PrebuildTimings:
@@ -1141,6 +1306,16 @@ class PrebuildTimings:
             dropped.append(largest.stem.removeprefix("cargo-"))
         (self.folder / "prebuild-calls.txt").write_bytes(text)
 
+    def measure_target(self):
+        """The build folder's size line and the disk's free space, after the turn and only when the prebuild ended
+        normally: a cancelled job does not wait on du. A slow or failed du leaves its line out (TARGET_SIZES_TIMEOUT)."""
+        if self.on:
+            target = Path(self.environment["CARGO_TARGET_DIR"])
+            for line in (report(lambda: describe_target_sizes(target_sizes(target))),
+                         report(lambda: describe_free_disk(target))):
+                if line:
+                    self.calls.append(line)
+
     def finish(self):
         """Holds the working folder to PREBUILD_TIMINGS_CAP, checks it holds only regular files of the two kinds,
         then publishes it; anything failing publishes nothing."""
@@ -1231,7 +1406,8 @@ def publish(name, record):
     if record["status"] != "pass" or "key" not in record:
         return
     for path, data in ((SHARED / "passes" / name / f"{record['key']}.json", record),
-                       (SHARED / "dependencies" / f"{name}.json", {k: record[k] for k in ("dependencies", "artifacts")})):
+                       (SHARED / "dependencies" / f"{name}.json",
+                        {k: record[k] for k in ("dependencies", "artifacts", "tests") if k in record})):
         path.parent.mkdir(parents=True, exist_ok=True)
         temporary = path.with_name(f"{path.name}.{os.getpid()}.tmp")
         temporary.write_text(json.dumps(data))
@@ -1293,6 +1469,7 @@ def outcome(name, script, passed, elapsed, trace_path, hasher=None):
         trace = None  # killed before writing it, or the disk was full: the pass can't be keyed
     if trace:
         record["dependencies"], record["artifacts"] = dependencies(trace, harness_settings(script).get("PARITY_RUST_SCOPE"))
+        record["tests"] = cargo_tests(trace["commands"])
         if "peak_bytes" in trace:
             record["peak_bytes"] = trace["peak_bytes"]
         if passed:
@@ -1301,7 +1478,7 @@ def outcome(name, script, passed, elapsed, trace_path, hasher=None):
             record["hashes"] = {path: hasher(ROOT / path)
                                 for path in {*record["dependencies"], *group_files(record["dependencies"])}}
     else:
-        record["dependencies"], record["artifacts"] = [], []
+        record["dependencies"], record["artifacts"], record["tests"] = [], [], []
     return record
 
 
@@ -1423,7 +1600,7 @@ class RemoteExecutor:
     harness it is sent under the same tracer; results come back with the
     content hash of every dependency, so the pass is keyed on exactly what ran."""
 
-    def __init__(self, name, config, artifacts, local_only, timeout):
+    def __init__(self, name, config, artifacts, local_only, timeout, tests=()):
         import threading
         self.name, self.config, self.local_only, self.timeout = name, config, set(local_only), timeout
         self.jobs, self.memory_budget, self.ready, self.dead = 0, 0, False, False
@@ -1431,12 +1608,12 @@ class RemoteExecutor:
         self.lock = threading.Lock()
         self.process = None
         self.mirror = f"{config['root']}/remote/{HOST}{str(ROOT).replace('/', '-')}"
-        threading.Thread(target=self._connect, args=(artifacts,), daemon=True).start()
+        threading.Thread(target=self._connect, args=(artifacts, tests), daemon=True).start()
 
     def _log(self, text):
         print(f"[{self.name}] {text}", flush=True)
 
-    def _connect(self, artifacts):
+    def _connect(self, artifacts, tests=()):
         import shlex
         ssh = ["ssh", "-o", "BatchMode=yes", "-o", "ConnectTimeout=10", "-o", "ServerAliveInterval=30", self.config["ssh"]]
         started = time.monotonic()
@@ -1475,7 +1652,7 @@ class RemoteExecutor:
             self._log(f"worker failed to start, running everything here: {error}")
             self.dead = True
             return
-        self._send({"prebuild": artifacts, "timeout": self.timeout})
+        self._send({"prebuild": artifacts, "tests": list(tests), "timeout": self.timeout})
         self._log(f"synced in {time.monotonic() - started:.0f}s, building probes...")
         for line in self.process.stdout:
             try:
@@ -1582,8 +1759,9 @@ def keep_first_log(label):
 def run(selected, state, hasher, environment_digest, executors, reuse_oracles, rounds=None, known_flaky=None):
     """Run the selected harnesses on the executors. rounds: how many times each must run (default once); its runs
     must agree, and a harness that both passes and fails is reported as flaky and recorded as failing.
-    known_flaky ({name: reason}, tools/parity_hosts.json): a harness listed there that fails its single round runs
-    once more, from scratch; its record keeps `retried` (the first run's log is kept beside its own)."""
+    known_flaky ({name: reason}, tools/parity_hosts.json): a harness listed there that fails its single round is
+    recorded as failed at once and runs once more from scratch as a diagnostic; its record keeps `retried` and
+    `retry_status` (the first run's log is kept beside its own)."""
     records = state["harnesses"]
     rounds = rounds or {}
     known_flaky = known_flaky or {}
@@ -1592,6 +1770,7 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
     queue = sorted((name if index == 1 else f"{name}~{index}" for name in selected for index in range(1, rounds.get(name, 1) + 1)),
                    key=lambda label: (-records.get(harness_of(label), {}).get("seconds", 1e9), label))
     results, retried, busy, done = {}, set(), {}, {}
+    retry_status, cleared_reuse = {}, set()
     home = {}  # where a harness's first round ran: its later rounds run there too, reusing its oracle results
     started_all = time.monotonic()
     local = executors[-1]
@@ -1637,46 +1816,69 @@ def run(selected, state, hasher, environment_digest, executors, reuse_oracles, r
                 queue.insert(0, label)
                 continue
             passed = record["status"] == "pass"
+            where = "" if executor is local else f" on {executor.name}"
+            if label in retried:
+                # Diagnostic fresh rerun after an oracle-reuse failure: never replaces the failure with a pass.
+                print(f"fresh rerun {label}: {'passed' if passed else 'failed'} {record['seconds']:.0f}s{where}",
+                      flush=True)
+                retry_status[name] = "pass" if passed else "fail"
+                if passed:
+                    cleared_reuse.add(name)
+                if name in results:
+                    results[name]["retried"] = "reused oracle results"
+                    results[name]["retry_status"] = retry_status[name]
+                    if passed:
+                        results[name]["oracle_reuse"] = False
+                    save_state(state)
+                continue
+            if name in second_chance:
+                # Diagnostic second run for a known flaky harness: never replaces the failure with a pass.
+                print(f"flaky rerun {label}: {'passed' if passed else 'failed'} {record['seconds']:.0f}s{where}",
+                      flush=True)
+                retry_status[name] = "pass" if passed else "fail"
+                results[name]["retried"] = "known flaky"
+                results[name]["retry_status"] = retry_status[name]
+                save_state(state)
+                continue
+            prev_status = records.get(name, {}).get("status")
             flaky_retry = rounds.get(name, 1) == 1 and base_name(name) in known_flaky
-            if not passed and reused and label == name and records.get(name, {}).get("status") != "fail" \
-                    and not flaky_retry:
-                # A new failure might come from a reused oracle result: run it again from scratch. Later rounds reuse
+            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and name not in cleared_reuse
+            hashes = record.pop("hashes", None)
+            if record["dependencies"]:
+                record["key"] = key_from(record, hashes, environment_digest) if hashes is not None else \
+                    key(record, hasher, environment_digest)
+            tail = "" if passed else f"  ({STATE_DIR / 'logs' / (label + '.log')})"
+            print(f"{'PASS' if passed else 'FAIL'} {label} {record['seconds']:.0f}s{where}{tail}", flush=True)
+            done.setdefault(name, []).append(record)
+            if not passed and reused and label == name and prev_status != "fail" and not flaky_retry:
+                # A new failure might come from a reused oracle result: run it again from scratch as a diagnostic so a
+                # fresh pass clears oracle reuse for next time, while the failure itself stands. Later rounds reuse
                 # what the first just validated, so their failures count (a flaky harness). A known flaky harness
-                # gets its own retry below instead, which keeps reusing oracle results afterwards.
+                # gets its own diagnostic rerun below instead, which keeps reusing oracle results afterwards.
                 retried.add(label)
                 queue.insert(0, label)
                 if os.environ.get("PARITY_KEEP_FIRST_LOGS") == "1":
                     # A hosted runner (parity-hosted.yml) keeps nothing else: the first run's log is the only
                     # evidence of why it failed.
                     keep_first_log(label)
-                print(f"retry {label} without reused oracle results", flush=True)
-                continue
-            # A harness that only passes fresh no longer reuses oracle results.
-            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and not (passed and label in retried)
-            hashes = record.pop("hashes", None)
-            if record["dependencies"]:
-                record["key"] = key_from(record, hashes, environment_digest) if hashes is not None else \
-                    key(record, hasher, environment_digest)
-            where = "" if executor is local else f" on {executor.name}"
-            tail = "" if passed else f"  ({STATE_DIR / 'logs' / (label + '.log')})"
-            print(f"{'PASS' if passed else 'FAIL'} {label} {record['seconds']:.0f}s{where}{tail}", flush=True)
-            done.setdefault(name, []).append(record)
+                print(f"retry {label} without reused oracle results (diagnostic only; failure stands)", flush=True)
             if len(done[name]) < rounds.get(name, 1):
                 continue
             runs = done.pop(name)
-            if runs[0]["status"] != "pass" and flaky_retry and name not in second_chance:
+            record = dict(runs[0], status="pass" if all(run["status"] == "pass" for run in runs) else "fail",
+                          rounds=len(runs))
+            record["oracle_reuse"] = records.get(name, {}).get("oracle_reuse", True) and name not in cleared_reuse
+            if runs[0]["status"] != "pass" and flaky_retry:
                 second_chance.add(name)
                 first_log = keep_first_log(label)
                 print(f"RETRIED {name}: failed, and it is a known flaky harness ({known_flaky[base_name(name)]}): "
-                      f"running it once more (first run's log: {first_log})", flush=True)
+                      f"running it once more as a diagnostic (failure stands; first run's log: {first_log})", flush=True)
                 queue.insert(0, label)
-                continue
-            record = dict(runs[0], status="pass" if all(run["status"] == "pass" for run in runs) else "fail",
-                          rounds=len(runs))
-            if name in second_chance:
                 record["retried"] = "known flaky"
             elif any(harness_of(rl) == name for rl in retried):
                 record["retried"] = "reused oracle results"
+            if name in retry_status:
+                record["retry_status"] = retry_status[name]
             if len({run["status"] for run in runs}) > 1:
                 record["flaky"] = [run["status"] for run in runs]
                 print(f"FLAKY {name}: {', '.join(record['flaky'])} in {len(runs)} runs", flush=True)
@@ -1730,7 +1932,9 @@ def worker_main(shared_local):
     state = load_state()
     hasher = Hasher(state["hashes"])
     process_tree.start_build_server()  # before any build here: the probe build's would start it otherwise
-    built, errors = prebuild(first["prebuild"], default_build_jobs()) if first["prebuild"] else (True, "")
+    tests = first.get("tests", [])
+    built, errors = prebuild(first["prebuild"], default_build_jobs(), tests) if first["prebuild"] or tests \
+        else (True, "")
     executor = LocalExecutor(MACHINE_JOBS, int(memory_available() * 0.75), first["timeout"])
     send({"hello": {"jobs": MACHINE_JOBS, "memory": executor.memory_budget, "built": built, "errors": errors[-4000:]}})
     try:
@@ -2058,8 +2262,8 @@ def platform_skips(config, host=None):
 
 
 def known_flaky(config):
-    """Harnesses tools/parity_hosts.json lists as failing now and then for a cause not fixed yet: one that fails runs
-    once more, and passing then counts, reported as RETRIED. {name: reason}"""
+    """Harnesses tools/parity_hosts.json lists as failing now and then for a cause not fixed yet: one that fails
+    stays failed and runs once more as a diagnostic, reported as RETRIED. {name: reason}"""
     return dict(config.get("known_flaky", {}))
 
 
@@ -2125,21 +2329,22 @@ def named_only(config):
 
 
 def report_retries(results, flaky):
-    """Say loudly which harnesses needed their one retry (a known flaky one, or one that failed with reused oracle
-    results), here and in the CI job's summary: a pass on the retry counts, so this is where flakes stay visible."""
+    """Say loudly which failed harnesses ran a diagnostic rerun (a known flaky one, or one that failed with reused
+    oracle results), here and in the CI job's summary: the failure still stands."""
     def why(name, record):
         if record["retried"] == "known flaky":
             return (f"known flaky: {flaky.get(base_name(name), '?')}; first run's log: "
                     f"{STATE_DIR / 'logs' / (name + '.first-run.log')}")
-        return "its first run reused oracle results; it no longer reuses them" if record["status"] == "pass" else \
-            "its first run reused oracle results"
-    lines = [f"RETRIED {name}: failed, then {'passed' if record['status'] == 'pass' else 'failed again'} on its one "
-             f"retry ({why(name, record)})" for name, record in sorted(results.items()) if record.get("retried")]
+        return "its first run reused oracle results; it no longer reuses them" \
+            if record.get("retry_status") == "pass" else "its first run reused oracle results"
+    lines = [f"RETRIED {name}: failed, then {'passed' if record.get('retry_status') == 'pass' else 'failed again'} on "
+             f"its diagnostic rerun (counts as failed; {why(name, record)})"
+             for name, record in sorted(results.items()) if record.get("retried")]
     for line in lines:
         print(line, flush=True)
     if lines and os.environ.get("GITHUB_STEP_SUMMARY"):
         with open(os.environ["GITHUB_STEP_SUMMARY"], "a", encoding="utf-8") as summary:
-            summary.write("### Harnesses that failed once, then ran again\n" + "".join(f"- {line}\n" for line in lines))
+            summary.write("### Failed harnesses that ran a diagnostic rerun\n" + "".join(f"- {line}\n" for line in lines))
 
 
 def fresh_decisions():
@@ -2336,16 +2541,19 @@ def main():
 
     # The probes the selected harnesses built last time, here or (for those that never ran here) in another
     # worktree. A harness with no record builds its own: building every probe for it would be ~275 binaries.
-    artifacts, built_by = [], {}
+    artifacts, built_by, tests = [], {}, []
     for name in selected:
-        record = records.get(name)
-        if not record or "artifacts" not in record:
+        record = records.get(name) or {}
+        if "artifacts" not in record or "tests" not in record:
+            # A record from before `tests` was recorded takes another worktree's test selections meanwhile.
             template = SHARED / "dependencies" / f"{name}.json"
-            record = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            shared = json.loads(template.read_text(encoding="utf-8")) if template.exists() else {}
+            record = {**shared, **record} if "artifacts" in record else shared
         built_by[name] = recorded_artifacts(record)
         for artifact in built_by[name]:
             if artifact not in artifacts:
                 artifacts.append(artifact)
+        tests += [selection for selection in record.get("tests", []) if selection not in tests]
     config = host_config()
     hosts = [host for host in (config.get("default", []) if args.hosts is None else args.hosts.split(","))
              if host and host != HOST]
@@ -2358,7 +2566,7 @@ def main():
             any(base_name(name) not in config["hosts"][host].get("exclude", {}) for host in hosts)
     if jobs == 0 and not all(elsewhere(name) for name in selected):
         jobs = 1  # harnesses that can only run here still need a slot
-    remotes = [RemoteExecutor(host, config["hosts"][host], artifacts, config.get("local_only", {}), args.timeout)
+    remotes = [RemoteExecutor(host, config["hosts"][host], artifacts, config.get("local_only", {}), args.timeout, tests)
                for host in hosts]
     local = None
     try:
@@ -2366,7 +2574,7 @@ def main():
             process_tree.start_build_server()  # before any build here: the probe build's would start it otherwise
             print("Building probes...", flush=True)
             started = time.monotonic()
-            built, errors = prebuild(artifacts, default_build_jobs())
+            built, errors = prebuild(artifacts, default_build_jobs(), tests)
             if not built:
                 print(printable(errors[-4000:]))
                 print("Probe build failed; harnesses will report their own build errors.", flush=True)
@@ -2402,7 +2610,8 @@ def main():
     report_known_failing(again, passed, known)
     # The new failures' logs first: they are what fails the run.
     for index, name in enumerate(blocking + again):
-        log = STATE_DIR / 'logs' / (name + '.log')
+        first_log = STATE_DIR / 'logs' / (name + '.first-run.log')
+        log = first_log if results[name].get("retried") and first_log.exists() else STATE_DIR / 'logs' / (name + '.log')
         print(f"  {name}: {log}")
         # The end of a harness's output says why it failed, and CI shows only this output.
         if index < FAILURE_TAILS:

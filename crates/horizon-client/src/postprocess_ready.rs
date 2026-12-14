@@ -36,30 +36,23 @@ pub struct PostprocessReady {
 
 impl PostprocessReady {
     /// The chunks a scan of every chunk of `chunks` picks (lit, with marks
-    /// left, their 3×3 columns resident), in the order it picks them: the
-    /// map's own.
+    /// left, their 3×3 columns resident), sorted: the deterministic order
+    /// `postprocess_chunks` applies their marks in (#19444).
     pub fn ready(&mut self, chunks: &ChunkMap) -> Vec<Key> {
         self.sync(chunks);
         // Tested again as the scan tests them, which costs little for the few
         // there are and keeps the scan's answer where `surrounded` and the map's
-        // keys disagree: chunks moved out for a while without an unload, which
-        // `surrounded` still counts.
+        // keys disagree: chunks moved out for a while without an unload (lent
+        // to a region, #16273), which `surrounded` still counts. `take_back`
+        // touches every returned column, so a lent marked chunk is read
+        // again then and rejoins `marked` here.
         let mut ready: Vec<Key> = self
             .ready
             .iter()
             .copied()
             .filter(|&key| ready_in(chunks, key))
             .collect();
-        if ready.len() > 1 {
-            // In the map's order, as the scan took them: what one chunk's marks
-            // update and schedule comes before the next one's.
-            let picked: FxHashSet<Key> = ready.into_iter().collect();
-            ready = chunks
-                .keys()
-                .filter(|key| picked.contains(*key))
-                .copied()
-                .collect();
-        }
+        ready.sort_unstable();
         ready
     }
 
@@ -125,16 +118,18 @@ mod tests {
     use std::sync::Arc;
 
     /// What `Game::postprocess_chunks` scanned before the index: every
-    /// resident chunk, in the map's order.
+    /// resident chunk, sorted as the caller applies them (#19444).
     fn scan(chunks: &ChunkMap) -> Vec<Key> {
-        chunks
+        let mut ready: Vec<Key> = chunks
             .iter()
             .filter(|(_, c)| c.lit && !c.postprocess.is_empty())
             .map(|(k, _)| *k)
             .filter(|&(x, z)| {
                 (-1..=1).all(|dz| (-1..=1).all(|dx| chunks.contains_key(&(x + dx, z + dz))))
             })
-            .collect()
+            .collect();
+        ready.sort_unstable();
+        ready
     }
 
     fn chunk(key: Key, lit: bool, marks: bool) -> Arc<Chunk> {
@@ -148,7 +143,7 @@ mod tests {
 
     /// Loads, neighbours arriving, chunks lit later, marks run, unloads, a
     /// whole-map write, a cleared and a swapped map: the same chunks as the
-    /// scan, in its order, asked at every step.
+    /// scan, in its (sorted) order, asked at every step.
     #[test]
     fn ready_is_the_scan_of_every_chunk() {
         let mut chunks = ChunkMap::default();
@@ -156,9 +151,7 @@ mod tests {
         let mut ask = |chunks: &ChunkMap, expected: &[Key]| {
             let ready = index.ready(chunks);
             assert_eq!(ready, scan(chunks));
-            let mut sorted = ready.clone();
-            sorted.sort_unstable();
-            assert_eq!(sorted, expected);
+            assert_eq!(ready, expected);
         };
         // A 3×3 of lit marked chunks: only its middle is surrounded.
         for z in -1..=1 {
@@ -209,7 +202,7 @@ mod tests {
 
     /// Random loads, unloads, lighting and marks run over a small area, asked
     /// at random pauses so touches pile up between asks, then more touches
-    /// than the map keeps: the scan's chunks, in its order, every time.
+    /// than the map keeps: the scan's chunks, in its (sorted) order, every time.
     #[test]
     fn ready_follows_random_changes_as_the_scan_does() {
         let mut seed = 7u64;
@@ -261,6 +254,31 @@ mod tests {
                 Arc::make_mut(c).lit = i % 2 == 0;
             }
         }
+        assert_eq!(index.ready(&chunks), scan(&chunks));
+    }
+
+    /// Chunks lent to a region (`ChunkMap::lend`, #16273) are absent here
+    /// while lent — `surrounded` still counts them, so only the re-test
+    /// keeps them out — and `take_back` touches every returned column, so a
+    /// marked chunk lent untouched is read again on return and rejoins.
+    #[test]
+    fn ready_survives_lend_and_take_back() {
+        let mut chunks = ChunkMap::default();
+        for z in -1..=1 {
+            for x in -1..=1 {
+                chunks.insert((x, z), chunk((x, z), true, true));
+            }
+        }
+        let mut index = PostprocessReady::default();
+        assert_eq!(index.ready(&chunks), [(0, 0)]);
+        // The centre is lent out untouched: no touch is logged, so the index
+        // is not re-read, but the re-test finds it gone, as the scan does.
+        let lent = chunks.lend(1, |_| Some(0), None);
+        assert_eq!(index.ready(&chunks), scan(&chunks));
+        assert!(index.ready(&chunks).is_empty());
+        // Back again: the returned columns are touched, the centre rejoins.
+        chunks.take_back(lent.into_iter().next().unwrap());
+        assert_eq!(index.ready(&chunks), [(0, 0)]);
         assert_eq!(index.ready(&chunks), scan(&chunks));
     }
 }

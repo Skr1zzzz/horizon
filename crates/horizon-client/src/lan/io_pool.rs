@@ -37,6 +37,10 @@ const WAKER: Token = Token(usize::MAX);
 pub(super) trait Session: Send {
     /// A packet arrived.
     fn packet(&mut self, id: i32, payload: Vec<u8>) -> Verdict;
+    /// Retry an already-decoded packet deferred by ingress backpressure.
+    fn flush_deferred(&mut self) -> Verdict {
+        Verdict::Go
+    }
     /// A packet to send of its own accord now (a keep-alive).
     fn tick(&mut self, now: Instant) -> Option<Vec<u8>>;
     /// The connection is ending, for this reason: no packet arrives after it.
@@ -48,6 +52,8 @@ pub(super) trait Session: Send {
 /// What becomes of a connection after one of its packets.
 pub(super) enum Verdict {
     Go,
+    /// Backpressure: pause reads until the deferred packet fits in the ingress budget.
+    Defer,
     /// Close it now, for this reason.
     Close(String),
     /// Send this body (a disconnect) after what is queued, then close, for this reason.
@@ -166,27 +172,30 @@ impl Outbox {
     /// follows an end, but a close overrides a disconnect still writing.
     /// Past [`MAX_PENDING`] a capped connection closes. The thread to wake, if
     /// this is the first news it has since it last looked.
-    pub(super) fn push(&self, bodies: Vec<Body>, end: Option<End>) -> Option<&Arc<Worker>> {
-        let bodies = bodies
-            .into_iter()
-            .map(|body| Queued {
-                cost: charge(body.retained()),
-                body,
-                prepared: false,
-                pending: self.pending.clone(),
-            })
-            .collect();
-        self.push_queued(bodies, end)
+    pub(super) fn push(&self, mut bodies: Vec<Body>, end: Option<End>) -> Option<&Arc<Worker>> {
+        self.push_from(&mut bodies, end)
     }
-    fn push_queued(&self, bodies: Vec<Queued>, end: Option<End>) -> Option<&Arc<Worker>> {
+    /// Drain `bodies` into the outbox queue while preserving the caller's vector capacity.
+    pub(super) fn push_from(
+        &self,
+        bodies: &mut Vec<Body>,
+        end: Option<End>,
+    ) -> Option<&Arc<Worker>> {
         let mut q = self.queue();
         match (q.at, q.end) {
-            (At::Closed, _) => return None,
+            (At::Closed, _) => {
+                bodies.clear();
+                return None;
+            }
             (_, None) => {
-                if q.bodies.is_empty() {
-                    q.bodies = bodies;
-                } else {
-                    q.bodies.extend(bodies);
+                q.bodies.reserve(bodies.len());
+                for body in bodies.drain(..) {
+                    q.bodies.push(Queued {
+                        cost: charge(body.retained()),
+                        body,
+                        prepared: false,
+                        pending: self.pending.clone(),
+                    });
                 }
                 q.end = if self.capped && self.pending.load(Ordering::Relaxed) > MAX_PENDING {
                     Some(End::Close)
@@ -194,8 +203,14 @@ impl Outbox {
                     end
                 };
             }
-            (_, Some(End::Disconnect)) if end == Some(End::Close) => q.end = end,
-            (_, Some(_)) => return None,
+            (_, Some(End::Disconnect)) if end == Some(End::Close) => {
+                bodies.clear();
+                q.end = end;
+            }
+            (_, Some(_)) => {
+                bodies.clear();
+                return None;
+            }
         }
         let At::Slot(slot) = q.at else {
             return None;
@@ -214,12 +229,18 @@ impl Outbox {
             worker.wake();
         }
     }
+    /// [`Self::push_from`], waking the thread at once.
+    pub(super) fn send_from(&self, bodies: &mut Vec<Body>, end: Option<End>) {
+        if let Some(worker) = self.push_from(bodies, end) {
+            worker.wake();
+        }
+    }
     #[cfg(test)]
     pub(super) fn queued_contents(&self) -> Vec<Vec<u8>> {
         self.queue()
             .bodies
             .iter()
-            .map(|b| b.body.to_vec())
+            .flat_map(|b| b.body.packets().into_iter().map(<[u8]>::to_vec))
             .collect()
     }
     pub(super) fn alive(&self) -> bool {
@@ -255,11 +276,19 @@ impl Outbox {
     /// `room` for them, else only a close. An end stays, so that nothing is
     /// queued after it.
     fn take(&self, room: bool) -> (Vec<Queued>, Option<End>) {
+        let mut bodies = Vec::new();
+        let end = self.take_into(room, &mut bodies);
+        (bodies, end)
+    }
+    fn take_into(&self, room: bool, out: &mut Vec<Queued>) -> Option<End> {
+        out.clear();
         let mut q = self.queue();
         q.listed = false;
-        match room {
-            true => (std::mem::take(&mut q.bodies), q.end),
-            false => (Vec::new(), q.end.filter(|e| *e == End::Close)),
+        if room {
+            std::mem::swap(&mut q.bodies, out);
+            q.end
+        } else {
+            q.end.filter(|e| *e == End::Close)
         }
     }
     fn attach(&self, slot: usize) {
@@ -512,9 +541,13 @@ struct Conn {
     stalled: Option<Instant>,
     /// [`Session::left`] was called: what arrives now is dropped.
     left: bool,
+    /// Session holds an already-decoded packet deferred by ingress backpressure.
+    deferred: bool,
     /// A disconnect is in `out`: nothing more is taken from the outbox.
     draining: bool,
     close_at: Option<Instant>,
+    /// Reusable scratch buffer swapped in `serve` so high-rate ticks avoid `Vec` allocs.
+    serve_buf: Vec<Queued>,
 }
 impl Conn {
     /// Pipe readiness covers incoming data and capacity returned by peer reads.
@@ -573,8 +606,10 @@ impl Conn {
             last_read: now,
             stalled: None,
             left: false,
+            deferred: false,
             draining: false,
             close_at: None,
+            serve_buf: Vec::new(),
         })
     }
 
@@ -595,11 +630,35 @@ impl Conn {
     /// Read and hand over every packet that arrived.
     fn read(&mut self, now: Instant) {
         loop {
+            if self.deferred {
+                if !self.left {
+                    match self.session.flush_deferred() {
+                        Verdict::Go => self.deferred = false,
+                        Verdict::Defer => {
+                            self.last_read = now;
+                            return;
+                        }
+                        Verdict::Close(reason) => return self.end(now, reason),
+                        Verdict::Kick(reason, body) => {
+                            self.deferred = false;
+                            self.kick(now, reason, &body);
+                        }
+                    }
+                } else {
+                    self.deferred = false;
+                }
+                continue;
+            }
             match self.reader.buffered() {
                 Ok(Some((id, payload))) => {
                     if !self.left {
                         match self.session.packet(id, payload) {
                             Verdict::Go => {}
+                            Verdict::Defer => {
+                                self.deferred = true;
+                                self.last_read = now;
+                                return;
+                            }
                             Verdict::Close(reason) => return self.end(now, reason),
                             Verdict::Kick(reason, body) => self.kick(now, reason, &body),
                         }
@@ -624,27 +683,61 @@ impl Conn {
 
     /// Frame `bodies` into `out`, `queued` ones counted off `pending`: false
     /// if one could not be.
-    fn frame(&mut self, now: Instant, bodies: Vec<Queued>, _queued: bool) -> bool {
-        // By value: each body is freed once it is framed, so a large batch (a reopened
-        // world's first view, uncapped in process, #18313) is never held twice.
-        for body in bodies {
-            let result = if body.prepared {
+    fn frame(&mut self, now: Instant, mut bodies: Vec<Queued>, _queued: bool) -> bool {
+        self.frame_drain(now, &mut bodies)
+    }
+
+    fn frame_drain(&mut self, now: Instant, bodies: &mut Vec<Queued>) -> bool {
+        let mut tally = (0, 0);
+        // Drain by value so each body is freed once it is framed (#18313), while keeping buffer capacity.
+        for body in bodies.drain(..) {
+            // A run's packets are framed one by one, each as a body of its own was: the
+            // same frames in the same order, shared as a shared body was.
+            let (result, _framed) = if body.prepared {
                 self.writer.frame_into(&body.body, &mut self.out);
-                Ok(())
+                (Ok(()), 1)
+            } else if let super::Body::Run(run) = &body.body {
+                let mut result = Ok(());
+                let mut framed = 0;
+                for packet in run.packets() {
+                    result = super::conn::frame_body_tallied(
+                        &mut self.writer,
+                        packet,
+                        &mut self.out,
+                        &mut tally,
+                        true,
+                    );
+                    if result.is_err() {
+                        break;
+                    }
+                    framed += 1;
+                }
+                (result, framed)
             } else {
-                super::conn::frame_body(&mut self.writer, &body.body, &mut self.out)
+                (
+                    super::conn::frame_body_tallied(
+                        &mut self.writer,
+                        &body.body,
+                        &mut self.out,
+                        &mut tally,
+                        matches!(body.body, super::Body::Shared(_)),
+                    ),
+                    1,
+                )
             };
             if let Err(e) = result {
+                self.writer.count_frames(tally.0, tally.1);
                 self.end(now, e.to_string());
                 return false;
             }
             #[cfg(any(test, feature = "test-payload-probe"))]
             {
-                self.outbox.probe[6].fetch_add(1, Ordering::Relaxed);
-                self.outbox.probe[7].fetch_add(1, Ordering::Relaxed);
+                self.outbox.probe[6].fetch_add(_framed, Ordering::Relaxed);
+                self.outbox.probe[7].fetch_add(_framed, Ordering::Relaxed);
                 self.outbox.probe[5].store(self.out.len() - self.written, Ordering::Relaxed);
             }
         }
+        self.writer.count_frames(tally.0, tally.1);
         true
     }
 
@@ -682,25 +775,34 @@ impl Conn {
     /// Write what is framed, and frame what the outbox holds, while the
     /// client takes it.
     fn serve(&mut self, now: Instant) {
+        let mut bodies = std::mem::take(&mut self.serve_buf);
+        let mut finished = false;
         loop {
             if !self.flush(now) || self.close_at.is_some() {
-                return;
+                break;
             }
             // A close is seen even while the client takes nothing.
             let room = !self.draining && self.out.len() - self.written <= AHEAD;
-            let (bodies, end) = self.outbox.take(room);
+            let end = self.outbox.take_into(room, &mut bodies);
             if end == Some(End::Close) {
-                return self.end(now, "Disconnected");
-            }
-            if bodies.is_empty() {
+                self.end(now, "Disconnected");
                 break;
             }
-            if !self.frame(now, bodies, true) {
-                return;
+            if bodies.is_empty() {
+                finished = true;
+                break;
+            }
+            if !self.frame_drain(now, &mut bodies) {
+                break;
             }
             self.draining = end == Some(End::Disconnect);
         }
-        if self.draining && self.written == self.out.len() && self.close_at.is_none() {
+        bodies.clear();
+        if bodies.capacity() > 512 {
+            bodies.shrink_to(64);
+        }
+        self.serve_buf = bodies;
+        if finished && self.draining && self.written == self.out.len() && self.close_at.is_none() {
             self.close_at = Some(now + LINGER);
         }
     }
@@ -766,6 +868,12 @@ impl Conn {
     fn sweep(&mut self, now: Instant) {
         if self.close_at.is_some() {
             return;
+        }
+        if !self.left && self.deferred {
+            self.read(now);
+            if self.close_at.is_some() {
+                return;
+            }
         }
         if self
             .stalled
@@ -954,6 +1062,144 @@ mod tests {
         assert!(client.recv().unwrap_err().is_end_of_stream());
         assert_eq!(served.next(), Seen::Left("Disconnected".into()));
         assert_eq!(served.next(), Seen::Closed);
+    }
+
+    /// Real packets of every size around the compression threshold and the length's
+    /// VarInt, some past what a shared frame is kept for.
+    fn run_packets(count: usize) -> Vec<Vec<u8>> {
+        use horizon_protocol::entity_data::{Value, serializer};
+        use horizon_protocol::packets::play::{self, Clientbound as C};
+        [
+            0usize, 1, 3, 20, 21, 22, 40, 60, 100, 300, 3000, 20_000, 2, 2, 7,
+        ]
+        .iter()
+        .cycle()
+        .take(count)
+        .enumerate()
+        .map(|(i, &n)| match i % 4 {
+            // A packet every release has, small.
+            3 => C::RotateHead(play::RotateHead {
+                id: i as i32,
+                head_yaw: i as i8,
+            })
+            .encode(),
+            _ => C::SetEntityData(play::SetEntityData {
+                id: i as i32,
+                values: vec![(0, serializer::BYTE, Value::Byte(i as i8)); n],
+            })
+            .encode(),
+        })
+        .collect()
+    }
+
+    /// Everything a connection writes for `queue`, until it closes: the bytes on the wire.
+    fn wire(
+        compression: Option<i32>,
+        encrypted: bool,
+        queue: impl FnOnce() -> Vec<Body>,
+    ) -> Vec<u8> {
+        use std::io::Read;
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let mut raw = std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        raw.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut server = Connection::from_stream(listener.accept().unwrap().0).unwrap();
+        if let Some(t) = compression {
+            server.set_compression(t);
+        }
+        if encrypted {
+            server.enable_encryption(&[5; 16]);
+        }
+        let served = serve(server, quiet, Duration::from_secs(30));
+        let bodies = queue();
+        let len: usize = bodies.iter().map(|b| charge(b.retained())).sum();
+        served.pending.fetch_add(len, Ordering::Relaxed);
+        served.outbox.send(bodies, Some(End::Disconnect));
+        let mut bytes = Vec::new();
+        let _ = raw.read_to_end(&mut bytes);
+        bytes
+    }
+
+    /// A run of packets (`Body::Run`), framed packet by packet on the connection, is
+    /// written as the same bytes as the packets one by one: on the wire (no client
+    /// decoding in between), with and without compression and encryption, among bodies of
+    /// their own, with some packets that must be compressed in the middle of it, and for
+    /// several connections at once that share the chunks. (A client of an older release
+    /// takes the same per-packet framing; its session has no play state in a test.)
+    #[test]
+    fn a_run_is_written_as_its_packets_are() {
+        use super::super::body::{Run, RunBuilder};
+        let packets = run_packets(300);
+        let mut builder = RunBuilder::default();
+        for p in &packets {
+            builder.push(p);
+        }
+        let chunks = builder.finish();
+        assert!(
+            chunks.len() > 1,
+            "the packets span chunks ({})",
+            chunks.len()
+        );
+        let own = |i: usize| Body::from(packets[i].clone());
+        for compression in [None, Some(64)] {
+            for encrypted in [false, true] {
+                let by_bodies = wire(compression, encrypted, || {
+                    let mut all: Vec<Body> = packets.iter().cloned().map(Body::from).collect();
+                    all.insert(0, own(5));
+                    all.insert(packets.len() + 1, own(6));
+                    all
+                });
+                let by_runs = || {
+                    wire(compression, encrypted, || {
+                        let mut all = vec![own(5)];
+                        for chunk in &chunks {
+                            all.push(Run::new(chunk, 0, chunk.mark()).into_body());
+                        }
+                        all.push(own(6));
+                        all
+                    })
+                };
+                let what = format!("compression {compression:?}, encrypted {encrypted}");
+                assert!(
+                    by_bodies.len() > 100,
+                    "{what}: the packets were written ({})",
+                    by_bodies.len()
+                );
+                // Four connections at once, one set of chunks: the same bytes each.
+                let four: Vec<Vec<u8>> = std::thread::scope(|scope| {
+                    let handles: Vec<_> = (0..4).map(|_| scope.spawn(by_runs)).collect();
+                    handles.into_iter().map(|h| h.join().unwrap()).collect()
+                });
+                for bytes in four {
+                    assert!(bytes == by_bodies, "{what}");
+                }
+            }
+        }
+    }
+
+    /// A run is given to a client of this process (a memory connection) as its packets,
+    /// in order, when an older/other path reads the channel: the connection frames them.
+    #[test]
+    fn a_run_reaches_a_memory_client_as_its_packets() {
+        use super::super::body::{Run, RunBuilder};
+        let packets = run_packets(30);
+        let mut builder = RunBuilder::default();
+        for p in &packets {
+            builder.push(p);
+        }
+        let chunks = builder.finish();
+        let (a, b) = Pipe::pair();
+        let mut client = Connection::local(a);
+        let served = serve(Connection::local(b), quiet, Duration::from_secs(30));
+        let queued: Vec<Body> = chunks
+            .iter()
+            .map(|chunk| Run::new(chunk, 0, chunk.mark()).into_body())
+            .collect();
+        let len: usize = queued.iter().map(|b| charge(b.retained())).sum();
+        served.pending.fetch_add(len, Ordering::Relaxed);
+        served.outbox.send(queued, None);
+        for p in &packets {
+            assert_eq!(client.recv().unwrap(), packet(p));
+        }
     }
 
     #[test]

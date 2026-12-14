@@ -146,6 +146,8 @@ pub struct Report {
     /// The loader's convention biome tags the structures and biome modifiers
     /// name, carried.
     pub convention_biome_tags: usize,
+    /// The loader's convention item tags the recipes name, carried or merged into the mod's.
+    pub convention_item_tags: usize,
 }
 
 fn is_zero(n: &usize) -> bool {
@@ -289,8 +291,9 @@ pub fn properties(blockstate: &Value) -> BTreeSet<String> {
 }
 
 /// A 1.21.1 ingredient (`{"item": id}`, `{"tag": t}` or a list of those) as
-/// 26.3's (`"id"`, `"#t"`, `["id", ...]`); `None` for what has no 26.3 form
-/// (custom ingredient types, tags inside lists).
+/// 26.3's (`"id"`, `"#t"`, `["id", ...]`); one already in 26.3's form as it
+/// is. `None` for what has no 26.3 form (custom ingredient types, tags inside
+/// lists).
 pub fn ingredient(v: &Value) -> Option<Value> {
     match v {
         Value::String(_) => Some(v.clone()),
@@ -306,10 +309,13 @@ pub fn ingredient(v: &Value) -> Option<Value> {
         Value::Array(list) => {
             let ids: Option<Vec<Value>> = list
                 .iter()
-                .map(|x| {
-                    x.get("item")
+                .map(|x| match x {
+                    // 26.3's own list: item ids (a tag can't be in one).
+                    Value::String(id) if !id.starts_with('#') => Some(x.clone()),
+                    _ => x
+                        .get("item")
                         .filter(|_| x.as_object().is_some_and(|o| o.len() == 1))
-                        .cloned()
+                        .cloned(),
                 })
                 .collect();
             match ids? {
@@ -1229,7 +1235,7 @@ pub fn carry(
     facts: Option<&Facts>,
     allowed: &dyn Fn(&str) -> bool,
     pack: &Pack,
-    conventions: &BTreeMap<String, Value>,
+    conventions: &crate::worldgen::LoaderTags,
 ) -> Result<Report, String> {
     let loaded = pack.loaded;
     let id = &info.mod_id;
@@ -1270,6 +1276,9 @@ pub fn carry(
     let mut convention = BTreeSet::new();
     let mut block_loot = BTreeSet::new();
     let mut biome_conventions = BTreeSet::new();
+    // The convention item tags the mod's own item tags include (`#c:dusts/redstone` in its
+    // `c:dusts`): they need the loader's as much as a recipe naming them does.
+    let mut item_tag_conventions = BTreeSet::new();
     let set_tags = crate::worldgen::structure_set_tags(&mut zip);
     let piece_counts = crate::worldgen::piece_counts(&mut zip);
     let mut java_carvers = crate::worldgen::java_carvers(&mut zip);
@@ -1341,6 +1350,13 @@ pub fn carry(
                 && (rel.starts_with("worldgen/") || rel.starts_with("structure/"))
             {
                 report.worldgen += 1;
+            }
+            // Every item tag the mod holds, in its namespaces or added to another's (`c:`).
+            if let Some(("data", _, rest)) = split(&name)
+                && rest.starts_with("tags/item/")
+                && let Ok(v) = serde_json::from_slice::<Value>(&bytes)
+            {
+                crate::worldgen::convention_tags(&v, &mut item_tag_conventions);
             }
             if name.starts_with("assets/")
                 && (rel.starts_with("models/") || rel.starts_with("blockstates/"))
@@ -1631,12 +1647,14 @@ pub fn carry(
     // The loader's convention biome tags the structures, biome modifiers and
     // their tags name (NeoForge's `c:is_plains`...): the game has no loader, so
     // they come along.
-    for tag in crate::worldgen::with_included(&biome_conventions, conventions) {
+    let no_tags = BTreeMap::new();
+    let biomes = conventions.get("worldgen/biome").unwrap_or(&no_tags);
+    for tag in crate::worldgen::with_included(&biome_conventions, biomes) {
         let file = inside.join(format!("data/c/tags/worldgen/biome/{tag}.json"));
         if !file.exists() {
             write(
                 &file,
-                &serde_json::to_vec_pretty(&conventions[&tag]).unwrap_or_default(),
+                &serde_json::to_vec_pretty(&biomes[&tag]).unwrap_or_default(),
             )?;
             report.convention_biome_tags += 1;
         }
@@ -1665,6 +1683,10 @@ pub fn carry(
                 continue;
             };
             let mut v = json!({"template": choice.template, "properties": choice.properties});
+            if !choice.state_properties.is_empty() {
+                v["state_properties"] = json!(choice.state_properties);
+                v["default_state"] = json!(choice.default_state);
+            }
             if block.item == "minecraft:air" {
                 v["item"] = json!(false);
             } else if block.item != *full {
@@ -1792,8 +1814,16 @@ pub fn carry(
             }
         }
     } else {
+        // A block the jar tags `mineable/pickaxe` is stone, not the oak the shape alone guesses:
+        // it neither burns nor takes oak's sounds, tool, hardness or press rules.
+        let pickaxe = tagged_pickaxe(&inside);
         for (b, state) in &blockstates {
-            match block_template(b, state) {
+            let template =
+                block_template(b, state).map(|t| match pickaxe.contains(&format!("{id}:{b}")) {
+                    true => stone_template(t),
+                    false => t,
+                });
+            match template {
                 Some(t) if allowed(t) => {
                     write_decl("block", b, &json!({"template": t}))?;
                     report.blocks.insert(b.clone(), t.to_owned());
@@ -1822,6 +1852,54 @@ pub fn carry(
             }
             write_decl("item", m, &v)?;
             report.items += 1;
+        }
+    }
+    // The loader's own convention item tags the recipes and the mod's own item tags name
+    // (NeoForge's `c:dusts/redstone`, whose members are vanilla's): the game has no loader, so
+    // they come along with the convention tags they include, as NeoForge merges them with the
+    // mods' own. A tag the mod holds itself (or the oracle filled in above) gets the loader's
+    // members added, unless it replaces.
+    let items = conventions.get("item").unwrap_or(&no_tags);
+    let named: BTreeSet<String> = convention
+        .iter()
+        .filter_map(|t| t.strip_prefix("c:"))
+        .map(str::to_owned)
+        .chain(item_tag_conventions)
+        .collect();
+    for tag in crate::worldgen::with_included(&named, items) {
+        let mut loader = items[&tag].clone();
+        renamed_ids(&mut loader);
+        let file = inside.join(format!("data/c/tags/item/{tag}.json"));
+        let merged = match fs::read(&file) {
+            Err(_) => Some(loader),
+            Ok(bytes) => {
+                // A file that isn't a tag object is left as the mod ships it.
+                let Ok(mut own @ Value::Object(_)) = serde_json::from_slice::<Value>(&bytes) else {
+                    continue;
+                };
+                if own["replace"].as_bool() == Some(true) {
+                    continue;
+                }
+                let have = own["values"].as_array().cloned().unwrap_or_default();
+                let added: Vec<Value> = loader["values"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter(|v| !have.contains(v))
+                    .cloned()
+                    .collect();
+                (!added.is_empty()).then(|| {
+                    own["values"] = Value::Array(have.into_iter().chain(added).collect());
+                    own
+                })
+            }
+        };
+        if let Some(tag_file) = merged {
+            write(
+                &file,
+                &serde_json::to_vec_pretty(&tag_file).unwrap_or_default(),
+            )?;
+            report.convention_item_tags += 1;
         }
     }
     let owned: Vec<String> = owned.iter().map(|n| n.to_string()).collect();
@@ -2012,6 +2090,52 @@ fn tagged_armor(inside: &Path) -> BTreeMap<String, &'static str> {
         members(inside, &format!("minecraft:{tag}"), 0, &mut ids);
         for id in ids {
             out.entry(id).or_insert(slot);
+        }
+    }
+    out
+}
+
+/// The stone block of a shape [`TEMPLATES`] guesses as oak: a slab, stairs, button or
+/// pressure plate a pickaxe mines. Other templates have no stone twin and stay as they are.
+fn stone_template(template: &'static str) -> &'static str {
+    match template {
+        "minecraft:oak_slab" => "minecraft:stone_slab",
+        "minecraft:oak_stairs" => "minecraft:stone_stairs",
+        "minecraft:oak_button" => "minecraft:stone_button",
+        "minecraft:oak_pressure_plate" => "minecraft:stone_pressure_plate",
+        other => other,
+    }
+}
+
+/// The blocks the carried `minecraft:mineable/pickaxe` tag names, 1.21's `tags/block` and
+/// 1.20's `tags/blocks`, `#tag`s followed through the carried block tags.
+fn tagged_pickaxe(inside: &Path) -> BTreeSet<String> {
+    // Each tag is read once (repeats and cycles are skipped), with no depth limit, as the
+    // game's resolver does. A bare `#path` is `minecraft:`'s, and a tag's `tags/block/` file
+    // takes precedence over a stale `tags/blocks/` copy the rename kept in place.
+    let mut out = BTreeSet::new();
+    let mut seen = BTreeSet::new();
+    let mut todo = vec!["minecraft:mineable/pickaxe".to_owned()];
+    while let Some(tag) = todo.pop() {
+        if !seen.insert(tag.clone()) {
+            continue;
+        }
+        let (ns, path) = tag.split_once(':').unwrap_or(("minecraft", &tag));
+        let Some(bytes) = ["block", "blocks"].iter().find_map(|folder| {
+            fs::read(inside.join(format!("data/{ns}/tags/{folder}/{path}.json"))).ok()
+        }) else {
+            continue;
+        };
+        let v: Value = serde_json::from_slice(&bytes).unwrap_or_default();
+        for e in v["values"].as_array().into_iter().flatten() {
+            let id = e.as_str().or_else(|| e["id"].as_str()).unwrap_or_default();
+            match id.strip_prefix('#') {
+                Some(t) if t.contains(':') => todo.push(t.to_owned()),
+                Some(t) => todo.push(format!("minecraft:{t}")),
+                None => {
+                    out.insert(id.to_owned());
+                }
+            }
         }
     }
     out
@@ -2336,6 +2460,102 @@ mod tests {
             std::env::temp_dir().join(format!("horizon-{tag}-{}-{nonce}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    /// Without the oracle a slab, stairs, button or pressure plate is guessed from its
+    /// properties alone, which are oak's: one the jar tags `mineable/pickaxe` is stone's
+    /// instead, so it doesn't burn or press like wood. One without the tag stays oak.
+    #[test]
+    fn a_pickaxe_tagged_shape_is_carried_as_stone_not_oak() {
+        let dir = temp_dir("stone-shapes");
+        let jar = dir.join("shapes.jar");
+        let slab = br#"{"variants":{"type=bottom":{"model":"minecraft:block/stone_slab"},"type=top":{"model":"minecraft:block/stone_slab_top"},"type=double":{"model":"minecraft:block/stone"}}}"#;
+        let stairs = br#"{"variants":{"facing=north,half=bottom,shape=straight":{"model":"minecraft:block/stone_stairs"}}}"#;
+        let button = br#"{"variants":{"face=floor,facing=north,powered=false":{"model":"minecraft:block/stone_button"}}}"#;
+        let plate = br#"{"variants":{"powered=false":{"model":"minecraft:block/stone_pressure_plate"},"powered=true":{"model":"minecraft:block/stone_pressure_plate_down"}}}"#;
+        write_jar(
+            &jar,
+            &[
+                ("assets/example/blockstates/test_stone_slab.json", slab),
+                ("assets/example/blockstates/test_stone_stairs.json", stairs),
+                ("assets/example/blockstates/test_stone_button.json", button),
+                ("assets/example/blockstates/test_stone_plate.json", plate),
+                ("assets/example/blockstates/test_plank_slab.json", slab),
+                (
+                    "data/minecraft/tags/block/mineable/pickaxe.json",
+                    br##"{"values":["example:test_stone_slab","example:test_stone_stairs","#example:stone_redstone"]}"##,
+                ),
+                (
+                    "data/example/tags/block/stone_redstone.json",
+                    br#"{"values":["example:test_stone_button",{"id":"example:test_stone_plate","required":false}]}"#,
+                ),
+            ],
+        );
+        let report = carry_alone(&jar, &dir.join("out")).unwrap();
+        assert_eq!(report.blocks["test_stone_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["test_stone_stairs"], "minecraft:stone_stairs");
+        assert_eq!(report.blocks["test_stone_button"], "minecraft:stone_button");
+        assert_eq!(
+            report.blocks["test_stone_plate"],
+            "minecraft:stone_pressure_plate"
+        );
+        assert_eq!(report.blocks["test_plank_slab"], "minecraft:oak_slab");
+    }
+
+    /// The pickaxe tag is followed as the game resolves tags: a bare `#path` is
+    /// `minecraft:`'s, a chain has no depth limit, a tag named twice is read once, and a tag's
+    /// `tags/block/` file wins over a stale `tags/blocks/` copy kept beside it.
+    #[test]
+    fn the_pickaxe_tag_resolves_as_the_game_resolves_tags() {
+        let dir = temp_dir("pickaxe-tags");
+        let jar = dir.join("tags.jar");
+        let slab = br#"{"variants":{"type=bottom":{"model":"minecraft:block/stone_slab"}}}"#;
+        let mut files: Vec<(String, Vec<u8>)> = vec![
+            (
+                "assets/example/blockstates/deep_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "assets/example/blockstates/bare_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "assets/example/blockstates/stale_slab.json".into(),
+                slab.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/block/mineable/pickaxe.json".into(),
+                br##"{"values":["#example:t0","#example:t0","#custom_stone"]}"##.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/block/custom_stone.json".into(),
+                br#"{"values":["example:bare_slab"]}"#.to_vec(),
+            ),
+            (
+                "data/minecraft/tags/blocks/mineable/pickaxe.json".into(),
+                br#"{"values":["example:stale_slab"]}"#.to_vec(),
+            ),
+        ];
+        for i in 0..12 {
+            let next = if i < 11 {
+                format!(r##"{{"values":["#example:t{}","#example:t0"]}}"##, i + 1)
+            } else {
+                r#"{"values":["example:deep_slab"]}"#.to_owned()
+            };
+            files.push((
+                format!("data/example/tags/block/t{i}.json"),
+                next.into_bytes(),
+            ));
+        }
+        let refs: Vec<(&str, &[u8])> = files
+            .iter()
+            .map(|(p, b)| (p.as_str(), b.as_slice()))
+            .collect();
+        write_jar(&jar, &refs);
+        let report = carry_alone(&jar, &dir.join("out")).unwrap();
+        assert_eq!(report.blocks["deep_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["bare_slab"], "minecraft:stone_slab");
+        assert_eq!(report.blocks["stale_slab"], "minecraft:oak_slab");
     }
 
     /// A jar made for 1.20 or older names its data folders as before 1.21 (`recipes/`,
@@ -2860,6 +3080,22 @@ mod tests {
         let mut tag_list = json!({"type": "minecraft:smelting",
             "ingredient": [{"tag": "c:ores"}, {"item": "gem:gem"}]});
         assert!(!upgrade_recipe(&mut tag_list));
+    }
+
+    /// A recipe already in 26.3's form, as a mod made for 26.3 writes it, is
+    /// kept as it is and counted as one that loads: its list of items too.
+    #[test]
+    fn a_recipe_already_in_26_3_form_is_kept() {
+        let list = json!(["minecraft:coal", "minecraft:charcoal"]);
+        assert_eq!(ingredient(&list), Some(list.clone()));
+        let mut torch = json!({"type": "minecraft:crafting_shaped", "pattern": ["X", "#"],
+            "key": {"#": "minecraft:stick", "X": ["minecraft:coal", "minecraft:charcoal"]},
+            "result": {"id": "m:torch", "count": 4}});
+        let before = torch.clone();
+        assert!(upgrade_recipe(&mut torch));
+        assert_eq!(torch, before);
+        // A tag still can't be in a list.
+        assert_eq!(ingredient(&json!(["#c:coal", "minecraft:charcoal"])), None);
     }
 
     /// A nested reference to 1.21.1's built-in empty table becomes an empty
@@ -3517,7 +3753,7 @@ mod tests {
                 ),
             ],
         );
-        let conventions = BTreeMap::from([
+        let biomes = BTreeMap::from([
             (
                 "is_overworld".to_owned(),
                 json!({"values": ["minecraft:plains"]}),
@@ -3531,6 +3767,7 @@ mod tests {
                 json!({"values": ["minecraft:the_end"]}),
             ),
         ]);
+        let conventions = BTreeMap::from([("worldgen/biome".to_owned(), biomes)]);
         let info = crate::jar::JarInfo {
             mod_id: "example".into(),
             ..Default::default()
@@ -3552,6 +3789,141 @@ mod tests {
         );
         assert!(!tags.join("is_end.json").exists());
         assert_eq!(report.convention_biome_tags, 2);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// Recipes, and the mod's own item tags, that name the loader's own convention item tags
+    /// (`#c:dusts/redstone`, whose members are vanilla's) bring them along with the tags they
+    /// include, since the game has no loader to supply them; a tag the mod holds itself gets the
+    /// loader's members added, as NeoForge merges them, unless it replaces. Renamed vanilla ids
+    /// are 26.3's.
+    #[test]
+    fn recipes_bring_the_loader_convention_item_tags_they_name() {
+        let dir = temp_dir("item-conventions");
+        let jar = dir.join("machines.jar");
+        write_jar(
+            &jar,
+            &[
+                (
+                    "data/example/recipe/press.json",
+                    br##"{"type": "minecraft:crafting_shapeless", "ingredients": ["#c:dusts",
+                        "#c:ingots/copper", "#c:chains", "#c:gems/diamond", "#c:rods/wooden",
+                        "#c:conductive"], "result": {"id": "example:press"}}"##,
+                ),
+                (
+                    "data/c/tags/item/conductive.json",
+                    br##"{"values": ["example:wire", "#c:nuggets/copper"]}"##,
+                ),
+                (
+                    "data/c/tags/item/ingots/copper.json",
+                    br##"{"values": ["example:copper_ingot"]}"##,
+                ),
+                (
+                    "data/c/tags/item/gems/diamond.json",
+                    br##"{"replace": true, "values": ["example:diamond"]}"##,
+                ),
+                (
+                    "data/c/tags/item/rods/wooden.json",
+                    br##"["example:stick"]"##,
+                ),
+            ],
+        );
+        let items = BTreeMap::from([
+            (
+                "dusts".to_owned(),
+                json!({"values": ["#c:dusts/redstone", "#c:dusts/glowstone"]}),
+            ),
+            (
+                "dusts/redstone".to_owned(),
+                json!({"values": ["minecraft:redstone"]}),
+            ),
+            (
+                "dusts/glowstone".to_owned(),
+                json!({"values": ["minecraft:glowstone_dust"]}),
+            ),
+            (
+                "ingots/copper".to_owned(),
+                json!({"values": ["minecraft:copper_ingot"]}),
+            ),
+            ("chains".to_owned(), json!({"values": ["minecraft:chain"]})),
+            (
+                "rods/wooden".to_owned(),
+                json!({"values": ["minecraft:stick"]}),
+            ),
+            (
+                "gems/diamond".to_owned(),
+                json!({"values": ["minecraft:diamond"]}),
+            ),
+            (
+                "storage_blocks/redstone".to_owned(),
+                json!({"values": ["minecraft:redstone_block"]}),
+            ),
+            (
+                "nuggets".to_owned(),
+                json!({"values": ["#c:nuggets/copper"]}),
+            ),
+            (
+                "nuggets/copper".to_owned(),
+                json!({"values": ["minecraft:copper_nugget"]}),
+            ),
+        ]);
+        let conventions = BTreeMap::from([("item".to_owned(), items)]);
+        let info = crate::jar::JarInfo {
+            mod_id: "example".into(),
+            ..Default::default()
+        };
+        let pack = Pack {
+            loaded: &|_| true,
+            mods: &|_| false,
+        };
+        let out = dir.join("out");
+        let report = carry(&jar, &info, &out, None, &|_| true, &pack, &conventions).unwrap();
+        let tags = out.join("carry/data/c/tags/item");
+        let tag = |t: &str| -> Value {
+            serde_json::from_slice(&fs::read(tags.join(format!("{t}.json"))).unwrap()).unwrap()
+        };
+        assert_eq!(
+            tag("dusts"),
+            json!({"values": ["#c:dusts/redstone", "#c:dusts/glowstone"]})
+        );
+        assert_eq!(
+            tag("dusts/redstone"),
+            json!({"values": ["minecraft:redstone"]})
+        );
+        assert_eq!(
+            tag("dusts/glowstone"),
+            json!({"values": ["minecraft:glowstone_dust"]})
+        );
+        assert_eq!(
+            tag("ingots/copper"),
+            json!({"values": ["example:copper_ingot", "minecraft:copper_ingot"]}),
+            "the mod's own members, then the loader's"
+        );
+        assert_eq!(tag("chains"), json!({"values": ["minecraft:iron_chain"]}));
+        assert_eq!(
+            fs::read(tags.join("rods/wooden.json")).unwrap(),
+            br##"["example:stick"]"##,
+            "a file that isn't a tag object is the mod's as shipped"
+        );
+        assert_eq!(
+            tag("gems/diamond"),
+            json!({"replace": true, "values": ["example:diamond"]}),
+            "a replacing tag is the mod's alone"
+        );
+        assert_eq!(
+            tag("nuggets/copper"),
+            json!({"values": ["minecraft:copper_nugget"]}),
+            "included by the mod's own c:conductive"
+        );
+        assert!(
+            !tags.join("storage_blocks/redstone.json").exists(),
+            "named by no recipe"
+        );
+        assert!(
+            !tags.join("nuggets.json").exists(),
+            "named by no recipe or tag"
+        );
+        assert_eq!(report.convention_item_tags, 6);
         fs::remove_dir_all(&dir).unwrap();
     }
 

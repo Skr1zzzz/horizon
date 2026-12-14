@@ -14,7 +14,16 @@ impl Hooks for TagReader {
             .key(&mod_api::Identifier::parse("test:ingredients").unwrap())
             .unwrap();
         let members = event.tags.items(tag).unwrap();
-        event.stack.count = if event.tags.is_in_tag(event.stack.item, tag) == Some(true) {
+        // The reverse read agrees with `is_in_tag`: the tag is listed exactly when it holds.
+        let in_tag = event.tags.is_in_tag(event.stack.item, tag) == Some(true);
+        assert_eq!(
+            event
+                .tags
+                .item_tags(event.stack.item)
+                .map(|tags| tags.contains(&tag)),
+            Some(in_tag)
+        );
+        event.stack.count = if in_tag {
             assert_eq!(
                 members
                     .iter()
@@ -85,5 +94,30 @@ fn loot_callbacks_read_current_membership_and_order_after_tag_reload() {
                 assert_eq!(holds, expected_holds);
             }
         },
+    );
+}
+
+#[test]
+fn loot_tags_lists_bound_tag_names_including_empty_without_interning() {
+    use horizon_items::items::{Items, TagRegistry};
+    use mod_api::Tags;
+    use std::collections::HashMap;
+
+    let populated = "test:loot_bound_populated";
+    let empty = "test:loot_bound_empty";
+    let mut items = Items::for_tests(HashMap::new());
+    items.set_tags(
+        TagRegistry::Item,
+        HashMap::from([
+            (populated.into(), vec!["minecraft:stick".into()]),
+            (empty.into(), Vec::new()),
+        ]),
+    );
+    let view = crate::game::loot_tags::LootTags(&items);
+    let id = |s: &str| mod_api::Identifier::parse(s).unwrap();
+    assert_eq!(view.item_tag_names(), Some(vec![id(empty), id(populated)]));
+    assert_eq!(
+        crate::game::loot_tags::LootTags(&TestTags).item_tag_names(),
+        None
     );
 }

@@ -280,6 +280,10 @@ pub struct PostProgram {
     /// vanilla draws it, the disc and the void without blending (`RenderPipelines.SKY`), the stars
     /// with [`STARS_BLEND`] and the sunset fan with `blend`.
     pub vanilla_sky_blends: bool,
+    /// `gbuffers_block` (or its fallback) without a `blend.*` of its own: banner patterns blend
+    /// with [`TRANSLUCENT_BLEND`] (`RenderPipelines.BANNER_PATTERN`), as Iris keeps a render
+    /// type's own blend where a pack doesn't override it. They write no depth either way.
+    pub vanilla_translucent_parts: bool,
     /// Per-buffer blend overrides, keyed by colortex index (not output location).
     pub buffer_blends: Vec<(u32, Option<Blend>)>,
     /// Bit n: `colortex<n>MipmapEnabled` in its fragment stage, so buffer n's mip chain is
@@ -508,6 +512,8 @@ pub struct Post {
     pub sky: Option<PostProgram>,
     /// What draws the sun and moon, between the sunset and the stars.
     pub sky_textured: Option<PostProgram>,
+    /// Independent requests for the sky disc, stars, sun and moon geometry.
+    pub sky_visibility: crate::SkyVisibility,
     /// What draws entities, after terrain.
     pub entities: Option<PostProgram>,
     /// What draws block entities, after terrain.
@@ -758,6 +764,7 @@ pub fn load_post(
         water_undrawn: false,
         sky: None,
         sky_textured: None,
+        sky_visibility: crate::SkyVisibility::parse(properties),
         entities: None,
         block: None,
         block_translucent: None,
@@ -928,7 +935,10 @@ pub fn load_post(
     let (entities, block) = match &inputs.entities {
         Some(i) => (
             entity_blend(gbuffers(&ENTITIES, Group::Gbuffers, i)),
-            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)),
+            entity_blend(gbuffers(&BLOCK, Group::Gbuffers, i)).map(|mut p| {
+                p.vanilla_translucent_parts = blend(properties, &p.name).is_none();
+                p
+            }),
         ),
         None => (None, None),
     };
@@ -1412,6 +1422,7 @@ impl Loader<'_> {
                 buffers: Vec::new(),
                 blend: None,
                 vanilla_sky_blends: false,
+                vanilla_translucent_parts: false,
                 mipmaps: 0,
                 compute,
                 geometry_triangles: 0,
@@ -1516,6 +1527,7 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
+            vanilla_translucent_parts: false,
             mipmaps,
             compute,
             geometry_triangles: 0,
@@ -1653,6 +1665,7 @@ impl Loader<'_> {
             buffers,
             blend: None,
             vanilla_sky_blends: false,
+            vanilla_translucent_parts: false,
             mipmaps: 0,
             compute: Vec::new(),
             geometry_triangles: triangles,

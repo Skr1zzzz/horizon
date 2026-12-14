@@ -30,6 +30,9 @@ pub(crate) enum Ty {
     Named(usize),
     /// `&dyn Trait` or `&mut dyn Trait` (the reference is part of it): a frame resource.
     Dyn(String, bool),
+    /// `&mut dyn FnMut(&str, &str)`: a visitor callback collected as `Vec<(String, String)>`
+    /// across Wire.
+    StrPairVisitor,
     /// `Arc<dyn Trait>` or `Box<dyn Trait>` (`boxed`) of an exported trait: a handler the mod
     /// keeps, crossing as its index.
     Handler(String, bool),
@@ -184,6 +187,9 @@ impl<'a> Types<'a> {
                     .as_ref()
                     .is_some_and(|lifetime| lifetime.ident == "static");
                 match &*reference.elem {
+                    Type::TraitObject(object) if mutable && is_str_pair_visitor(object) => {
+                        Ty::StrPairVisitor
+                    }
                     Type::TraitObject(object) => Ty::Dyn(trait_name(object)?, mutable),
                     Type::Path(path) if path.path.is_ident("str") => Ty::Str(if is_static {
                         Str::Static
@@ -627,6 +633,35 @@ fn primitive(name: &str) -> Option<Ty> {
     })
 }
 
+/// Whether `object` is `FnMut(&str, &str)`.
+fn is_str_pair_visitor(object: &syn::TypeTraitObject) -> bool {
+    if object.bounds.len() != 1 {
+        return false;
+    }
+    let syn::TypeParamBound::Trait(bound) = &object.bounds[0] else {
+        return false;
+    };
+    let Some(segment) = bound.path.segments.last() else {
+        return false;
+    };
+    if segment.ident != "FnMut" {
+        return false;
+    }
+    let PathArguments::Parenthesized(args) = &segment.arguments else {
+        return false;
+    };
+    if !matches!(args.output, syn::ReturnType::Default) || args.inputs.len() != 2 {
+        return false;
+    }
+    args.inputs.iter().all(|ty| {
+        matches!(
+            ty,
+            Type::Reference(r) if r.mutability.is_none()
+                && matches!(&*r.elem, Type::Path(p) if p.path.is_ident("str"))
+        )
+    })
+}
+
 /// A trait object's trait as the generator names it: its last path segment, with its type
 /// arguments as written (`ResourceHandler<ItemResource>`).
 pub(super) fn trait_name(object: &syn::TypeTraitObject) -> Result<String, String> {
@@ -672,21 +707,6 @@ fn generics(item: &Item) -> syn::Generics {
     }
 }
 
-pub(super) fn derives(item: &Item, name: &str) -> bool {
-    let attrs = match item {
-        Item::Struct(item) => &item.attrs,
-        Item::Enum(item) => &item.attrs,
-        _ => return false,
-    };
-    attrs.iter().any(|attr| {
-        attr.path().is_ident("derive")
-            && attr
-                .to_token_stream()
-                .to_string()
-                .split(|c: char| !c.is_alphanumeric() && c != '_')
-                .any(|word| word == name)
-    })
-}
 #[cfg(test)]
 mod tests {
     #[test]

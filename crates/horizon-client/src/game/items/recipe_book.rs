@@ -7,10 +7,14 @@
 #[path = "recipe_book/mod_screen.rs"]
 mod mod_screen;
 
+#[cfg(test)]
+#[path = "recipe_book/animation_draw_tests.rs"]
+mod animation_draw_tests;
+
 use super::{Game, Screen};
 use horizon_client::{
     containers::{BlockEntity, FurnaceKind},
-    hud::{HudBatch, Rect, rgba},
+    hud::{HudAtlas, HudBatch, Rect, rgba},
     items::ItemStack,
     menu::place::{PostPlace, Stacked},
     random_source,
@@ -20,7 +24,7 @@ use horizon_client::{
         Screen as Layout, Search, TabView,
     },
     text::{Style, Text},
-    ui::EditBox,
+    ui::{EditBox, blit_sprite},
 };
 use mod_api::{RecipeTransferCheck, RecipeTransferResult};
 use std::{
@@ -146,6 +150,53 @@ impl TransferChecks {
         self.asked = Some((tag, display_id, now));
         Some(tag)
     }
+
+    fn answer(&self, display_id: i32) -> Option<RecipeTransferCheck> {
+        self.answers
+            .iter()
+            .find(|a| a.display_id == display_id)
+            .map(|a| a.check.clone())
+    }
+
+    fn needs_ask(&self, display_id: i32, now: Instant) -> bool {
+        let waiting = self
+            .asked
+            .is_some_and(|(_, _, at)| now.duration_since(at) < CHECK_WAIT);
+        if waiting {
+            return false;
+        }
+        match self.answers.iter().find(|a| a.display_id == display_id) {
+            None => true,
+            Some(a) => now.duration_since(a.at) >= CHECK_REFRESH,
+        }
+    }
+
+    fn record(
+        &mut self,
+        tag: i32,
+        container: i32,
+        check: RecipeTransferCheck,
+        now: Instant,
+    ) -> bool {
+        if self.asked.map(|(id, _, _)| id) != Some(tag)
+            || self.seen.as_ref().map(|s| s.0) != Some(container)
+        {
+            return false;
+        }
+        let (_, display_id, _) = self.asked.take().unwrap();
+        if let Some(i) = self.answers.iter().position(|a| a.display_id == display_id) {
+            self.answers.remove(i);
+        }
+        if self.answers.len() >= CHECK_KEPT {
+            self.answers.remove(0);
+        }
+        self.answers.push(CheckAnswer {
+            display_id,
+            at: now,
+            check,
+        });
+        true
+    }
 }
 
 /// One answer of `TransferChecks`.
@@ -153,16 +204,12 @@ struct CheckAnswer {
     display_id: i32,
     /// When it came.
     at: Instant,
-    /// How many times it was asked again for this view of the menu.
-    refreshes: u32,
     check: RecipeTransferCheck,
 }
 
 /// How old an answer is asked again while it is wanted (chests beside a
-/// station change without the client seeing it), and how many times for one
-/// view of the menu.
-const CHECK_REFRESH: Duration = Duration::from_secs(2);
-const CHECK_REFRESHES: u32 = 15;
+/// station change without the client seeing it).
+const CHECK_REFRESH: Duration = Duration::from_millis(500);
 /// A request with no answer this long is given up, and another may go.
 const CHECK_WAIT: Duration = Duration::from_millis(500);
 /// The answers kept for one view of the menu.
@@ -191,6 +238,17 @@ fn inside(p: (f32, f32), x: f32, y: f32, w: f32, h: f32) -> bool {
 }
 fn sprite(name: &str) -> String {
     format!("gui/sprites/recipe_book/{name}")
+}
+
+/// `ImageButton.extractContents`: draw the sprite in the 20×18 bounds set by
+/// `AbstractRecipeBookScreen.initButton`, not at its atlas dimensions.
+fn draw_book_button(batch: &mut HudBatch, atlas: &HudAtlas, x: f32, y: f32, hovered: bool) {
+    let sprite = if hovered {
+        "gui/sprites/recipe_book/button_highlighted"
+    } else {
+        "gui/sprites/recipe_book/button"
+    };
+    blit_sprite(batch, atlas, sprite, x, y, 20.0, 18.0, u32::MAX);
 }
 
 impl Game<'_> {
@@ -394,6 +452,7 @@ impl Game<'_> {
                 brewing: &self.stations().brewing,
                 banners: &self.stations().banners,
                 station_recipes: &self.stations().recipes,
+                stonecutting: None,
                 enchantments: &self.stations().enchantments,
                 names: &self.pack.names,
                 trade: None,
@@ -402,6 +461,7 @@ impl Game<'_> {
                 can_equip: None,
                 known_recipes: Some(&self.level.recipe_book),
                 slot_rules: Some(self),
+                item_names: Some(self),
             };
             for i in 0..36 {
                 menu.set_player_item(i, self.inventory[i].clone());
@@ -500,19 +560,19 @@ impl Game<'_> {
                 .or_else(|| r.registries.name(registry, id))
                 .map(str::to_owned)
         };
-        let item = |id: i32| name_of("minecraft:item", id);
         let category = |id: i32| {
             name_of("minecraft:recipe_book_category", id).or_else(|| {
                 horizon_client::recipe_book::Category::from_id(id).map(|c| c.name().to_owned())
             })
         };
-        let tag = |name: &str| items.item_tag_order.get(name).cloned().unwrap_or_default();
         book.use_server_entries(
             entries,
             &horizon_client::recipe_book::PacketNames {
-                item: &item,
+                item: &|id| name_of("minecraft:item", id),
                 category: &category,
-                tag: &tag,
+                tag: &|name| items.item_tag_order.get(name).cloned().unwrap_or_default(),
+                dye: Some(&|id| items.get(id).and_then(|i| i.dye.as_deref())),
+                stack: Some(&|sent| self.to_stack(&Some(sent.clone()))),
             },
         );
     }
@@ -1574,10 +1634,10 @@ impl Game<'_> {
     /// transfer of `display_id` into the open crafting grid. Asked for when
     /// there is no answer for what the client sees now (the window, its state
     /// id, the inventory and the grid), and again every `CHECK_REFRESH` while
-    /// it is wanted, at most `CHECK_REFRESHES` times for that view: chests a
-    /// station takes from change where the client can't see them. One request
-    /// out at a time. None until the answer comes, outside a screen that takes
-    /// recipes, and on a server that doesn't advertise `horizon:recipe_check`.
+    /// it is wanted: chests a station takes from change where the client can't
+    /// see them. One request out at a time. None until the answer comes,
+    /// outside a screen that takes recipes, and on a server that doesn't
+    /// advertise `horizon:recipe_check`.
     pub(in crate::game) fn transfer_recipe_check(
         &mut self,
         display_id: i32,
@@ -1601,9 +1661,12 @@ impl Game<'_> {
             return None;
         }
         let now = Instant::now();
+        let container = self.remote_menu_id();
         let seen = (
-            self.remote_menu_id(),
-            self.remote.as_ref().map_or(0, |r| r.state_id),
+            container,
+            self.remote
+                .as_ref()
+                .map_or(0, |r| r.state_id_for(container)),
             (self.inventory.iter().take(36))
                 .chain(&self.craft_grid)
                 .cloned()
@@ -1616,14 +1679,8 @@ impl Game<'_> {
                 ..Default::default()
             };
         }
-        let answer = (checks.answers.iter()).find(|a| a.display_id == display_id);
-        let ask = match answer {
-            None => true,
-            Some(a) => a.refreshes < CHECK_REFRESHES && now.duration_since(a.at) >= CHECK_REFRESH,
-        };
-        let answer = answer.map(|a| a.check.clone());
-        let waiting = (checks.asked).is_some_and(|(_, _, at)| now.duration_since(at) < CHECK_WAIT);
-        if ask && !waiting {
+        let answer = checks.answer(display_id);
+        if checks.needs_ask(display_id, now) {
             self.ensure_book();
             let id = (self.recipe_ui.book.as_ref())
                 .and_then(|book| book.entries.iter().find(|e| e.display_id == display_id))
@@ -1670,34 +1727,18 @@ impl Game<'_> {
                 missing_cells.push(u32::from(cell));
             }
         }
-        let checks = &mut self.recipe_ui.checks;
-        if reader.remaining() != 0
-            || checks.asked.map(|(id, _, _)| id) != Some(tag)
-            || checks.seen.as_ref().map(|s| s.0) != Some(container)
-        {
+        if reader.remaining() != 0 {
             return;
         }
-        let (_, display_id, _) = checks.asked.take().unwrap();
-        let refreshes = match checks
-            .answers
-            .iter()
-            .position(|a| a.display_id == display_id)
-        {
-            Some(i) => checks.answers.remove(i).refreshes + 1,
-            None => 0,
-        };
-        if checks.answers.len() >= CHECK_KEPT {
-            checks.answers.remove(0);
-        }
-        checks.answers.push(CheckAnswer {
-            display_id,
-            at: Instant::now(),
-            refreshes,
-            check: RecipeTransferCheck {
+        self.recipe_ui.checks.record(
+            tag,
+            container,
+            RecipeTransferCheck {
                 result,
                 missing_cells,
             },
-        });
+            Instant::now(),
+        );
     }
 
     /// `ServerboundPlaceRecipePacket`: the server places the recipe
@@ -1748,7 +1789,7 @@ impl Game<'_> {
     /// The container changed under the book: comparators and saving.
     fn recipe_book_changed(&mut self) {
         if let Some(key) = self.container {
-            self.world.modified.insert((key.0 >> 4, key.2 >> 4));
+            self.world.mark_dirty((key.0 >> 4, key.2 >> 4));
             self.container_changed(key);
         }
     }
@@ -1886,22 +1927,15 @@ impl Game<'_> {
         let book_type = self.active_book()?;
         self.ensure_book();
         if !self.shift_down_or_ctrl() {
-            self.recipe_ui.time += self.frame_ticks;
+            // `RecipeBookComponent.time += a`, `a` the screen's
+            // `getGameTimeDeltaTicks` from `Gui.extractRenderState`.
+            self.recipe_ui.time += self.clock.game_time_delta_ticks();
         }
         let (ox, _) = self.inventory_origin(batch);
         let cursor = self.cursor;
         let (bx, by) = self.book_button_pos(book_type, ox, batch);
         let hover = inside(cursor, bx, by, 20.0, 18.0);
-        batch.sprite(
-            &self.gui.atlas,
-            &sprite(if hover {
-                "button_highlighted"
-            } else {
-                "button"
-            }),
-            bx,
-            by,
-        );
+        draw_book_button(batch, &self.gui.atlas, bx, by, hover);
         self.draw_ghost(batch, book_type);
         let tooltip = if self.book_open(book_type) {
             self.refresh_book_view(book_type);
@@ -1945,7 +1979,7 @@ impl Game<'_> {
                         .map(|e| vec![book.entries[e.0].result.clone()])
                         .collect();
                     let stack = screen::display_stack(&results, self.swap_index());
-                    let item = horizon_client::stations::hover_name(&self.pack.names, &stack);
+                    let item = self.stack_hover_name(&stack);
                     let (x, y) = Self::button_pos(xo, yo, n);
                     in_book(
                         Narratable::recipe(item, b.entries.len() > 1, [x, y, 25.0, 25.0]),
@@ -2161,9 +2195,17 @@ impl Game<'_> {
             text_width: &text_width,
         };
         let calls = screen::draw(&layout);
+        let (panel_x, panel_y) = layout.origin;
         let tooltip = self.paint_book(batch, &calls);
-        // The squeeze animations run down with the frames.
-        let frame = self.frame_ticks;
+        let covers_menu = batch.width < NARROW;
+        self.native_recipe_book_render(
+            batch,
+            [panel_x as f32, panel_y as f32, WIDTH, HEIGHT],
+            covers_menu,
+        );
+        // The squeeze animations run down by the screen's delta ticks
+        // (`RecipeButton.animationTime -= a`).
+        let frame = self.clock.game_time_delta_ticks();
         for e in &mut self.recipe_ui.tab_anim {
             e.1 -= frame;
         }
@@ -2353,10 +2395,78 @@ mod request_generation_tests {
             Some((retry, 42))
         );
     }
+
+    #[test]
+    fn wanted_check_answers_keep_refreshing_without_a_lifetime_cap() {
+        let mut checks = TransferChecks {
+            seen: Some((7, 1, Vec::new())),
+            ..Default::default()
+        };
+        let mut now = Instant::now();
+        for round in 0..25 {
+            assert!(
+                checks.needs_ask(42, now),
+                "round {round} should be eligible to refresh"
+            );
+            let tag = checks.ask(42, now).unwrap();
+            assert!(!checks.needs_ask(42, now));
+            let expected = if round < 24 {
+                RecipeTransferCheck {
+                    result: RecipeTransferResult::Missing,
+                    missing_cells: vec![round],
+                }
+            } else {
+                RecipeTransferCheck {
+                    result: RecipeTransferResult::Moves,
+                    missing_cells: Vec::new(),
+                }
+            };
+            assert!(checks.record(tag, 7, expected.clone(), now));
+            assert_eq!(checks.answer(42), Some(expected));
+            assert!(!checks.needs_ask(42, now));
+            now += CHECK_REFRESH;
+        }
+        assert!(checks.needs_ask(42, now));
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn recipe_book_toggle_uses_the_widget_bounds_and_the_selected_sprite() {
+        use super::*;
+        use horizon_assets::resource_source::ResourceSource;
+
+        let mut atlas = HudAtlas::fonts(&ResourceSource::default()).unwrap();
+        for (name, u0) in [
+            ("gui/sprites/recipe_book/button", 0.0),
+            ("gui/sprites/recipe_book/button_highlighted", 0.25),
+        ] {
+            atlas.sprites.insert(
+                name.into(),
+                Rect {
+                    u0,
+                    v0: 0.0,
+                    u1: u0 + 0.25,
+                    v1: 0.25,
+                    // An animated override of the vanilla button gets a
+                    // square atlas rect rather than the widget's bounds.
+                    w: 18,
+                    h: 18,
+                },
+            );
+        }
+        for (hovered, u0) in [(false, 0.0), (true, 0.25)] {
+            let mut batch = HudBatch::scratch([320, 240]);
+            draw_book_button(&mut batch, &atlas, 5.0, 7.0, hovered);
+            assert_eq!(batch.vertices.len(), 6);
+            assert_eq!(batch.vertices[0].pos, [5.0, 7.0]);
+            assert_eq!(batch.vertices[0].uv, [u0, 0.0]);
+            assert_eq!(batch.vertices[2].pos, [25.0, 25.0]);
+            assert_eq!(batch.vertices[2].uv, [u0 + 0.25, 0.25]);
+        }
+    }
+
     /// `RecipeBookComponent.keyPressed`: Escape closes a narrow window's open
     /// book (`!isOffsetNextToMainGUI`), not the container; a wide window's
     /// book leaves Escape to the container.
