@@ -39,7 +39,8 @@ struct Level {
     carried_at_reward: Vec<u32>,
     /// What the reward does: 0 removes an earlier mob and item, 1 removes
     /// the picking villager and an earlier mob, 2 removes a distant item
-    /// and appends another one (same list length).
+    /// and appends another one (same list length), 3 removes the picked
+    /// item itself.
     reward: u8,
     /// Each pickup shown (`LivingEntity.take`): the collector, then the item.
     taken: Vec<(u32, u32)>,
@@ -99,6 +100,7 @@ impl Level {
                 air: BlockStateId(0),
                 woods: Default::default(),
                 sign_texts: Default::default(),
+                experience: Default::default(),
             },
             world: World::new(BlockStateId(0), 0),
             rewards: 0,
@@ -210,7 +212,14 @@ impl MobLevel for Level {
     fn spawn_item_own(&mut self, _: ItemStack, _: [f64; 3], _: u32) -> Option<u32> {
         unreachable!()
     }
-    fn spawn_item(&mut self, _: ItemStack, _: [f64; 3], _: [f64; 3], _: u32) -> Option<u32> {
+    fn spawn_item(
+        &mut self,
+        _: ItemStack,
+        _: [f64; 3],
+        _: [f64; 3],
+        _: u32,
+        _: Option<[i32; 4]>,
+    ) -> Option<u32> {
         unreachable!()
     }
     fn item_entity_mut(&mut self, _: u32) -> Option<&mut ItemEntity> {
@@ -250,6 +259,10 @@ impl MobLevel for Level {
                 let mut far = item_at(30.5, 64.0, 0.5);
                 far.id = 99;
                 self.dropped.push(far);
+            }
+            3 => {
+                let at = self.dropped.iter().position(|e| e.id == item.id).unwrap();
+                self.dropped.remove(at);
             }
             _ => {
                 self.mobs.remove(0);
@@ -315,6 +328,9 @@ impl VillagerLevel for Level {
         unreachable!()
     }
     fn bonemeal_grow(&mut self, _: BlockPos, _: &mut ItemStack) -> (bool, Option<bool>) {
+        unreachable!()
+    }
+    fn bonemeal_pick(&mut self, _: u32) -> Option<[i32; 3]> {
         unreachable!()
     }
     fn level_event(&mut self, _: LevelEvent) {
@@ -476,4 +492,26 @@ fn a_reward_that_swaps_a_distant_item_keeps_the_rest_of_the_walk() {
     let left: Vec<u32> = level.dropped.iter().map(|e| e.id).collect();
     assert!(left.contains(&13) && left.contains(&99), "{left:?}");
     assert!(!left.contains(&12) && !left.contains(&15) && !left.contains(&11));
+}
+
+/// A reward that removes the picked item itself: the stack has already
+/// gone in by then, and the item is already out of the world, so nothing
+/// is taken or discarded a second time and the rest of the villagers
+/// still loot.
+#[test]
+fn a_reward_that_removes_the_picked_item_leaves_the_stack_in_and_the_pass_going() {
+    let mut level = Level::new();
+    level.reward = 3;
+    villager_pickups(&mut level);
+    assert_eq!(level.rewards, 1);
+    let bread = |id: u32| {
+        let m = level.mobs.iter().find(|m| m.id == id).unwrap();
+        villager::ext(m).map_or(0, |x| x.count_item("minecraft:bread"))
+    };
+    assert_eq!((bread(2), bread(3)), (3, 2), "each takes its bread");
+    assert!(
+        !level.dropped.iter().any(|e| e.id == 12),
+        "the picked item is gone once, by the reward"
+    );
+    assert_eq!(level.taken, [(3, 14)], "no second take for the gone item");
 }

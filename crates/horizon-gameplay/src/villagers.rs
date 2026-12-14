@@ -430,8 +430,11 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             l.on_item_pickup(i, &before);
             if l.mobs().get(i).is_none_or(|m| m.id != id) {
                 let Some(at) = l.villager_index(id) else {
-                    // Gone: this villager takes nothing more, and the
-                    // walk goes on with the next mob on its list.
+                    // Gone: its inventory left the world with it, so adding
+                    // the stack would be unobservable at best and would
+                    // resurrect it at worst; the thrower was already
+                    // credited above. It takes nothing more, and the walk
+                    // goes on with the next mob on its list.
                     break;
                 };
                 i = at;
@@ -441,7 +444,12 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
             // any way at all — removed and appended in one breath, same
             // length and all — so its scan is rebuilt whenever one ran;
             // the other signs cover a callback that acted without a
-            // thrower.
+            // thrower. Rebuilding re-reads the reach, so an item the
+            // reward spawned in reach can be looted in this same pass:
+            // vanilla loots from a list taken once per mob tick, and this
+            // is a deliberate Horizon adaptation — the rebuild is what
+            // keeps the walk's indices valid after a callback that may
+            // mutate the world mid-pass.
             if before.thrower.is_some()
                 || l.dropped().get(j).is_none_or(|e| e.id != before.id)
                 || l.dropped().len() != count
@@ -454,6 +462,11 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                 let next_entity = l.parts().next_entity;
                 scan = near_items.scan(l.dropped(), next_entity, reach);
                 let Some(k) = l.dropped().iter().position(|e| e.id == before.id) else {
+                    // The reward removed the picked item itself: the
+                    // stack is already in (above) and the item is already
+                    // out of the world, so `take`/`discard` below would
+                    // double-remove it. Restart from the start so the
+                    // shifts skip nothing.
                     j = 0;
                     continue;
                 };
