@@ -178,6 +178,13 @@ pub fn clientbound(
             Some(first),
         )));
     }
+    // The 26.1 login step and final spawn-info read both consume the old
+    // dimension name. Keep the same connection snapshot across the two reads.
+    let _legacy_dimensions = if matches!((state, id), (State::Play, cb::LOGIN | cb::RESPAWN)) {
+        session.legacy_registry_context()
+    } else {
+        None
+    };
     // A release at a time: an older server's packets are brought to 26.2's layout first, oldest step first.
     let mut before: Option<Vec<u8>> = None;
     type Step = fn(&Session, State, i32, &[u8]) -> Result<Option<Vec<u8>>>;
@@ -248,8 +255,14 @@ pub fn clientbound(
         }
         (State::Play, cb::LEVEL_CHUNK_WITH_LIGHT) => chunk(session, ids, payload)?,
         (State::Play, cb::LIGHT_UPDATE) => light_update(payload)?,
-        (State::Play, cb::UPDATE_ADVANCEMENTS) => advancements(ids, payload)?,
-        (State::Play, cb::LEVEL_PARTICLES) => particles(ids, payload)?,
+        (State::Play, cb::UPDATE_ADVANCEMENTS) => {
+            let _legacy = session.legacy_item_context();
+            advancements(ids, payload)?
+        }
+        (State::Play, cb::LEVEL_PARTICLES) => {
+            let _legacy = session.legacy_item_context();
+            particles(ids, payload)?
+        }
         (State::Play, cb::EXPLODE) => {
             // 26.3 adds whether the blast's sound plays, last; 26.2 always played it.
             let mut body = payload.to_vec();
@@ -330,7 +343,10 @@ pub fn clientbound(
             strip_id(p.encode())
         }
         (State::Play, cb::SET_ENTITY_DATA) if session.version.at_most(ServerVersion::V1_21_11) => {
-            let mut p = decode_play(ids, id, payload)?;
+            let mut p = {
+                let _legacy = session.legacy_item_context();
+                decode_play(ids, id, payload)?
+            };
             if let play::Clientbound::SetEntityData(d) = &mut p {
                 if session.version.at_most(ServerVersion::V1_20_3) {
                     v1_20_3::entity_data(session, d);
@@ -356,18 +372,25 @@ pub fn clientbound(
         }
         (
             State::Play,
-            cb::SET_ENTITY_DATA
-            | cb::CONTAINER_SET_CONTENT
+            cb::CONTAINER_SET_CONTENT
             | cb::CONTAINER_SET_SLOT
             | cb::SET_CURSOR_ITEM
-            | cb::SET_PLAYER_INVENTORY
+            | cb::SET_PLAYER_INVENTORY,
+        ) => {
+            let _legacy = session.legacy_item_context();
+            redecode(ids, id, payload)?
+        }
+        (
+            State::Play,
+            cb::SET_ENTITY_DATA
             | cb::SET_EQUIPMENT
             | cb::MERCHANT_OFFERS
             | cb::SOUND
             | cb::SOUND_ENTITY
             | cb::RECIPE_BOOK_ADD
             | cb::PLACE_GHOST_RECIPE
-            | cb::COMMANDS,
+            | cb::COMMANDS
+            | cb::AWARD_STATS,
         ) => redecode(ids, id, payload)?,
         _ => return Ok(Some((id, before.or(normalized_text)))),
     };
@@ -497,12 +520,64 @@ pub fn serverbound(
             };
             renumbered(id, body)
         }
-        // 26.3 also states where the client was teleported to; 26.2 only the teleport's id.
+        // 26.3 folded the confirming MovePlayerPosRot into AcceptTeleportation; older
+        // servers expect AcceptTeleportation followed by MovePlayerPosRot (1.21.3 sends
+        // MovePlayerPosRot first, then AcceptTeleportation). AcceptTeleportation carries
+        // no on-ground/horizontal-collision flags, so the synthesized move hardcodes 0;
+        // the next real move packet corrects them.
         (State::Play, sb::ACCEPT_TELEPORTATION) => {
             let mut r = Reader::new(payload);
-            let mut w = Writer::new();
-            w.varint(r.varint()?);
-            renumbered(id, w.data)
+            let teleport = r.varint()?;
+            let x = r.f64()?;
+            let y = r.f64()?;
+            let z = r.f64()?;
+            let yaw = r.f32()?;
+            let pitch = r.f32()?;
+            if r.remaining() != 0 {
+                return Err(crate::Error::new(format!(
+                    "trailing bytes in AcceptTeleportation: {}",
+                    r.remaining()
+                )));
+            }
+
+            let Some(accept_id) = session
+                .version
+                .serverbound_id(State::Play, sb::ACCEPT_TELEPORTATION)
+            else {
+                return Ok(None);
+            };
+            let mut accept_w = Writer::new();
+            accept_w.varint(teleport);
+            let accept_payload = accept_w.data;
+
+            let Some(pos_rot_id) = session
+                .version
+                .serverbound_id(State::Play, sb::MOVE_PLAYER_POS_ROT)
+            else {
+                return Ok(Some((accept_id, accept_payload)));
+            };
+            let mut pos_rot_w = Writer::new();
+            pos_rot_w.f64(x);
+            pos_rot_w.f64(y);
+            pos_rot_w.f64(z);
+            pos_rot_w.f32(yaw);
+            pos_rot_w.f32(pitch);
+            pos_rot_w.u8(0);
+            let pos_rot_payload = pos_rot_w.data;
+
+            if session.version == ServerVersion::V1_21_3 {
+                let mut follow = Writer::new();
+                follow.varint(accept_id);
+                follow.bytes(&accept_payload);
+                session.outgoing.lock().unwrap().push(follow.data);
+                Ok(Some((pos_rot_id, pos_rot_payload)))
+            } else {
+                let mut follow = Writer::new();
+                follow.varint(pos_rot_id);
+                follow.bytes(&pos_rot_payload);
+                session.outgoing.lock().unwrap().push(follow.data);
+                Ok(Some((accept_id, accept_payload)))
+            }
         }
         // 26.3 inserted CHANGE_DESTROY_DIRECTION at 1; 26.2 has no such action.
         (State::Play, sb::PLAYER_ACTION) => {
@@ -547,6 +622,7 @@ pub fn serverbound(
         (State::Play, sb::SET_CREATIVE_MODE_SLOT | sb::CONTAINER_CLICK) => {
             let p = play::Serverbound::decode(id, payload)?;
             let payload = {
+                let _legacy = session.legacy_item_context();
                 let _down = ids::renumbering(ids, Way::Down);
                 strip_id(p.encode())
             };
@@ -1645,7 +1721,6 @@ pub(crate) mod client_layout_v1_21_4 {
             return Ok(None);
         }
         Ok(Some(match id {
-            cb::EXPLODE => explode_up(payload)?,
             cb::PLAYER_CHAT => player_chat_up(payload)?,
             cb::SET_PLAYER_TEAM => team_up(payload)?,
             cb::UPDATE_ADVANCEMENTS => advancements_up(payload),
@@ -1676,25 +1751,6 @@ pub(crate) mod client_layout_v1_21_4 {
             .position(|n| *n == name)
             .map(|i| i as i32)
             .ok_or_else(|| crate::Error::new(format!("unknown team enum {name}")))
-    }
-
-    /// The explosion's player knockback: 1.21.4 writes a double, then two floats; 1.21.5 three doubles.
-    #[cfg(test)]
-    fn explode_up(payload: &[u8]) -> Result<Vec<u8>> {
-        let mut r = Reader::new(payload);
-        let mut w = Writer::new();
-        for _ in 0..3 {
-            w.f64(r.f64()?);
-        }
-        let knockback = r.bool()?;
-        w.bool(knockback);
-        if knockback {
-            w.f64(r.f64()?);
-            w.f64(f64::from(r.f32()?));
-            w.f64(f64::from(r.f32()?));
-        }
-        w.bytes(r.rest());
-        Ok(w.data)
     }
 
     /// A player chat with the global index 1.21.5 starts it with.
@@ -1958,10 +2014,13 @@ pub(crate) mod client_layout_v1_21_4 {
     pub(crate) fn chunks_biomes_up(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
         let mut w = Writer::new();
-        w.i32(r.i32()?);
-        w.i32(r.i32()?);
-        let data = r.byte_array(r.remaining())?;
-        w.byte_array(&sections_up(&data, true)?);
+        let n = r.count(r.remaining())?;
+        w.varint(n as i32);
+        for _ in 0..n {
+            w.i64(r.i64()?);
+            let data = r.byte_array(2_097_152)?;
+            w.byte_array(&sections_up(&data, true)?);
+        }
         w.bytes(r.rest());
         Ok(w.data)
     }
@@ -2102,8 +2161,8 @@ pub(crate) mod client_layout_v1_21_8 {
 
 /// 1.20.6 to 1.21 (protocol 766 to 767): the mirror of `client_session::step_1_20_6`. Clientbound, from the two
 /// Packets pages:
-/// - `explode`'s sound is a sound event holder in 1.21 (a VarInt, 0 for an inline one, then the location and the
-///   range); 1.20.6 sends the inline one alone.
+/// - `explode`'s sound is a sound event holder in both (a VarInt, 0 for an inline one, then the location and the
+///   range; javap on both clients' `ClientboundExplodePacket`), so it is the same bytes.
 /// - `projectile_power` is one double, the power, in 1.21; 1.20.6 sends the vector.
 /// - `merchant_offers`: a trade's costs are trade items in 1.21 (an item id, a count and the components they add,
 ///   no stack flag), and the second cost is optional. The stacks are read under 1.20.6's ids and components.
@@ -2113,10 +2172,12 @@ pub(crate) mod client_layout_v1_21_8 {
 ///
 /// Not translated: the entity data serializers (the list of 1.20.6 and 1.21 is not in the wiki pages we have).
 pub(crate) mod client_layout_v1_20_6 {
+    #[cfg(test)]
     use super::*;
 
     /// The bytes of 1.20.6's stack (a Slot, its components read under 1.20.6's ids) at `r`, which moves past them.
     /// A stack with no components is measured alone; the stack codec only reads the ones that have some.
+    #[cfg(test)]
     pub(crate) fn slot<'a>(
         payload: &'a [u8],
         r: &mut Reader<'a>,
@@ -2163,8 +2224,7 @@ pub(crate) mod client_layout_v1_20_6 {
         })
     }
 
-    /// explode: the sound is a holder in 1.21, and an inline one (0) here; the two explosion particles have no
-    /// data, so they are read as their ids alone.
+    /// explode: the sound is a holder in both releases; the packet is the same bytes.
     #[cfg(test)]
     fn explode(payload: &[u8]) -> Result<Vec<u8>> {
         let mut r = Reader::new(payload);
@@ -2177,7 +2237,6 @@ pub(crate) mod client_layout_v1_20_6 {
         r.varint()?; // the large explosion particle's id
         let mut w = Writer::new();
         w.bytes(r.since(0));
-        w.varint(0);
         w.bytes(r.rest());
         Ok(w.data)
     }
@@ -2599,6 +2658,30 @@ pub(crate) mod client_layout_v1_21_1 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn award_stats_take_the_pinned_ids_through_translate() {
+        let session = Session::new(ServerVersion::V1_21_11);
+        // 1.21.11 numbers: crafted emerald 899 (1013 pinned), custom bell_ring 70 (71).
+        let mut w = Writer::new();
+        w.varint(2);
+        for (kind, value, count) in [(1, 899, 3), (8, 70, 5)] {
+            w.varint(kind);
+            w.varint(value);
+            w.varint(count);
+        }
+        let (id, body) = clientbound(
+            &session,
+            State::Play,
+            packet_ids::play::clientbound::AWARD_STATS,
+            &w.data,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(id, packet_ids::play::clientbound::AWARD_STATS);
+        let stats = play::StatList::read(&mut Reader::new(&body.unwrap())).unwrap();
+        assert_eq!(stats, vec![(1, 1013, 3), (8, 71, 5)]);
+    }
 
     #[test]
     fn a_1_21_11_unknown_entity_is_dropped_and_vanilla_entities_are_remapped() {
@@ -3092,5 +3175,80 @@ mod sign_update_tests {
         w.data.pop();
         w.varint(0); // the back
         assert_eq!(sign_update(&w.data).unwrap()[8], 0);
+    }
+}
+
+#[cfg(test)]
+mod accept_teleportation_tests {
+    use super::*;
+
+    #[test]
+    fn synthesizes_move_player_pos_rot_for_pre_26_3_versions() {
+        let mut input = Writer::new();
+        input.varint(42);
+        input.f64(12.5);
+        input.f64(64.0);
+        input.f64(-3.25);
+        input.f32(90.0);
+        input.f32(-15.5);
+
+        let mut expected_accept = Writer::new();
+        expected_accept.varint(42);
+        let mut expected_pos_rot = Writer::new();
+        expected_pos_rot.f64(12.5);
+        expected_pos_rot.f64(64.0);
+        expected_pos_rot.f64(-3.25);
+        expected_pos_rot.f32(90.0);
+        expected_pos_rot.f32(-15.5);
+        expected_pos_rot.u8(0);
+
+        for version in [
+            ServerVersion::V1_21_1,
+            ServerVersion::V1_21_3,
+            ServerVersion::V1_21_4,
+            ServerVersion::V1_21_11,
+            ServerVersion::V26_2,
+        ] {
+            let session = Session::new(version);
+            let accept_id = version
+                .serverbound_id(
+                    State::Play,
+                    packet_ids::play::serverbound::ACCEPT_TELEPORTATION,
+                )
+                .unwrap();
+            let pos_rot_id = version
+                .serverbound_id(
+                    State::Play,
+                    packet_ids::play::serverbound::MOVE_PLAYER_POS_ROT,
+                )
+                .unwrap();
+
+            let (primary_id, primary_payload) = serverbound(
+                &session,
+                State::Play,
+                packet_ids::play::serverbound::ACCEPT_TELEPORTATION,
+                &input.data,
+            )
+            .unwrap()
+            .unwrap();
+
+            let outgoing = session.take_outgoing();
+            assert_eq!(outgoing.len(), 1, "version {version:?}");
+            let mut r = Reader::new(&outgoing[0]);
+            let follow_id = r.varint().unwrap();
+            let follow_payload = r.rest().to_vec();
+
+            if version == ServerVersion::V1_21_3 {
+                assert_eq!(primary_id, pos_rot_id);
+                assert_eq!(primary_payload, expected_pos_rot.data);
+                assert_eq!(follow_id, accept_id);
+                assert_eq!(follow_payload, expected_accept.data);
+            } else {
+                assert_eq!(primary_id, accept_id, "version {version:?}");
+                assert_eq!(primary_payload, expected_accept.data, "version {version:?}");
+                assert_eq!(follow_id, pos_rot_id, "version {version:?}");
+                assert_eq!(follow_payload, expected_pos_rot.data, "version {version:?}");
+            }
+        }
     }
 }

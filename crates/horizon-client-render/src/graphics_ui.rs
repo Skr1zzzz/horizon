@@ -9,7 +9,7 @@ use crate::{
     graphics::{
         EntityCullingMode, FarDetail, FrameGeneration, GpuCullingMode, GraphicsApi, HdrLook,
         HdrMode, HdrSetup as Setup, LeafCullingMode, Overlay, Pacing, ParallelTickMode,
-        ParticleCullingMode, PresentMode, Preset, Upscaling,
+        ParticleCullingMode, PresentMode, Preset, RayTracingMode, Upscaling,
     },
     graphics_style::Cost,
     lang,
@@ -19,8 +19,38 @@ use crate::{
     text::Text,
 };
 
+mod benchmark;
+pub use benchmark::{
+    BenchmarkAction, BenchmarkChange, BenchmarkOutcome, BenchmarkResult, BenchmarkRow,
+    BenchmarkView,
+};
+
 /// The language key of the screen's name.
 const TITLE: &str = "Graphics";
+
+/// The language key of the Performance page's warning while the OS's energy saver is on: the
+/// system's own switch, which these settings don't set. The page says that and nothing more;
+/// whether and how much it costs frames is the system's business, not this screen's.
+const OS_ENERGY_SAVER: &str = "horizon.graphics.os_energy_saver";
+
+/// The language key of the page's warning while the OS holds the CPU below full speed for heat:
+/// that one does slow the game, and the page says so in the warning colour above its description.
+const OS_THERMAL_LIMIT: &str = "horizon.graphics.os_thermal_limit";
+
+/// What the OS reports about this machine right now, as the key of the warning the Performance page
+/// shows, or `None` while it reports nothing (`horizon_system::power`). The thermal limit wins when
+/// both are on: it is the one that costs frames.
+fn os_limit() -> Option<&'static str> {
+    let sample = horizon_system::power::sample();
+    if !sample.limited() {
+        return None;
+    }
+    Some(if sample.thermal.limited() {
+        OS_THERMAL_LIMIT
+    } else {
+        OS_ENERGY_SAVER
+    })
+}
 
 /// The screen's pages, in its order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -33,15 +63,17 @@ pub enum Page {
     Advanced,
     /// HDR output's own settings.
     Hdr,
+    Benchmark,
 }
 impl Page {
-    pub const ALL: [Page; 6] = [
+    pub const ALL: [Page; 7] = [
         Page::General,
         Page::Quality,
         Page::Performance,
         Page::Shaders,
         Page::Advanced,
         Page::Hdr,
+        Page::Benchmark,
     ];
     pub fn name(self) -> &'static str {
         match self {
@@ -51,6 +83,7 @@ impl Page {
             Page::Shaders => "Shaders",
             Page::Advanced => "Advanced",
             Page::Hdr => "HDR",
+            Page::Benchmark => benchmark::NAME,
         }
     }
     /// What the page holds, in the strip while no setting is pointed at.
@@ -62,6 +95,7 @@ impl Page {
             Page::Shaders => "Shader packs, Horizon's and shaders/ folder ones, and their options.",
             Page::Advanced => "How frames reach the screen, and the performance overlay.",
             Page::Hdr => "Brighter-than-white output on an HDR display.",
+            Page::Benchmark => benchmark::ABOUT,
         }
     }
 }
@@ -72,8 +106,6 @@ pub enum H {
     Preset,
     LodDistance,
     FarDetail,
-    BlueMapAutoDetect,
-    BlueMapRadius,
     CaveCulling,
     GpuCulling,
     EntityCulling,
@@ -119,6 +151,8 @@ pub enum H {
     HdrLook,
     BatteryMode,
     ShadowCache,
+    /// Hardware ray tracing for packs that declare it (`Graphics::ray_tracing`): Auto, On or Off.
+    RayTracing,
     /// Opens the shader pack list (`options_ui::Page::ShaderPacks`).
     ShaderPacks,
     GraphicsApi,
@@ -131,6 +165,7 @@ pub enum Item {
     Horizon(H),
     /// A Horizon extra that changes the picture (`extras::Item`, kept in `horizon-extras.txt`).
     Extra(crate::extras::Item),
+    Benchmark(BenchmarkRow),
 }
 
 #[derive(Clone, Copy)]
@@ -165,12 +200,6 @@ fn e(item: crate::extras::Item, cost: Cost) -> Setting {
 /// Every page's settings, in named groups of related rows.
 pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
     use Cost::*;
-    // Suggested, never switched on, where far terrain costs the GPU most.
-    let far = if crate::graphics::reduced_far_detail_suggested() {
-        "Reduced draws far terrain coarser: faster on this integrated GPU."
-    } else {
-        "Reduced draws far terrain coarser, for GPUs it slows down."
-    };
     let mut pages = vec![
         (
             Page::General,
@@ -201,18 +230,12 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         h(
                             H::LodDistance,
                             Medium,
-                            "Coarse distant terrain in local worlds. Integrated GPUs stop at 128 chunks.",
-                        ),
-                        h(H::FarDetail, Medium, far),
-                        h(
-                            H::BlueMapAutoDetect,
-                            None,
-                            "On servers, finds their BlueMap web map for far terrain. Next join.",
+                            "Coarse distant terrain in local worlds.",
                         ),
                         h(
-                            H::BlueMapRadius,
-                            None,
-                            "How far around you BlueMap tiles are downloaded. Next join.",
+                            H::FarDetail,
+                            Medium,
+                            "Reduced draws far terrain coarser, for GPUs it slows down.",
                         ),
                         v(
                             Opt::SimulationDistance,
@@ -348,6 +371,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                             Opt::CutoutLeaves,
                             Medium,
                             "Leaves with see-through gaps. Off draws them solid.",
+                        ),
+                        v(
+                            Opt::BetterGrass,
+                            Low,
+                            "horizon.options.better_grass.tooltip",
                         ),
                         v(
                             Opt::ImprovedTransparency,
@@ -551,6 +579,11 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
                         Saves,
                         "Reuses the pack shadow map when sun, view and world match. Off by default.",
                     ),
+                    h(
+                        H::RayTracing,
+                        High,
+                        "Ray tracing for packs that use it: Auto as the pack asks, On always, Off never.",
+                    ),
                 ],
             )],
         ),
@@ -671,8 +704,6 @@ pub fn rows() -> Vec<(Page, Vec<(&'static str, Vec<Setting>)>)> {
     pages
 }
 
-/// BlueMap download radii, in chunks.
-const BLUE_MAP_RADII: [u32; 5] = [16, 32, 64, 128, 256];
 const UPLOAD_STEPS: [u32; 8] = [0, 256, 512, 1024, 2048, 4096, 8192, 16384];
 /// What the LOD Distance slider stops at, in chunks: off, fine steps up to 256
 /// for a short ring of far terrain past a small render distance (a phone or an
@@ -888,11 +919,6 @@ impl H {
                 n => labelled("LOD Distance", lang::tr("%s chunks", &[&n])),
             },
             H::FarDetail => labelled("Far Detail", g.far_detail.label()),
-            H::BlueMapAutoDetect => labelled("Find BlueMap", on_off(g.blue_map.auto_detect)),
-            H::BlueMapRadius => labelled(
-                "BlueMap Radius",
-                lang::tr("%s chunks", &[&g.blue_map.radius_chunks()]),
-            ),
             H::CaveCulling => labelled("Cave Culling", on_off(g.cave_culling)),
             // Greyed out where it isn't offered (`Item::blocked`): Off, as it is there, while
             // the saved value waits.
@@ -1005,6 +1031,7 @@ impl H {
             ),
             H::BatteryMode => labelled("Battery Mode", on_off(g.battery)),
             H::ShadowCache => labelled("Shadow Cache", on_off(g.shadow_cache)),
+            H::RayTracing => labelled("Ray Tracing", g.ray_tracing.label()),
             // A press across the row, as Calibrate...: the list it opens shows the pick.
             H::ShaderPacks => Text::literal(lang::get("Shader Packs...")),
             H::GraphicsApi => labelled("Graphics API", g.api.label()),
@@ -1061,18 +1088,13 @@ impl H {
         }
         if self == H::Preset {
             let preset = step(&Preset::ALL, s.horizon.preset, back);
-            crate::graphics::apply_preset(preset, s);
-            s.horizon.preset = preset;
+            select_preset(s, preset);
             return;
         }
         let g = &mut s.horizon;
         match self {
             H::FarDetail => {
                 g.far_detail = step(&[FarDetail::Full, FarDetail::Reduced], g.far_detail, back)
-            }
-            H::BlueMapAutoDetect => g.blue_map.auto_detect = !g.blue_map.auto_detect,
-            H::BlueMapRadius => {
-                g.blue_map.radius = step(&BLUE_MAP_RADII, g.blue_map.radius_chunks(), back)
             }
             H::CaveCulling => g.cave_culling = !g.cave_culling,
             H::GpuCulling => g.gpu_culling = step(&GpuCullingMode::ALL, g.gpu_culling, back),
@@ -1116,18 +1138,12 @@ impl H {
                     usize::from(g.fxaa)
                 };
                 let i = (i + if back { modes - 1 } else { 1 }) % modes;
-                (g.fxaa, g.taa, g.msaa4x) = (i == 1, i == 2, i == 3);
-                if !g.taa {
-                    g.upscaling = Upscaling::Native;
-                }
+                set_antialiasing(g, i == 1, i == 2, i == 3);
             }
             // Upscaling is TAA's: picking a ratio turns it on.
             H::Upscaling => {
-                g.upscaling = step(&Upscaling::ALL, g.upscaling, back);
-                if g.upscaling != Upscaling::Native {
-                    (g.fxaa, g.taa) = (false, true);
-                    g.msaa4x = false;
-                }
+                let next = step(&Upscaling::ALL, g.upscaling, back);
+                set_upscaling(g, next);
             }
             H::ScreenshotQuality => {
                 g.screenshot_quality = step(
@@ -1141,17 +1157,20 @@ impl H {
             }
             // Any choice tries HDR output again on a driver a start failed on.
             H::Hdr => {
-                g.hdr_failed_start = None;
-                g.safe_start = None;
-                g.hdr = step(&HdrMode::ALL, g.hdr, back);
-                if g.hdr == HdrMode::On && !out.hdr_offered() {
-                    g.hdr = step(&HdrMode::ALL, g.hdr, back);
+                let mut next = step(&HdrMode::ALL, g.hdr, back);
+                if next == HdrMode::On && !out.hdr_offered() {
+                    next = step(&HdrMode::ALL, next, back);
                 }
+                set_hdr(g, next);
             }
             H::HdrLook => g.hdr_look = step(&HdrLook::ALL, g.hdr_look, back),
             H::BatteryMode => g.battery = !g.battery,
             H::ShadowCache => g.shadow_cache = !g.shadow_cache,
-            H::GraphicsApi => g.api = step(GraphicsApi::choices(), g.api, back),
+            H::RayTracing => g.ray_tracing = step(&RayTracingMode::ALL, g.ray_tracing, back),
+            H::GraphicsApi => {
+                let next = step(GraphicsApi::choices(), g.api, back);
+                set_graphics_api(s, next);
+            }
             H::TranslucentBatching => g.translucent_batching = !g.translucent_batching,
             H::Pacing => {
                 g.pacing = match g.pacing {
@@ -1170,8 +1189,183 @@ impl H {
         }
     }
 }
+fn select_preset(s: &mut Settings, preset: Preset) {
+    crate::graphics::apply_preset(preset, s);
+    s.horizon.preset = preset;
+}
+
+fn set_antialiasing(g: &mut crate::graphics::Graphics, fxaa: bool, taa: bool, msaa4x: bool) {
+    (g.fxaa, g.taa, g.msaa4x) = (fxaa, taa, msaa4x);
+    if !g.taa {
+        g.upscaling = Upscaling::Native;
+    }
+}
+
+fn set_upscaling(g: &mut crate::graphics::Graphics, upscaling: Upscaling) {
+    g.upscaling = upscaling;
+    if g.upscaling != Upscaling::Native {
+        (g.fxaa, g.taa, g.msaa4x) = (false, true, false);
+    }
+}
+
+fn set_hdr(g: &mut crate::graphics::Graphics, hdr: HdrMode) {
+    g.hdr_failed_start = None;
+    g.safe_start = None;
+    g.hdr = hdr;
+}
+
+fn set_graphics_api(s: &mut Settings, api: GraphicsApi) {
+    s.horizon.api = api;
+    s.horizon.watchdog_api = None;
+    s.horizon.watchdog_driver = None;
+    s.file.set_name(
+        "preferredGraphicsBackend",
+        match api {
+            GraphicsApi::OpenGl => "opengl",
+            GraphicsApi::Vulkan => "vulkan",
+            _ => "default",
+        },
+    );
+}
+
+fn graphics_key_item(key: &str) -> Option<H> {
+    Some(match key {
+        "preset" => H::Preset,
+        "lodDistance" => H::LodDistance,
+        "farDetail" => H::FarDetail,
+        "caveCulling" => H::CaveCulling,
+        "gpuCulling" => H::GpuCulling,
+        "entityCulling" => H::EntityCulling,
+        "entityCullingPrecheck" => H::EntityCullingPrecheck,
+        "particleCulling" => H::ParticleCulling,
+        "leafCulling" => H::LeafCulling,
+        "opaqueIce" => H::OpaqueIce,
+        "blockEntityCacheShulkerBoxes" => H::CacheShulkerBoxes,
+        "blockEntityCacheSigns" => H::CacheSigns,
+        "blockEntityCacheDecoratedPots" => H::CacheDecoratedPots,
+        "blockEntityCacheBells" => H::CacheBells,
+        "blockEntityCacheChests" => H::CacheChests,
+        "blockEntityCacheBanners" => H::CacheBanners,
+        "blockEntityCacheCopperGolemStatues" => H::CacheCopperGolemStatues,
+        "chunkUpdates" => H::ChunkUpdates,
+        "uploadBudgetKiB" => H::UploadBudget,
+        "sky" => H::Sky,
+        "fog" => H::Fog,
+        "weather" => H::Weather,
+        "animatedTextures" => H::AnimatedTextures,
+        "ditherCutoutMips" => H::DitherCutoutMips,
+        "presentMode" => H::PresentMode,
+        "framePacing" => H::Pacing,
+        "workers" => H::Workers,
+        "parallelTick" => H::ParallelTick,
+        "overlay" => H::Overlay,
+        "resolutionScale" => H::ResolutionScale,
+        "dynamicResolution" => H::DynamicResolution,
+        "targetFps" => H::TargetFps,
+        "fxaa" | "taa" | "msaa4x" => H::Antialiasing,
+        "upscaling" => H::Upscaling,
+        "upscalingSharpness" => H::UpscalingSharpness,
+        "screenshotQuality" => H::ScreenshotQuality,
+        "frameGeneration" => H::FrameGeneration,
+        "hdr" => H::Hdr,
+        "hdrPaperWhite" => H::HdrPaperWhite,
+        "hdrPeak" => H::HdrPeak,
+        "hdrBlackLevel" => H::HdrBlackLevel,
+        "hdrUiNits" => H::HdrUiBrightness,
+        "hdrColorBoost" => H::HdrColorBoost,
+        "hdrLook" => H::HdrLook,
+        "batteryMode" => H::BatteryMode,
+        "shadowCache" => H::ShadowCache,
+        "rayTracing" => H::RayTracing,
+        "graphicsApi" => H::GraphicsApi,
+        "batchTranslucent" => H::TranslucentBatching,
+        _ => return None,
+    })
+}
+
+/// Applies one `horizon-graphics.txt` key (`horizon-ctl options-set`) through the same side-effect
+/// paths as the Graphics settings screen (`preset`, anti-aliasing/upscaling invariants, HDR and
+/// graphics API hold clears, and marking `preset` custom when a preset-controlled setting changes).
+pub fn set_key(s: &mut Settings, key: &str, value: &str) -> Result<(), String> {
+    let invalid = || {
+        format!(
+            "unknown option {key}, or a value horizon-graphics.txt doesn't take; options-get lists options.txt's"
+        )
+    };
+    // A `:` or a line break would make the line below another key's (`safeStart:x y` sets
+    // `safeStart`), past these names.
+    if key.contains([':', '\n', '\r'])
+        || matches!(
+            key,
+            "hdrFailedStart" | "safeStart" | "watchdogApi" | "watchdogDriver" | "pickedShaderPack"
+        )
+    {
+        return Err(invalid());
+    }
+    let line = format!("{key}:{value}");
+    let text = s.horizon.serialize();
+    // `Graphics::parse` clears `(fxaa, taa, upscaling)` when `msaa4x:true` is present; omit a
+    // stale `msaa4x` when explicitly turning another AA or upscaling mode on.
+    let drop_msaa = matches!((key, value), ("fxaa" | "taa", "true"))
+        || (key == "upscaling" && value != "native");
+    let others = text.lines().filter(|l| {
+        l.split_once(':').is_none_or(|(k, _)| {
+            let k = k.trim();
+            k != key && !(drop_msaa && k == "msaa4x")
+        })
+    });
+    let parsed = crate::graphics::Graphics::parse(
+        &others.chain([line.as_str()]).collect::<Vec<_>>().join("\n"),
+    );
+    if !parsed.serialize().lines().any(|l| l == line) {
+        return Err(invalid());
+    }
+    match key {
+        "preset" => select_preset(s, parsed.preset),
+        "fxaa" => {
+            if parsed.fxaa {
+                set_antialiasing(&mut s.horizon, true, false, false);
+            } else {
+                set_antialiasing(&mut s.horizon, false, parsed.taa, parsed.msaa4x);
+            }
+        }
+        "taa" => {
+            if parsed.taa {
+                set_antialiasing(&mut s.horizon, false, true, false);
+            } else {
+                set_antialiasing(&mut s.horizon, parsed.fxaa, false, parsed.msaa4x);
+            }
+        }
+        "msaa4x" => {
+            if parsed.msaa4x {
+                set_antialiasing(&mut s.horizon, false, false, true);
+            } else {
+                set_antialiasing(&mut s.horizon, parsed.fxaa, parsed.taa, false);
+            }
+        }
+        "upscaling" => set_upscaling(&mut s.horizon, parsed.upscaling),
+        "hdr" => set_hdr(&mut s.horizon, parsed.hdr),
+        "graphicsApi" => set_graphics_api(s, parsed.api),
+        _ => {
+            // The screen's Workers slider goes past what the file takes (`max_workers` over
+            // `Graphics::parse`'s 64): one option set leaves it as it is.
+            // shortcut: workers is the one field the screen sets past parse's range; another
+            // such field needs the same.
+            let workers = s.horizon.workers;
+            s.horizon = parsed;
+            if key != "workers" {
+                s.horizon.workers = workers;
+            }
+        }
+    }
+    if let Some(h) = graphics_key_item(key) {
+        Item::Horizon(h).touched(s);
+    }
+    Ok(())
+}
+
 fn max_workers() -> u32 {
-    std::thread::available_parallelism().map_or(8, |n| n.get() as u32)
+    horizon_threads::available_parallelism().map_or(8, |n| n.get() as u32)
 }
 
 impl Item {
@@ -1254,7 +1448,10 @@ impl Item {
             Item::Vanilla(Opt::MaxAnisotropy) if s.file.int("textureFiltering") != 2 => {
                 Some("Only with Anisotropic texture filtering.")
             }
-            Item::Horizon(H::LeafCulling) if !s.horizon.vanilla_models(&s.resource_packs) => {
+            Item::Horizon(H::LeafCulling)
+                if s.packs_override_leaves
+                    .unwrap_or_else(|| !s.horizon.vanilla_models(&s.resource_packs)) =>
+            {
                 Some("Only with the default resource pack.")
             }
             _ => None,
@@ -1264,13 +1461,15 @@ impl Item {
     fn steps(self, s: &Settings) -> bool {
         self.switch(s).is_none()
             && self.slider(s).is_none()
-            && !matches!(self, Item::Horizon(H::HdrCalibrate | H::ShaderPacks))
+            && !matches!(
+                self,
+                Item::Horizon(H::HdrCalibrate | H::ShaderPacks) | Item::Benchmark(_)
+            )
     }
     /// On/off settings and their value.
     pub fn switch(self, s: &Settings) -> Option<bool> {
         let g = &s.horizon;
         Some(match self {
-            Item::Horizon(H::BlueMapAutoDetect) => g.blue_map.auto_detect,
             Item::Horizon(H::CaveCulling) => g.cave_culling,
             Item::Horizon(H::OpaqueIce) => g.opaque_ice,
             Item::Horizon(H::CacheShulkerBoxes) => g.cache_shulker_boxes,
@@ -1308,7 +1507,7 @@ impl Item {
         match self {
             Item::Vanilla(o) => o.slider_position(s),
             Item::Horizon(h) => h.slider(s),
-            Item::Extra(_) => None,
+            Item::Extra(_) | Item::Benchmark(_) => None,
         }
     }
     pub fn label(self, s: &Settings, out: &EffectiveOutput) -> Text {
@@ -1326,6 +1525,7 @@ impl Item {
                 Text::literal(e.caption_text()),
                 Text::literal(e.value(&s.extras)),
             ),
+            Item::Benchmark(_) => Text::literal(lang::get(benchmark::NAME)),
         }
     }
     pub fn set_slider(self, s: &mut Settings, v: f32, out: &EffectiveOutput) {
@@ -1336,7 +1536,7 @@ impl Item {
             // Options.applyGraphicsPreset, as Video Settings' slider does it.
             Item::Vanilla(o) => crate::options_ui::set_slider(o, s, v),
             Item::Horizon(h) => h.set_slider(s, v),
-            Item::Extra(_) => {}
+            Item::Extra(_) | Item::Benchmark(_) => return,
         }
         self.touched(s);
     }
@@ -1348,6 +1548,7 @@ impl Item {
             Item::Vanilla(o) => o.cycle(s, back, framebuffer),
             Item::Horizon(h) => h.cycle(s, back, out),
             Item::Extra(e) => e.cycle(&mut s.extras, back),
+            Item::Benchmark(_) => return,
         }
         self.touched(s);
     }
@@ -1358,8 +1559,6 @@ impl Item {
             Item::Extra(_)
                 | Item::Horizon(
                     H::Preset
-                        | H::BlueMapAutoDetect
-                        | H::BlueMapRadius
                         | H::Overlay
                         | H::ScreenshotQuality
                         | H::Pacing
@@ -1369,6 +1568,7 @@ impl Item {
                         | H::FrameGeneration
                         | H::BatteryMode
                         | H::ShadowCache
+                        | H::RayTracing
                         | H::GraphicsApi
                         | H::TranslucentBatching
                 )
@@ -1386,6 +1586,7 @@ impl Item {
                         | Opt::Vignette
                         | Opt::Autosave
                         | Opt::AttackIndicator
+                        | Opt::BetterGrass
                         | Opt::FovEffects
                 )
         );
@@ -1397,7 +1598,7 @@ impl Item {
         match self {
             Item::Vanilla(o) => o.slider_steps(),
             Item::Horizon(h) => h.slider_steps(),
-            Item::Extra(_) => None,
+            Item::Extra(_) | Item::Benchmark(_) => None,
         }
     }
     pub fn step_slider(self, s: &mut Settings, forward: bool, width: f32, out: &EffectiveOutput) {
@@ -1443,6 +1644,10 @@ fn row(setting: Setting, s: &Settings, out: &EffectiveOutput) -> Row<Item> {
     let about = lang::get(setting.text);
     let chosen = lang::get(description(item, s, out, setting.text));
     Row {
+        agent_id: match item {
+            Item::Vanilla(opt) => opt.agent_id(),
+            _ => None,
+        },
         chosen: (chosen != about).then_some(chosen),
         ..Row::new(item, name, value)
             .about(about)
@@ -1493,6 +1698,7 @@ fn read(s: &Settings) -> impl std::fmt::Debug + '_ {
         s.cutout_leaves,
         s.improved_transparency,
         &s.graphics_preset,
+        s.better_grass_mode(),
     );
     let window = (
         s.fullscreen,
@@ -1515,6 +1721,7 @@ pub struct GraphicsScreen {
     /// The output of the renderer the settings are drawn for (`OptionsUi::draw_background`), handed in
     /// each time the screen is reached.
     pub(crate) output: EffectiveOutput,
+    pub(crate) benchmark: Option<std::sync::Arc<BenchmarkView>>,
 }
 
 impl Screen for GraphicsScreen {
@@ -1530,16 +1737,31 @@ impl Screen for GraphicsScreen {
             self.output,
             g::translucent_batching_offered(),
             g::gpu_culling_offer(),
-            g::reduced_far_detail_suggested(),
+            // What the OS reports, not whether it reports something: a reason that changes without a
+            // moment of nothing (the saver, then the CPU's heat) has to rebuild the sheets too.
+            os_limit(),
         );
-        shell::stamp_of(&(read(s), s.fullbright_held, &s.running_pack, offers))
+        shell::stamp_of(&(
+            read(s),
+            s.fullbright_held,
+            &s.running_pack,
+            s.packs_override_leaves,
+            offers,
+            self.benchmark.as_ref().map(std::sync::Arc::as_ptr),
+        ))
     }
     fn sheets(&self, s: &Settings) -> Vec<Sheet<Page, Item>> {
         let sheet = |(page, groups): (Page, Vec<(&'static str, Vec<Setting>)>)| Sheet {
             id: page,
             name: lang::get(page.name()),
             about: lang::get(page.about()),
-            warning: None,
+            // What the machine is doing is no setting of this screen: when the OS itself limits
+            // the machine, the page that sells power use says what, before the player blames a
+            // switch for it.
+            warning: (page == Page::Performance)
+                .then(os_limit)
+                .flatten()
+                .map(lang::get),
             groups: groups
                 .into_iter()
                 .map(|(name, settings)| Group {
@@ -1554,10 +1776,18 @@ impl Screen for GraphicsScreen {
             listed: true,
             heading: None,
         };
-        rows().into_iter().map(sheet).collect()
+        rows()
+            .into_iter()
+            .map(sheet)
+            .chain(self.benchmark.iter().map(benchmark::sheet))
+            .collect()
     }
     fn press(&mut self, s: &mut Settings, item: Item, back: bool) -> Vec<Output> {
         match item {
+            Item::Benchmark(BenchmarkRow::Action(action)) => {
+                vec![Output::Event(Event::GraphicsBenchmark(action))]
+            }
+            Item::Benchmark(_) => Vec::new(),
             Item::Horizon(H::HdrCalibrate) if setup(s, &self.output) == Setup::Changed => {
                 s.horizon.hdr_peak = 0;
                 s.horizon.hdr_paper_white = 0;
@@ -1627,6 +1857,7 @@ impl Screen for GraphicsScreen {
         s.chunk_fade = b.chunk_fade;
         s.mipmap_levels = b.mipmap_levels;
         s.cutout_leaves = b.cutout_leaves;
+        s.better_grass = b.better_grass_mode();
         s.improved_transparency = b.improved_transparency;
         s.prioritize_chunk_updates = b.prioritize_chunk_updates;
         // Presets set it beside the options above.
@@ -1728,7 +1959,11 @@ mod tests {
         ] {
             assert!(all.iter().any(|(_, i)| *i == Item::Vanilla(opt)), "{opt:?}");
         }
-        for page in Page::ALL {
+        // The benchmark is an optional live sheet, not a collection of settings.
+        for page in Page::ALL
+            .into_iter()
+            .filter(|page| *page != Page::Benchmark)
+        {
             assert!(all.iter().any(|(p, _)| *p == page), "{page:?} is empty");
         }
         for (_, groups) in rows() {
@@ -1788,6 +2023,13 @@ mod tests {
         let size = (427.0, 240.0);
         let mut s = Settings::default();
         let mut ui = ui();
+        ui.screen.benchmark = Some(
+            BenchmarkView {
+                can_start: true,
+                ..BenchmarkView::default()
+            }
+            .into(),
+        );
         let cols = Columns::of(size.0, size.1);
         assert!((cols.bottom - cols.top) / style::ROW >= 5.0);
         let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
@@ -1802,7 +2044,11 @@ mod tests {
             false,
             false,
         );
-        assert_eq!(ui.current_page(&s, size), Some(Page::Hdr));
+        assert_eq!(ui.current_page(&s, size), Some(Page::Benchmark));
+        assert!(ui.listed(&s, size).contains(&(
+            Page::Benchmark,
+            Item::Benchmark(BenchmarkRow::Action(BenchmarkAction::Quick)),
+        )));
     }
 
     #[test]
@@ -1844,7 +2090,11 @@ mod tests {
             [general(Item::Vanilla(Opt::FovEffects))]
         );
         ui.set_search("hdr");
-        let [x, y, w, h] = cols.page(Page::ALL.len() - 1);
+        let hdr = Page::ALL
+            .iter()
+            .position(|page| *page == Page::Hdr)
+            .unwrap();
+        let [x, y, w, h] = cols.page(hdr);
         press(&mut ui, &mut s, (x + w / 2.0, y + h / 2.0));
         assert_eq!(ui.current_page(&s, SIZE), Some(Page::Hdr));
         let [x, y, ..] = cols.clear();
@@ -2166,6 +2416,7 @@ mod tests {
         let mut screen = GraphicsScreen {
             framebuffer: FB,
             output: NONE,
+            benchmark: None,
         };
         let default = Settings::default();
         for (_, item) in items() {
@@ -2281,34 +2532,6 @@ mod tests {
         });
         assert_eq!(off, format!("Render Distance: {near} Chunks"));
         assert_eq!(on, format!("Full Detail Distance: {near} Chunks"));
-    }
-
-    #[test]
-    fn blue_map_settings_sit_with_far_terrain() {
-        let mut s = Settings::default();
-        let find = Item::Horizon(H::BlueMapAutoDetect);
-        let radius = Item::Horizon(H::BlueMapRadius);
-        let distance: Vec<Item> = rows()
-            .into_iter()
-            .flat_map(|(_, groups)| groups)
-            .find(|(name, _)| *name == "Distance")
-            .unwrap()
-            .1
-            .iter()
-            .map(|r| r.item)
-            .collect();
-        assert!(distance.contains(&find) && distance.contains(&radius));
-        assert!(distance.contains(&Item::Horizon(H::FarDetail)));
-        assert_eq!(find.switch(&s), Some(false), "off by default");
-        assert_eq!(radius.label(&s, &NONE).plain(), "BlueMap Radius: 64 chunks");
-        find.cycle(&mut s, false, FB, &NONE);
-        assert!(s.horizon.blue_map.auto_detect);
-        radius.cycle(&mut s, false, FB, &NONE);
-        assert_eq!(s.horizon.blue_map.radius, 128);
-        radius.cycle(&mut s, true, FB, &NONE);
-        radius.cycle(&mut s, true, FB, &NONE);
-        assert_eq!(radius.label(&s, &NONE).plain(), "BlueMap Radius: 32 chunks");
-        assert_eq!(s.horizon.preset, Preset::Custom);
     }
 
     #[test]
@@ -2829,7 +3052,19 @@ mod tests {
             Some("Only with the default resource pack.")
         );
 
+        // A non-leaf custom pack unblocks leaf culling once inspected.
+        s.packs_override_leaves = Some(false);
+        assert_eq!(item.blocked(&s, &NONE), None);
+
+        // A leaf-overriding pack blocks leaf culling even if local ids look vanilla.
         s.resource_packs = vec!["vanilla".into()];
+        s.packs_override_leaves = Some(true);
+        assert_eq!(
+            item.blocked(&s, &NONE),
+            Some("Only with the default resource pack.")
+        );
+
+        s.packs_override_leaves = None;
         assert_eq!(item.blocked(&s, &NONE), None);
     }
 
@@ -3140,6 +3375,69 @@ mod tests {
                 "{code}"
             );
         }
+    }
+
+    #[test]
+    fn set_key_runs_the_graphics_screen_side_effects() {
+        let mut s = Settings::default();
+        // Preset applies its table (vanilla and Horizon settings) just like cycling Preset.
+        set_key(&mut s, "preset", "performance").unwrap();
+        assert_eq!(s.horizon.preset, Preset::Performance);
+        let mut expected = Settings::default();
+        crate::graphics::apply_preset(Preset::Performance, &mut expected);
+        assert_eq!(s.render_distance, expected.render_distance);
+        assert_eq!(s.horizon.lod_distance, expected.horizon.lod_distance);
+
+        // Changing a presetless setting keeps the preset; a preset-controlled one marks Custom.
+        set_key(&mut s, "shadowCache", "false").unwrap();
+        assert!(!s.horizon.shadow_cache);
+        assert_eq!(s.horizon.preset, Preset::Performance);
+        set_key(&mut s, "fog", "false").unwrap();
+        assert!(!s.horizon.fog);
+        assert_eq!(s.horizon.preset, Preset::Custom);
+
+        // Upscaling turns TAA on and clears FXAA/MSAA; turning TAA off resets upscaling.
+        set_key(&mut s, "msaa4x", "true").unwrap();
+        assert!(s.horizon.msaa4x && !s.horizon.fxaa && !s.horizon.taa);
+        set_key(&mut s, "upscaling", "quality").unwrap();
+        assert_eq!(s.horizon.upscaling, Upscaling::Quality);
+        assert!(s.horizon.taa && !s.horizon.fxaa && !s.horizon.msaa4x);
+        set_key(&mut s, "fxaa", "true").unwrap();
+        assert!(s.horizon.fxaa && !s.horizon.taa && !s.horizon.msaa4x);
+        assert_eq!(s.horizon.upscaling, Upscaling::Native);
+
+        // HDR and GraphicsApi clear their startup/watchdog holds, and GraphicsApi syncs options.txt.
+        s.horizon.hdr_failed_start = Some("driver".into());
+        s.horizon.safe_start = Some("driver".into());
+        set_key(&mut s, "hdr", "auto").unwrap();
+        assert_eq!(s.horizon.hdr, HdrMode::Auto);
+        assert!(s.horizon.hdr_failed_start.is_none());
+        assert!(s.horizon.safe_start.is_none());
+
+        s.horizon.watchdog_api = Some(GraphicsApi::OpenGl);
+        s.horizon.watchdog_driver = Some("driver".into());
+        set_key(&mut s, "graphicsApi", "vulkan").unwrap();
+        assert_eq!(s.horizon.api, GraphicsApi::Vulkan);
+        assert!(s.horizon.watchdog_api.is_none());
+        assert!(s.horizon.watchdog_driver.is_none());
+        assert_eq!(s.file.name("preferredGraphicsBackend"), "vulkan");
+
+        // Unknown keys, invalid values, and internal hold keys are rejected.
+        assert!(set_key(&mut s, "notAKey", "true").is_err());
+        assert!(set_key(&mut s, "fog", "maybe").is_err());
+        assert!(set_key(&mut s, "watchdogApi", "vulkan").is_err());
+        assert!(set_key(&mut s, "pickedShaderPack", "pack.zip").is_err());
+        // Nor through a `:` in the key, which would make the line another key's.
+        assert!(set_key(&mut s, "safeStart:x", "y").is_err());
+        assert!(set_key(&mut s, "pickedShaderPack:horizon", "x").is_err());
+        assert!(s.horizon.safe_start.is_none());
+
+        // One option set leaves the others as they are, a Workers value past the file's 64
+        // (the screen's slider goes to the machine's threads) too.
+        s.horizon.workers = 128;
+        set_key(&mut s, "fog", "true").unwrap();
+        assert!(s.horizon.fog);
+        assert_eq!(s.horizon.workers, 128);
     }
 }
 

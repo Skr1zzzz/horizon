@@ -121,8 +121,7 @@ impl Game<'_> {
             _ => at,
         };
         // Found by its id: the hooks the spawn runs may add entities after it.
-        let id = self.next_entity + 1;
-        self.spawn_at_location(Vec3::new(x, y, z), f64::from(y_offset), stack);
+        let (id, _) = self.spawn_at_location(Vec3::new(x, y, z), f64::from(y_offset), stack)?;
         self.dropped
             .iter()
             .rev()
@@ -241,6 +240,36 @@ impl Game<'_> {
                         self.persist.destroying_vehicles.remove(&t);
                     }
                     self.native_entity_left(id);
+                }
+                // A sweep from inside the rows' own tick walk would shift the
+                // places the walk reads: the row stays queued until a later one.
+                Target::General(_) if self.resident_entities.general.walking => {
+                    self.persist.removals.push(t);
+                }
+                // `/kill` has nothing to do for a general row; a discard takes
+                // it out of its list and drops its UUID and saved compound so a
+                // later row with that UUID starts clean.
+                Target::General(id) => {
+                    let rows = &self.resident_entities.general.rows;
+                    if let Some(i) = rows.iter().position(|row| row.id == id) {
+                        self.discard_entity(super::entity::EntityHandle::General(i));
+                        self.forget_entity(id);
+                    }
+                    // Only general rows ride general rows, and `entity_passengers`
+                    // lists none of them, so the discard left them on: they get off
+                    // here by their mount link, as `entity_stop_riding` does, and
+                    // walk and save as roots.
+                    let general = &mut self.resident_entities.general;
+                    let mut dismounted = false;
+                    for row in general.rows.iter_mut() {
+                        if row.mount == Some(id) {
+                            row.mount = None;
+                            dismounted = true;
+                        }
+                    }
+                    if dismounted {
+                        general.mount_writes += 1;
+                    }
                 }
                 Target::Player | Target::Guest(_) | Target::Mob(_) => {}
                 // The remaining kinds `/kill` already removes with no death.
@@ -546,7 +575,9 @@ mod tests {
                     invisible: false,
                     check_interval: 0,
                     custom_name: None,
-                    random: horizon_core::random::EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+                    random: horizon_core::random::EntityRandom::own(
+                        horizon_core::random::LegacyRandom::new(0),
+                    ),
                 });
             }
             game.paintings.push(Painting {

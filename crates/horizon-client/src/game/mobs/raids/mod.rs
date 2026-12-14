@@ -300,7 +300,7 @@ impl Game<'_> {
         self.raiding.loaded = Some(self.dim);
         self.raiding.bar_hurts.clear();
         self.raiding.homes.clear();
-        let (raids, order) = match horizon_client::save::read_dat(&self.raids_path(self.dim))
+        let (raids, order) = match horizon_client::save::read_saved_dat(&self.raids_path(self.dim))
             .and_then(|tag| tag.get("data").cloned())
         {
             Some(data) => Raids::from_nbt_unseeded(&data),
@@ -488,6 +488,20 @@ impl Game<'_> {
     /// `ServerLevel.getRaidAt`.
     pub(super) fn raiding_nearby(&self, at: [i32; 3]) -> Option<i32> {
         self.raiding.raids.nearby(at).map(|(id, _)| id)
+    }
+    /// `ServerLevel.getRaidAt(blockPosition())` for `m`: an active raid within
+    /// 96 blocks of its block.
+    pub(super) fn raid_at_mob(&self, m: &Mob) -> bool {
+        self.raiding_nearby(block_of(m.position)).is_some()
+    }
+    /// The loot facts of a live mob (`drops::loot_entity`), its vehicle, and `Raider.hasRaid`.
+    pub(in crate::game) fn mob_loot_entity(&self, m: &Mob) -> horizon_world::loot::LootEntity {
+        let mut e =
+            horizon_client::mobs::drops::loot_entity(m, self.vehicle_loot_entity(m.extra.mount));
+        if e.captain.is_some() && !e.has_raid {
+            e.has_raid = self.raid_at_mob(m);
+        }
+        e
     }
     /// `/raid start`: a raid in the local village at the given omen level.
     /// `RaidCommand.start` reaches it through `Raids.createOrExtendRaid`, so
@@ -865,6 +879,37 @@ impl Game<'_> {
         Some(id)
     }
 
+    /// `VillageSiege.trySpawn`'s zombie. `new Zombie(level)` stands at the
+    /// world origin and `finalizeSpawn` runs before it moves, so its gear,
+    /// loot pickup, door breaking and leader bonuses roll against the
+    /// origin's local difficulty, not the siege spot's (#20758); a baby's
+    /// jockey chicken is looked for and placed there too. Then
+    /// `snapTo(at, level.random.nextFloat() * 360, 0)`, and it joins the level.
+    pub(super) fn spawn_siege_zombie(&mut self, at: [f64; 3]) -> Option<u32> {
+        let t = self.res.mob_types().get("minecraft:zombie").cloned()?;
+        self.next_entity += 1;
+        let mut mob = Mob::new(self.next_entity, t, Vec3::ZERO, 0.0);
+        let reason = spawn_rules::Reason::Event;
+        if self.finalize_with(&mut mob, reason, None) == Finalized::Cancelled {
+            return None;
+        }
+        let yaw = self.world.random.next_float() * 360.0;
+        let p = Vec3::new(at[0], at[1], at[2]);
+        (mob.position, mob.previous) = (p, p);
+        (
+            mob.yaw,
+            mob.previous_yaw,
+            mob.body_yaw,
+            mob.previous_body_yaw,
+        ) = (yaw, yaw, yaw, yaw);
+        (mob.head_yaw, mob.previous_head_yaw) = (yaw, yaw);
+        (mob.head_pitch, mob.previous_head_pitch) = (0.0, 0.0);
+        let id = mob.id;
+        self.mobs.push(mob);
+        self.native_mobs_joined(self.mobs.len() - 1, false);
+        Some(id)
+    }
+
     /// Per-tick raid bookkeeping of every raider (and the ravagers they
     /// ride): the raid's state for the goals, joining and recruiting,
     /// the banner of a fallen captain, idle time.
@@ -928,8 +973,9 @@ impl Game<'_> {
             let s = m.extra.raider.get_or_insert_with(Box::default);
             s.rider = has_rider;
             s.in_village = in_village;
-            // Vindicator.customServerAiStep: `ServerLevel.isRaided`.
-            s.raided = species == Species::Vindicator && raids.nearby(block).is_some();
+            // `Vindicator.customServerAiStep` and `Raider.hasRaid` read
+            // `ServerLevel.isRaided`; keep it for every raider.
+            s.raided = raids.nearby(block).is_some();
             if s.raid_id.is_some_and(|id| raids.get(id).is_none()) {
                 s.raid_id = None;
                 s.ticks_outside_raid = 0;
@@ -1284,17 +1330,27 @@ impl Game<'_> {
     /// Sections holding a claimed village point of interest (a job site,
     /// bed or bell a villager has taken): `PoiManager.isVillageCenter`.
     pub(super) fn village_centers(&self) -> HashSet<(i32, i32, i32)> {
+        self.village_centers_for(&self.world, &self.mobs)
+    }
+
+    /// Sections holding a claimed village point of interest in `world` among `mobs`.
+    pub(in crate::game) fn village_centers_for(
+        &self,
+        world: &horizon_client::world::World,
+        mobs: &[horizon_client::mobs::Mob],
+    ) -> HashSet<(i32, i32, i32)> {
         let mut out = HashSet::new();
-        let world = self.mob_world_base(&[]);
-        for m in &self.mobs {
+        let mut mob_world = self.mob_world_base_without_teams(&[]);
+        mob_world.world = world;
+        for m in mobs {
             if m.species() != Species::Villager || !m.alive() {
                 continue;
             }
             // A remembered HOME is no longer an occupied village POI once its
             // loaded bed head disappears. An unavailable chunk remains unknown.
             let bed = m.extra.bed.filter(|&[x, y, z]| {
-                !self.world.loaded(x, z)
-                    || horizon_client::mobs::villager_brain::poi_at(&world, x, y, z)
+                !world.loaded(x, z)
+                    || horizon_client::mobs::villager_brain::poi_at(&mob_world, x, y, z)
                         == Some(horizon_world::poi::PoiIdentity::Vanilla(
                             horizon_world::poi::PoiType::Home,
                         ))
@@ -1451,6 +1507,9 @@ impl SiegeLevel for Game<'_> {
     fn try_spawn_siege_zombie(&mut self) {
         Game::try_spawn_siege_zombie(self);
     }
+    fn spawn_siege_zombie(&mut self, at: [f64; 3]) -> Option<u32> {
+        Game::spawn_siege_zombie(self, at)
+    }
     fn find_siege_spawn_pos(
         &mut self,
         centers: &HashSet<(i32, i32, i32)>,
@@ -1585,6 +1644,13 @@ mod bed_loss_tests;
 #[cfg(test)]
 #[path = "tests/bar_players.rs"]
 mod bar_players_tests;
+
+#[cfg(test)]
+#[path = "tests/siege_origin.rs"]
+mod siege_origin_tests;
+#[cfg(test)]
+#[path = "tests/walk_to_village.rs"]
+mod walk_to_village_tests;
 
 #[cfg(test)]
 mod entity_ticking_tests {

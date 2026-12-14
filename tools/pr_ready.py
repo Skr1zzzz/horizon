@@ -51,7 +51,7 @@ FLEET_SHARED = Path.home() / "code" / "horizon-parity" / "shared-local" / "parit
 if "PARITY_SHARED" not in os.environ and not (ROOT / ".local" / "minecraft").exists() and FLEET_SHARED.is_dir():
     # A fleet worktree without vanilla data still knows each harness's dependencies.
     os.environ["PARITY_SHARED"] = str(FLEET_SHARED)
-from tools import parity, process_tree, release_train  # noqa: E402
+from tools import lab, parity, process_tree, release_train  # noqa: E402
 from tools.ci import rust_changes  # noqa: E402
 
 RBUILD = Path.home() / "fleet" / "rbuild"
@@ -585,7 +585,7 @@ CONTENT_ROOT_TESTS = "cargo test --locked -p horizon-client-lib --lib mod_conten
 HOLDER_ACTOR = "cargo build --locked -p horizon-mod-package --features runtime-process --example holder_actor"
 
 
-def plan(args, base, changed, crates_of, libraries, dependencies):
+def plan(args, base, changed, crates_of, libraries, dependencies, review_base=None):
     """The checks for these changed files, in the order they run."""
     rust = any(workspace_rust(path) for path in changed)
     launcher = any(launcher_rust(path) for path in changed)
@@ -612,11 +612,14 @@ def plan(args, base, changed, crates_of, libraries, dependencies):
         Step("Repository hygiene", "python3 tools/ci/check_repository_hygiene.py", where="here"),
         # docs/layers.md: a crate depends only on its own layer or a lower one, and the exceptions only shrink.
         Step("Layers", f"python3 tools/check_layers.py --base {shlex.quote(base)}", where="here"),
+        Step("Health", f"python3 tools/check_health.py --base {shlex.quote(base)}", where="here"),
         Step("Addresses", f"python3 tools/check_addresses.py --base {shlex.quote(base)}", where="here"),
         # tools/hotspots/README.md: export brace lists stay at 12 names or under; longer ones only shrink.
         Step("Export lists", "python3 tools/hotspots/check_lists.py", where="here"),
         # tools/hotspots/check_stand_ins.py: test stand-ins keep up with the hooks and traits they mirror.
         Step("Test stand-ins", "python3 tools/hotspots/check_stand_ins.py", where="here"),
+        Step("Scoped review records", "python3 tools/check_security_review.py --base "
+             + shlex.quote(review_base or base) + " --against HEAD --worktree", where="here"),
         # Always, as in CI: some read the crates, the roadmap or the workflows.
         Step("Python tests", "python3 -m unittest discover -s tests", where="here", summary=unittest_passed),
         # CI's own scan (tools/ci/format_scan.py): cargo fmt, then the files no `mod` line reaches, by path.
@@ -737,27 +740,37 @@ def run_script(steps, host, verbose):
     else:
         command = [str(RBUILD), host, "--", "bash", "-c", script]
     current = None
-    with subprocess.Popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
-                          errors="replace") as process:
-        for line in process.stdout:
-            marker = re.match(r"@@pr_ready:(begin|end):(\d+)(?::(\d+):(\d+))?$", line.strip())
-            if marker and marker.group(1) == "begin":
-                current = steps[int(marker.group(2))]
-                print(f"  {current.name}...", file=sys.stderr, flush=True)
-            elif marker:
-                step = steps[int(marker.group(2))]
-                step.status = "pass" if marker.group(3) == "0" else "fail"
-                step.seconds = int(marker.group(4))
-                finish(step, verbose)
-                current = None
-            elif line.startswith("@@pr_ready:hint:"):
-                print(line.removeprefix("@@pr_ready:hint:"), end="", file=sys.stderr, flush=True)
-            elif current is not None:
-                current.output += line
-                if verbose:
+    with process_tree.popen(command, cwd=ROOT, env=environment, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+                            text=True, errors="replace") as process:
+        # The shell's group ends when the shell does, before it is reaped: a check that left a child holding the
+        # shell's output would otherwise keep this reader waiting for its end (#17707, tools/process_tree.py).
+        reaper = threading.Thread(target=lambda: (process_tree.wait(process), process_tree.ended(process)),
+                                  daemon=True)
+        reaper.start()
+        try:
+            for line in process.stdout:
+                marker = re.match(r"@@pr_ready:(begin|end):(\d+)(?::(\d+):(\d+))?$", line.strip())
+                if marker and marker.group(1) == "begin":
+                    current = steps[int(marker.group(2))]
+                    print(f"  {current.name}...", file=sys.stderr, flush=True)
+                elif marker:
+                    step = steps[int(marker.group(2))]
+                    step.status = "pass" if marker.group(3) == "0" else "fail"
+                    step.seconds = int(marker.group(4))
+                    finish(step, verbose)
+                    current = None
+                elif line.startswith("@@pr_ready:hint:"):
+                    print(line.removeprefix("@@pr_ready:hint:"), end="", file=sys.stderr, flush=True)
+                elif current is not None:
+                    current.output += line
+                    if verbose:
+                        print("    " + line, end="", file=sys.stderr)
+                elif verbose or host != "local":
                     print("    " + line, end="", file=sys.stderr)
-            elif verbose or host != "local":
-                print("    " + line, end="", file=sys.stderr)
+        except BaseException:  # its own session: Ctrl-C reaches only this process, so end the checks here
+            process_tree.kill(process)
+            raise
+        reaper.join()
     for step in steps:
         if step.status is None:
             step.status, step.detail = "fail", ("did not finish" if step.output else f"not run: {host} unreachable?")
@@ -781,12 +794,16 @@ def run_windows(steps, verbose, environment=None):
             command = [sys.executable, "tools/check_public_tree.py"]
         elif step.name == "Layers":
             command = [sys.executable, "tools/check_layers.py", *command[2:]]
+        elif step.name == "Health":
+            command = [sys.executable, "tools/check_health.py", *command[2:]]
         elif step.name == "Addresses":
             command = [sys.executable, "tools/check_addresses.py", *command[2:]]
         elif step.name == "Export lists":
             command = [sys.executable, "tools/hotspots/check_lists.py"]
         elif step.name == "Test stand-ins":
             command = [sys.executable, "tools/hotspots/check_stand_ins.py"]
+        elif step.name == "Scoped review records":
+            command = [sys.executable, *command[1:]]
         elif step.name == "Python tests":
             command = [sys.executable, "-m", "unittest", "discover", "-s", "tests"]
         elif step.name == "rustfmt":
@@ -829,8 +846,9 @@ def run_windows(steps, verbose, environment=None):
             with process_tree.popen(command, cwd=cwd, env=env, stdout=subprocess.PIPE,
                                     stderr=subprocess.STDOUT, text=True, errors="replace") as process:
                 def release(process):
-                    # The check's exit ends what it left running, which would otherwise hold the output open.
-                    process.wait()
+                    # Signal the check's whole group before reaping its leader, which would otherwise hold the
+                    # output open through a surviving child (tools/process_tree.py).
+                    process_tree.wait(process)
                     process_tree.ended(process)
                 # A daemon: interrupted, this process exits at once, and its jobs end the checks with it.
                 reaper = threading.Thread(target=release, args=(process,), daemon=True)
@@ -934,8 +952,9 @@ def block(args, base, merge_base, changed, counts, steps, label, elapsed, revisi
         lines.append(f"| {step.name} | {MARK[step.status]}{detail}{took} |")
     content = next((step for step in steps if step.name == "content root tests"), None)
     resource_override = os.environ.get("HORIZON_TEST_RESOURCES")
+    resources = lab.RESOURCES.relative_to(lab.ROOT)
     resource_roots = [Path(resource_override)] if resource_override is not None else [
-        ROOT / ".local/horizon-client/26.3", ROOT.parent.parent / ".local/horizon-client/26.3"]
+        ROOT / resources, ROOT.parent.parent / resources]
     if args.host == "local" and not any((root / "gameplay-facts.json").is_file() for root in resource_roots):
         data_tests = "data-backed tests not run: no prepared data here"
     elif content and content.status in {"pass", "fail"}:
@@ -969,7 +988,7 @@ def main():
     counts = line_counts(merge_base, changed)
     skipped = skipped_in_branch(merge_base, changed)
     crates_of, libraries, dependencies = packages() if any(workspace_rust(p) for p in changed) else ({}, set(), {})
-    steps = plan(args, args.base, changed, crates_of, libraries, dependencies)
+    steps = plan(args, args.base, changed, crates_of, libraries, dependencies, review_base=merge_base)
     print(f"pr_ready: {len(changed)} files changed since {args.base}; checks on {args.host}", file=sys.stderr, flush=True)
 
     lock = steps[0]

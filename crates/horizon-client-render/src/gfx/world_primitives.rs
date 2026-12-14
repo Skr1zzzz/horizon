@@ -3,7 +3,8 @@
 //! the world pass at the stages they were given (`render_level_stage`), the last one after the
 //! entities and before the first-person hand. They draw
 //! into the world's targets, so they take the world's reversed depth, its draw resolution and
-//! TAA's jitter; a mod never touches wgpu for them.
+//! TAA's jitter; a mod never touches wgpu for them. Under a Java shader pack they draw over the
+//! pack's picture instead (`pack_primitives`).
 
 use super::Vertex;
 use glam::Mat4;
@@ -15,7 +16,9 @@ pub const DEFAULT_CAPACITY: u32 = 4096;
 pub const STAGES: usize = 5;
 /// world_primitives.wgsl after what it shares with the frame's other shaders (`frame_stored`).
 pub(super) fn shader() -> String {
-    super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("world_primitives.wgsl")
+    super::world_warp::with_warp(
+        &(super::wgsl_prefix::HDR_LIGHT.to_owned() + include_str!("world_primitives.wgsl")),
+    )
 }
 
 /// A frame's primitives, camera-relative, as the game tessellated them: quads of 4 vertices
@@ -51,10 +54,13 @@ impl Batch<'_> {
 struct Globals {
     view_proj: [[f32; 4]; 4],
     viewport: [f32; 4],
+    world_warp: super::world_warp::WarpUniform,
 }
 
 /// The pipelines and buffers that draw a [`Batch`].
 pub struct WorldPrimitives {
+    /// The world pass's warp (`WorldWarp::uniform`), which primitives bend with.
+    world_warp: super::world_warp::WarpUniform,
     /// Depth tested, then seen through walls.
     quad_pipelines: [wgpu::RenderPipeline; 2],
     line_pipelines: [wgpu::RenderPipeline; 2],
@@ -87,6 +93,10 @@ struct AtlasGroup {
 pub type Upload<'u> = &'u mut dyn FnMut(&wgpu::Buffer, &[u8]);
 
 impl WorldPrimitives {
+    /// Bend what the next `prepare` uploads by this warp (`WorldWarp::uniform`; zero is none).
+    pub fn set_world_warp(&mut self, warp: super::world_warp::WarpUniform) {
+        self.world_warp = warp;
+    }
     /// Pipelines drawing into `color_format` over a reversed Depth32Float depth, decoding their
     /// colours where the frame holds linear light (`linear`).
     pub fn new(device: &wgpu::Device, (color_format, linear): (wgpu::TextureFormat, bool)) -> Self {
@@ -228,6 +238,7 @@ impl WorldPrimitives {
             })
         };
         Self {
+            world_warp: [[0.0; 4]; 2],
             quad_pipelines,
             line_pipelines,
             globals: buffer(
@@ -347,6 +358,7 @@ impl WorldPrimitives {
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             viewport: [viewport[0] as f32, viewport[1] as f32, 0.0, 0.0],
+            world_warp: self.world_warp,
         };
         upload(&self.globals, bytemuck::bytes_of(&globals));
         if self.group.as_ref().is_none_or(|g| g.view != *atlas) {
@@ -796,6 +808,18 @@ mod tests {
         let lines_through = [
             line(view_proj, [half, full], 56.0, 10.0, MAGENTA_ARGB),
             line(view_proj, [half, full], 24.0, 10.0, MAGENTA_ARGB),
+            // Starts 10 blocks ahead at pixel (48, 48) and ends in the camera's plane: on screen it
+            // runs from there down and left, off the bottom edge near column 36.
+            [
+                3.5,
+                -3.5,
+                -10.0,
+                -3.5,
+                -3.5,
+                0.0,
+                f32::from_bits(MAGENTA_ARGB),
+                4.0,
+            ],
         ];
         let batch = Batch {
             quads: &quads,
@@ -938,6 +962,12 @@ mod tests {
             "a through-wall line covers a through-wall quad",
         );
         // The line is its width (4 pixels) thick, not more.
-        assert_eq!(at(48, 52), black);
+        assert_eq!(at(56, 52), black);
+        assert_eq!(at(56, 54), [255, 0, 255, 255], "and as thick as that");
+        // A line with an end in the camera's plane is cut at the near plane: it still runs from
+        // its visible end to the screen's edge.
+        assert_eq!(at(36, 60), [255, 0, 255, 255]);
+        assert_eq!(at(44, 60), black);
+        assert_eq!(at(60, 46), black);
     }
 }

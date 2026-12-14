@@ -52,14 +52,19 @@ impl MobLevel for Game<'_> {
         self.level.player_uuid
     }
     fn player_by_uuid(&self, uuid: [i32; 4]) -> Option<(Vec3, [f64; 3])> {
+        // AllayAi.getLikedPlayer: a survival or creative player only.
         let host = self
             .player_view()
-            .filter(|p| !p.spectator && self.level.player_uuid.unwrap_or([0, 0, 0, 1]) == uuid)
+            .filter(|p| {
+                !p.spectator
+                    && self.mode != horizon_core::game_mode::GameMode::Adventure
+                    && self.level.player_uuid.unwrap_or([0, 0, 0, 1]) == uuid
+            })
             .map(|p| (p.position, p.eye));
         host.or_else(|| {
             self.lan_present()
                 .into_iter()
-                .find(|p| p.uuid == uuid && !p.spectator)
+                .find(|p| p.uuid == uuid && !p.spectator && !p.adventure)
                 .map(|p| {
                     let [x, y, z] = p.position;
                     (Vec3::new(x, y, z), p.eye)
@@ -83,8 +88,8 @@ impl MobLevel for Game<'_> {
     fn grief_hooked(&self) -> bool {
         Game::grief_hooked(self)
     }
-    fn spawn_item_own(&mut self, stack: ItemStack, at: [f64; 3], pickup_delay: u32) -> [f64; 3] {
-        Game::spawn_item_own(self, stack, at, pickup_delay)
+    fn spawn_item_own(&mut self, stack: ItemStack, at: [f64; 3], pickup_delay: u32) -> Option<u32> {
+        Game::spawn_item_own(self, stack, at, pickup_delay).map(|(id, _)| id)
     }
     fn spawn_item(
         &mut self,
@@ -92,11 +97,18 @@ impl MobLevel for Game<'_> {
         at: [f64; 3],
         velocity: [f64; 3],
         pickup_delay: u32,
-    ) {
-        Game::spawn_item(self, stack, at, velocity, pickup_delay);
+        thrower: Option<[i32; 4]>,
+    ) -> Option<u32> {
+        let id = Game::spawn_item(self, stack, at, velocity, pickup_delay)?;
+        if thrower.is_some()
+            && let Some(item) = self.dropped_item_mut(id)
+        {
+            item.thrower = thrower;
+        }
+        Some(id)
     }
-    fn just_spawned_item(&mut self) -> Option<&mut ItemEntity> {
-        Game::just_spawned_item(self)
+    fn item_entity_mut(&mut self, id: u32) -> Option<&mut ItemEntity> {
+        Game::dropped_item_mut(self, id)
     }
     fn mob_uuid(&mut self, id: u32) -> [i32; 4] {
         Game::mob_uuid(self, id)

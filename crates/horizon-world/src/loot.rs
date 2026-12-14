@@ -27,7 +27,7 @@ use std::{
 };
 use {
     crate::{lazy_json::LazyJson, native_load_context::LoadContext},
-    horizon_core::nbt::Tag,
+    horizon_core::{identifier::parse_or_keep, nbt::Tag},
 };
 
 /// Raw files a world's data packs add over the game's own data, by
@@ -41,12 +41,17 @@ pub struct PackOverlay<'a> {
     /// Immutable enabled package IDs for this owning server data load.
     pub conditions: &'a crate::conditions::LoadConditions,
     pub files: &'a [(String, Vec<Vec<u8>>)],
+    /// The `pack.mcmeta` filters of the packs, all above the resource root:
+    /// each hides the root's files it matches ([`PackOverlay::hides`]).
+    /// `files` already lacks what a higher pack's filter hides of a lower one.
+    pub hidden: &'a [crate::pack_filter::PackFilter],
 }
 impl PackOverlay<'static> {
     /// No packs: the tables are the resource root's alone.
     pub const NONE: Self = Self {
         files: &[],
         conditions: &crate::conditions::LoadConditions::vanilla(),
+        hidden: &[],
     };
 }
 impl Default for PackOverlay<'_> {
@@ -61,7 +66,28 @@ impl<'a> PackOverlay<'a> {
         Self {
             files,
             conditions: PackOverlay::NONE.conditions,
+            hidden: &[],
         }
+    }
+    /// Whether the packs leave the resource root as it is: no files over it
+    /// and no filter hiding any of its own.
+    pub fn is_empty(&self) -> bool {
+        self.files.is_empty() && self.hidden.is_empty()
+    }
+    /// `FallbackResourceManager`'s filter: whether a pack's `filter` hides the
+    /// resource root's file `data/<namespace>/<path>` (`path` with its folder
+    /// and extension, `recipe/stick.json`). A table reading the root skips it.
+    pub fn hides(&self, namespace: &str, path: &str) -> bool {
+        crate::pack_filter::any_hides(self.hidden, namespace, path)
+    }
+    /// [`Self::hides`] for the root's JSON file of `kind` an id names: `ns:path`
+    /// is `data/<ns>/<kind>/<path>.json`, a bare `path` is `minecraft`'s.
+    pub fn hides_id(&self, kind: &str, id: &str) -> bool {
+        if self.hidden.is_empty() {
+            return false;
+        }
+        let (namespace, path) = id.split_once(':').unwrap_or(("minecraft", id));
+        self.hides(namespace, &format!("{kind}/{path}.json"))
     }
     /// The overlay's files under `<kind>/`, with the prefix stripped.
     pub fn kind(&self, kind: &str) -> impl Iterator<Item = (&str, &Vec<Vec<u8>>)> {
@@ -178,8 +204,71 @@ pub struct LootPlace {
     /// break, saved with its id and position (`saveWithFullMetadata`); a
     /// mod's block entity carries its own data and its `Items`.
     pub block_entity: Option<Tag>,
+    /// `BlockEntity.collectComponents`: the components a block predicate's
+    /// `components` map tests, explicit ones plus the type's implicit ones
+    /// (`container`, `custom_name`, `lock`, banner patterns, ...). None when
+    /// the roll has no block entity.
+    pub block_entity_components: Option<Tag>,
     /// The level the roll is in.
     pub level: Option<LootLevel>,
+    /// `Level.getBiome` at [`Self::origin`]: the biome id
+    /// (`minecraft:jungle`). None when the place had no loaded level to ask,
+    /// so a `biomes` predicate fails there.
+    pub biome: Option<String>,
+    /// The block at [`Self::origin`] when the game had a level to read it
+    /// from: what `LocationPredicate.block` compares. It is the block the
+    /// roll started on (the broken block for a block's own drops), not the
+    /// block at a `location_check` offset.
+    pub block: Option<LootBlockState>,
+    /// `Level.getMaxLocalRawBrightness` at [`Self::origin`]: the brighter of
+    /// the block light and the sky light less `Level.getSkyDarken`.
+    pub light: Option<i32>,
+    /// `Level.canSeeSky` at [`Self::origin`]: sky light 15 there.
+    pub can_see_sky: Option<bool>,
+    /// `Level.getFluidState` at [`Self::origin`]: `minecraft:water`,
+    /// `minecraft:lava`, or `minecraft:empty` when the level was read and
+    /// holds no fluid there. None when no level was read (unless
+    /// [`Self::fluid_captured`] records a read that found no fluid), so a
+    /// `fluid` predicate fails there (`FluidPredicate` fails unloaded),
+    /// as the other captured facts do.
+    pub fluid: Option<String>,
+    /// Whether the fluid at the origin was read at all: a place captured
+    /// from a level sets it (and records the empty fluid under `fluid`),
+    /// while an origin-only place leaves it unset, so a fluid predicate
+    /// fails there instead of matching the empty fluid. A recorded
+    /// `fluid` also counts as captured, and with the flag set a missing
+    /// `fluid` is the captured empty fluid.
+    pub fluid_captured: bool,
+    /// `StructureManager.getStructureAt` / `getStructureWithPieceAt` at
+    /// [`Self::origin`]: the structures whose start box reaches the position,
+    /// each with whether a piece of it covers the position too. None when the
+    /// place had no level to ask, so a `structures` predicate fails there.
+    pub structures: Option<Vec<LootStructure>>,
+    /// `CampfireBlock.isSmokeyPos` at [`Self::origin`]'s block: a lit
+    /// campfire up to five blocks below, unless a block whose collision
+    /// crosses the smoke's post comes first. None when the place had no
+    /// loaded level to ask, so a `smokey` predicate fails there.
+    pub smokey: Option<bool>,
+}
+
+/// One structure whose start box reaches a loot roll's origin, as
+/// `StructureManager.getStructureAt` finds it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LootStructure {
+    /// The structure's registry id (`minecraft:village_plains`).
+    pub name: String,
+    /// A piece of the start covers the position (`getStructureWithPieceAt`);
+    /// a start whose box reaches it but whose pieces do not is false.
+    pub piece: bool,
+}
+
+/// The block a loot roll happens on, as `LocationPredicate.block` sees it.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct LootBlockState {
+    /// The block's registry id (`minecraft:oak_log`).
+    pub name: String,
+    /// The state's property values, in name order.
+    pub properties: crate::chunk::BlockProperties,
 }
 
 /// The level a loot roll is in, as a mod's own loot kinds see it.
@@ -368,12 +457,21 @@ pub struct LootEntity {
     pub sheep: Option<(String, bool)>,
     /// A raider: whether it is a captain (wears the ominous banner).
     pub captain: Option<bool>,
+    /// A raider: `Raider.hasRaid`, it belongs to a raid or an active raid is
+    /// within 96 blocks of its block (`ServerLevel.getRaidAt`).
+    pub has_raid: bool,
     /// A frog's variant id (`minecraft:warm`).
     pub frog_variant: Option<String>,
     /// A chicken's variant id (`minecraft:warm`).
     pub chicken_variant: Option<String>,
     /// A charged creeper (`Creeper.isPowered`).
     pub powered: bool,
+    /// `Entity.position()` (`Entity.getX/getY/getZ`): the origin
+    /// `Enchantment.entityContext` and `damageContext` carry for this
+    /// entity, and what a `location` or `distance` sub-predicate reads,
+    /// when the roll's caller knows where it stands. None when the
+    /// capture site held no position, so those checks fail closed there.
+    pub position: Option<[f64; 3]>,
     /// Worn and held items by `EquipmentSlot` name (mainhand, offhand,
     /// feet, legs, chest, head, body, saddle).
     pub equipment: Vec<(String, LootStack)>,
@@ -412,6 +510,11 @@ pub struct EntityLootParams {
     pub player: Option<LootEntity>,
     /// The killing player's luck.
     pub luck: f32,
+    /// `LootContextParams.ORIGIN` of the roll: for an entity's death, the
+    /// dead entity's position (`LivingEntity.dropFromLootTable` sets it);
+    /// `Enchantment.damageContext` sets it to the victim's position for the
+    /// equipment-drop effects. None where the caller did not name one.
+    pub origin: Option<[f64; 3]>,
 }
 /// The most a table's read of an enchantment level counts as. A mod can answer
 /// any level, and what it answers drives loops: a stack of that size splits one
@@ -459,13 +562,43 @@ fn slot_range_equipment(range: &str) -> &'static [&'static str] {
 /// The item a recipe's `result` names. `ItemStackTemplate.CODEC` and `TransmuteResult.CODEC`
 /// read a stack's fields (`id`, `count`, `components`) or, as their alternative, a bare item id
 /// (`Item.CODEC`): `"result": {"id": "mod:item"}` and `"result": "mod:item"` are the same item.
+/// `Item.CODEC` reads the id through `Identifier.CODEC`, which is `Identifier.parse`: an id
+/// written without a namespace (`"stick"`, `":stick"`) names `minecraft:stick`. The id is
+/// canonical here, where the parse boundary is, so everything downstream that compares or sends
+/// it already holds the name the item table knows. An id `Identifier.parse` refuses is returned
+/// as written: whether such a recipe loads is the load's question, not this read's.
 /// None for a stack without an `id` and for anything else, such as the `item` key of older
 /// versions.
-pub fn recipe_result_id(result: &Value) -> Option<&str> {
-    match result {
-        Value::String(id) => Some(id),
-        Value::Object(fields) => fields.get("id")?.as_str(),
-        _ => None,
+pub fn recipe_result_id(result: &Value) -> Option<String> {
+    let id = match result {
+        Value::String(id) => id,
+        Value::Object(fields) => fields.get("id")?.as_str()?,
+        _ => return None,
+    };
+    Some(parse_or_keep(id))
+}
+/// `Ingredient.CODEC` (`HolderSetCodec`): each id or `#tag` a smelting recipe's
+/// ingredient names is read through `Identifier.parse` (`TagKey.hashedCodec` for
+/// tags, `Item.CODEC` for items), so a bare one names `minecraft`'s. Canonical
+/// here, at the load boundary, so `furnace_smelt`'s `item_in` matches the
+/// canonical stack id and the tag table's canonical keys. An id `Identifier.parse`
+/// refuses is kept as written, as `recipe_result_id` does.
+fn canonical_ingredient(v: &Value) -> Value {
+    let canonical = |s: &str| match s.strip_prefix('#') {
+        Some(tag) => format!("#{}", parse_or_keep(tag)),
+        None => parse_or_keep(s),
+    };
+    match v {
+        Value::String(s) => Value::String(canonical(s)),
+        Value::Array(a) => Value::Array(
+            a.iter()
+                .map(|e| match e {
+                    Value::String(s) => Value::String(canonical(s)),
+                    other => other.clone(),
+                })
+                .collect(),
+        ),
+        other => other.clone(),
     }
 }
 /// `LevelBasedValue.calculate`.
@@ -766,6 +899,7 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         overlay
             .kind("loot_table")
             .for_each(|file| file.hash(&mut hasher));
+        overlay.hidden.hash(&mut hasher);
         hasher.finish()
     };
     let held = |loaded: &mut Vec<(u64, Weak<LootTables>)>| {
@@ -779,7 +913,7 @@ pub fn shared_tables(root: &Path, overlay: &PackOverlay) -> io::Result<Arc<LootT
         return Ok(tables);
     }
     let mut tables = HashMap::new();
-    load_kind(&root.join("data"), "loot_table", &mut tables)?;
+    load_kind(&root.join("data"), "loot_table", &mut tables, overlay)?;
     overlay_map(overlay, "loot_table", &mut tables);
     let tables: LootTables = tables.into_iter().collect();
     let mut loaded = LOADED.lock().unwrap_or_else(|e| e.into_inner());
@@ -829,7 +963,7 @@ impl LootData {
         let all = root.join("data");
         let tables = shared_tables(root, overlay)?;
         let mut modifiers = HashMap::new();
-        load_kind(&all, "item_modifier", &mut modifiers)?;
+        load_kind(&all, "item_modifier", &mut modifiers, overlay)?;
         overlay_map(overlay, "item_modifier", &mut modifiers);
         let predicates = load_predicates(root, overlay)?;
         let items = defaults
@@ -851,7 +985,7 @@ impl LootData {
         // Every namespace's, as the item tables read them: a content mod's
         // `data/<ns>/enchantment/` lands in the root beside vanilla's.
         let mut raw_enchantments = HashMap::new();
-        load_kind(&all, "enchantment", &mut raw_enchantments)?;
+        load_kind(&all, "enchantment", &mut raw_enchantments, overlay)?;
         overlay_map(overlay, "enchantment", &mut raw_enchantments);
         let mut names: Vec<&String> = raw_enchantments.keys().collect();
         names.sort();
@@ -890,9 +1024,11 @@ impl LootData {
             "damage_type",
             // What `location_check`'s `biomes` names.
             "worldgen/biome",
+            // What `location_check`'s `structures` names.
+            "worldgen/structure",
         ] {
             let mut raw = HashMap::new();
-            load_kind(&all, &format!("tags/{registry}"), &mut raw)?;
+            load_kind(&all, &format!("tags/{registry}"), &mut raw, overlay)?;
             for (name, value) in raw {
                 let layers = crate::tag_layers::TagLayers::from_file(&value);
                 tags.insert((registry.to_owned(), name), layers);
@@ -911,7 +1047,7 @@ impl LootData {
             }
         }
         let mut recipes = HashMap::new();
-        load_kind(&all, "recipe", &mut recipes)?;
+        load_kind(&all, "recipe", &mut recipes, overlay)?;
         overlay_map(overlay, "recipe", &mut recipes);
         let mut ids: Vec<&String> = recipes.keys().collect();
         ids.sort();
@@ -922,7 +1058,7 @@ impl LootData {
             .filter_map(|r| {
                 let result = recipe_result_id(&r["result"])?.to_owned();
                 let count = r["result"]["count"].as_i64().unwrap_or(1) as i32;
-                Some((r["ingredient"].clone(), result, count))
+                Some((canonical_ingredient(&r["ingredient"]), result, count))
             })
             .collect();
         let binding = holder_sets::Binding::load(root, overlay, &items, &enchantments)?;
@@ -1013,12 +1149,17 @@ impl LootData {
     /// `EnchantmentHelper.processEquipmentDropChance`: the victim's and the
     /// attacker's `equipment_drops` effects (Looting) applied to `chance`.
     pub fn equipment_drop_chance(&self, params: &EntityLootParams, chance: f32) -> f32 {
-        // Enchantment.damageContext: no luck and no killing player.
+        // Enchantment.damageContext: the victim's position as ORIGIN, no
+        // luck and no killing player. Each effect's own level is carried
+        // as ENCHANTMENT_LEVEL while its requirements are evaluated (in
+        // `equipment_drops`).
+        let origin = params.origin.or(params.this.position);
         let damage_params = EntityLootParams {
             this: params.this.clone(),
             damage: params.damage.clone(),
             player: None,
             luck: 0.0,
+            origin,
         };
         let mut c = Context {
             query: query::current_query(),
@@ -1030,6 +1171,8 @@ impl LootData {
             open_water: None,
             entity: Some(&damage_params),
             enchanted_level: None,
+            origin,
+            enchant_level: 0,
         };
         let mut chance = chance;
         c.equipment_drops(&params.this, "victim", &mut chance);
@@ -1047,6 +1190,17 @@ impl LootData {
     /// dropped).
     fn tag(&self, registry: &str, name: &str) -> Vec<String> {
         loot_tags::members(&self.tags, registry, name)
+    }
+    /// The tag names of `registry` the tag files declare, sorted.
+    fn tag_names_of(&self, registry: &str) -> Vec<String> {
+        let mut names: Vec<String> = self
+            .tags
+            .keys()
+            .filter(|(r, _)| r == registry)
+            .map(|(_, name)| name.clone())
+            .collect();
+        names.sort_unstable();
+        names
     }
     /// A published HolderSet: "#tag", "id" or resolved IDs. Objects bind at load.
     fn holder_set(&self, registry: &str, v: &Value) -> Vec<String> {
@@ -1116,6 +1270,8 @@ impl LootData {
             open_water: None,
             entity: Some(params),
             enchanted_level,
+            origin: params.origin,
+            enchant_level: 0,
         };
         let mut items = Vec::new();
         c.table_raw(table, json, &mut |c, stack| c.data.split(stack, &mut items));
@@ -1134,9 +1290,30 @@ impl LootData {
         self.roll_container_with(table, random, ContainerLootContext::default())
             .unwrap_or_default()
     }
+    /// `ItemStack.getMaxStackSize` of a rolled stack: its last `max_stack_size`
+    /// patch, 1 when that patch removes it (`getOrDefault(MAX_STACK_SIZE, 1)`;
+    /// the patch's `"!minecraft:max_stack_size"` key, or a null value), else its
+    /// item's.
+    fn stack_max(&self, stack: &LootStack) -> i32 {
+        const KEY: &str = "minecraft:max_stack_size";
+        let patch = stack
+            .components
+            .iter()
+            .rev()
+            .find(|(id, _)| id.strip_prefix('!').unwrap_or(id) == KEY);
+        match patch {
+            Some((id, _)) if id.starts_with('!') => 1,
+            Some((_, Some(Tag::Byte(n)))) => i32::from(*n),
+            Some((_, Some(Tag::Short(n)))) => i32::from(*n),
+            Some((_, Some(Tag::Int(n)))) => *n,
+            Some((_, None)) => 1,
+            _ => self.facts(&stack.item).max_stack,
+        }
+        .max(1)
+    }
     /// LootTable.createStackSplitter (every item is enabled).
     fn split(&self, stack: LootStack, items: &mut Vec<LootStack>) {
-        let max = self.facts(&stack.item).max_stack.max(1);
+        let max = self.stack_max(&stack);
         if stack.count < max {
             items.push(stack);
         } else {
@@ -1206,6 +1383,52 @@ fn weight_draw(random: &mut impl RandomSource, total: i64) -> i64 {
     }
 }
 
+/// Whether a codec's id names `full`: a bare path is `minecraft:`'s.
+fn same_id(id: &str, full: &str) -> bool {
+    id == full || (!id.contains(':') && full.strip_prefix("minecraft:") == Some(id))
+}
+
+/// `MinMaxBounds.Doubles.matches`: a bare number is an exact bound.
+fn bounds_f(v: &Value, x: f64) -> bool {
+    match v {
+        Value::Null => true,
+        Value::Number(n) => n.as_f64() == Some(x),
+        Value::Object(o) => {
+            o.get("min")
+                .and_then(Value::as_f64)
+                .is_none_or(|min| x >= min)
+                && o.get("max")
+                    .and_then(Value::as_f64)
+                    .is_none_or(|max| x <= max)
+        }
+        _ => false,
+    }
+}
+
+/// `StatePropertiesPredicate.RangedMatcher`, whose bounds are strings; an
+/// integer property compares numerically, any other by its string value.
+fn property_bounds(bounds: &serde_json::Map<String, Value>, have: &str) -> bool {
+    let bound = |key: &str| {
+        bounds.get(key).and_then(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .or_else(|| v.as_i64().map(|n| n.to_string()))
+        })
+    };
+    let min_ok =
+        bound("min").is_none_or(|min| compare_property(have, &min) != std::cmp::Ordering::Less);
+    let max_ok =
+        bound("max").is_none_or(|max| compare_property(have, &max) != std::cmp::Ordering::Greater);
+    min_ok && max_ok
+}
+
+fn compare_property(have: &str, bound: &str) -> std::cmp::Ordering {
+    match (have.parse::<i64>(), bound.parse::<i64>()) {
+        (Ok(a), Ok(b)) => a.cmp(&b),
+        _ => have.cmp(bound),
+    }
+}
+
 /// Mth.nextInt.
 fn next_int(random: &mut impl RandomSource, min: i32, max: i32) -> i32 {
     if min >= max {
@@ -1264,8 +1487,272 @@ struct Context<'a, R> {
     entity: Option<&'a EntityLootParams>,
     /// Asked for a death's enchantment levels; None for every other roll.
     enchanted_level: Option<&'a mut EnchantedLevel<'a, R>>,
+    /// `LootContextParams.ORIGIN` of the roll when the parameters named
+    /// one: the fallback `location_check` tests when no place was captured
+    /// around the roll.
+    origin: Option<[f64; 3]>,
+    /// `LootContextParams.ENCHANTMENT_LEVEL`: the level of the enchantment
+    /// whose effect this roll is evaluating (0 outside one), read by the
+    /// `enchantment_level` number provider.
+    enchant_level: i32,
 }
 type Sink<'s, R> = dyn FnMut(&mut Context<'_, R>, LootStack) + 's;
+
+/// `LocationCheck.test` / `LocationPredicate.matches` against a captured
+/// [`LootPlace`]: the predicate at `ORIGIN + offset`. A field whose data the
+/// roll did not capture fails; it is never taken as unconstrained.
+/// `holder_set` resolves a published HolderSet (`#tag`, an id or a list of
+/// ids) for the registries a location check names. A roll with neither an
+/// origin nor a biome has nothing to test: no match.
+pub fn evaluate_location_check(
+    c: &Value,
+    place: Option<&LootPlace>,
+    biome: Option<&str>,
+    holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
+) -> bool {
+    let origin = place.and_then(|p| p.origin);
+    // An explicit biome (the fishing roll names one without a place) wins
+    // over the place's, which is captured at the origin.
+    let biome = biome.or_else(|| place.and_then(|p| p.biome.as_deref()));
+    // `LocationCheck.test`: no ORIGIN, no match. The main engine's
+    // fishing roll names its biome without a place, so a biome-only
+    // predicate keeps matching there.
+    if origin.is_none() && biome.is_none() {
+        return false;
+    }
+    let predicate = &c["predicate"];
+    if predicate.is_null() {
+        return true;
+    }
+    let Some(predicate) = predicate.as_object() else {
+        return false;
+    };
+    let offset = [
+        c["offsetX"].as_i64().unwrap_or(0),
+        c["offsetY"].as_i64().unwrap_or(0),
+        c["offsetZ"].as_i64().unwrap_or(0),
+    ];
+    let at = origin.map(|p| {
+        [
+            p[0] + offset[0] as f64,
+            p[1] + offset[1] as f64,
+            p[2] + offset[2] as f64,
+        ]
+    });
+    if let Some(position) = predicate.get("position").filter(|p| !p.is_null()) {
+        let Some(at) = at else { return false };
+        // `LocationPredicate.PositionPredicate.matches`.
+        if !bounds_f(&position["x"], at[0])
+            || !bounds_f(&position["y"], at[1])
+            || !bounds_f(&position["z"], at[2])
+        {
+            return false;
+        }
+    }
+    if let Some(dimension) = predicate.get("dimension").filter(|d| !d.is_null()) {
+        let Some(level) = place.and_then(|p| p.level.as_ref()) else {
+            return false;
+        };
+        let Some(dimension) = dimension.as_str() else {
+            return false;
+        };
+        if !same_id(dimension, &level.dimension) {
+            return false;
+        }
+    }
+    if let Some(biomes) = predicate.get("biomes").filter(|b| !b.is_null()) {
+        // `LocationPredicate.biomes` reads `Level.getBiome` at the checked
+        // position; the roll captured the biome at the origin only, so a
+        // nonzero offset has no biome to compare and fails instead of
+        // reusing the origin's.
+        if offset != [0, 0, 0] {
+            return false;
+        }
+        let Some(biome) = biome else {
+            return false;
+        };
+        // `LocationPredicate.biomes`: a HolderSet, so a `#tag` (the loot
+        // data's biome tags, packs included), an id or a list of ids.
+        if !holder_set("worldgen/biome", biomes)
+            .iter()
+            .any(|b| b == biome)
+        {
+            return false;
+        }
+    }
+    // Every remaining field is a fact of the block at the origin; the
+    // place carries no world to read at an offset from it.
+    let origin_only = place.filter(|_| offset == [0, 0, 0]);
+    if let Some(block) = predicate.get("block").filter(|b| !b.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        if !block_predicate_matches(block, place, holder_set) {
+            return false;
+        }
+    }
+    if let Some(light) = predicate.get("light").filter(|l| !l.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        let Some(light_at) = place.light else {
+            return false;
+        };
+        if !int_bounds(&light["light"], light_at) {
+            return false;
+        }
+    }
+    if let Some(fluid) = predicate.get("fluid").filter(|f| !f.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        // No fluid was captured at the origin: the predicate cannot be
+        // answered, and must not match as the empty fluid. A read is
+        // recorded by `fluid_captured`, by a recorded fluid, or both.
+        if !place.fluid_captured && place.fluid.is_none() {
+            return false;
+        }
+        // A FluidState's properties are not captured, so a `state`
+        // matcher cannot be answered.
+        if !fluid["state"].is_null() {
+            return false;
+        }
+        // `FluidPredicate.matches` fails where the level is not loaded:
+        // an uncaptured fluid is not the empty fluid, and only a captured
+        // empty (`minecraft:empty` read at this block, recorded as such
+        // or as no fluid with `fluid_captured`) matches an empty fluids
+        // set.
+        let have = place.fluid.as_deref().unwrap_or("minecraft:empty");
+        let fluids = &fluid["fluids"];
+        if !fluids.is_null() && !holder_set("fluid", fluids).iter().any(|f| f == have) {
+            return false;
+        }
+    }
+    if let Some(want) = predicate.get("can_see_sky").filter(|s| !s.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        let Some(want) = want.as_bool() else {
+            return false;
+        };
+        if place.can_see_sky != Some(want) {
+            return false;
+        }
+    }
+    // `CampfireBlock.isSmokeyPos`: the place captured the answer at the
+    // origin's block (a lit campfire up to five blocks below, unless a
+    // block whose collision crosses the smoke's post comes first).
+    if let Some(want) = predicate.get("smokey").filter(|s| !s.is_null()) {
+        let Some(place) = origin_only else {
+            return false;
+        };
+        let Some(want) = want.as_bool() else {
+            return false;
+        };
+        if place.smokey != Some(want) {
+            return false;
+        }
+    }
+    if let Some(structures) = predicate.get("structures").filter(|s| !s.is_null()) {
+        // `LocationPredicate.structures`: `getStructureWithPieceAt` finds
+        // a start of a named structure with a piece at the position.
+        let Some(place) = origin_only else {
+            return false;
+        };
+        let Some(here) = place.structures.as_ref() else {
+            return false;
+        };
+        let wanted = holder_set("worldgen/structure", structures);
+        if !here
+            .iter()
+            .any(|s| s.piece && wanted.iter().any(|w| same_id(w, &s.name)))
+        {
+            return false;
+        }
+    }
+    true
+}
+
+/// `BlockPredicate.matchesState` and `matchesBlockEntity` for the block
+/// [`LootPlace::block`] captured. `holder_set` resolves the `blocks`
+/// HolderSet.
+pub fn block_predicate_matches(
+    predicate: &Value,
+    place: &LootPlace,
+    holder_set: &dyn Fn(&str, &Value) -> Vec<String>,
+) -> bool {
+    let Some(state) = place.block.as_ref() else {
+        return false;
+    };
+    let blocks = &predicate["blocks"];
+    if !blocks.is_null() && !holder_set("block", blocks).iter().any(|b| b == &state.name) {
+        return false;
+    }
+    for key in ["state", "properties"] {
+        let Some(properties) = predicate.get(key).and_then(Value::as_object) else {
+            continue;
+        };
+        for (name, want) in properties {
+            let Some(have) = state.properties.get(name) else {
+                return false;
+            };
+            let holds = match want {
+                Value::String(value) => have == value,
+                Value::Bool(value) => have == &value.to_string(),
+                Value::Number(value) => have == &value.to_string(),
+                Value::Object(bounds) => property_bounds(bounds, have),
+                _ => false,
+            };
+            if !holds {
+                return false;
+            }
+        }
+    }
+    if let Some(nbt) = predicate.get("nbt").and_then(Value::as_str) {
+        let Ok((pattern, _)) = horizon_core::nbt::parse_snbt(nbt) else {
+            return false;
+        };
+        if !horizon_core::nbt::compare_nbt(&pattern, place.block_entity.as_ref()) {
+            return false;
+        }
+    }
+    // `DataComponentMatchers.components`: each listed component must
+    // equal the block entity's collected value exactly, as the item
+    // side compares it. A place captured without one fails.
+    if let Some(matchers) = predicate
+        .get("components")
+        .and_then(Value::as_object)
+        .filter(|m| !m.is_empty())
+    {
+        let Some(have) = place.block_entity_components.as_ref() else {
+            return false;
+        };
+        for (id, want) in matchers {
+            let want = match want {
+                // `CustomData.CODEC` reads a compound; a data pack may
+                // write it as JSON or as SNBT, as `NbtPredicate` does.
+                Value::String(_) if id == "minecraft:custom_data" => nbt_predicate_tag(want),
+                _ => json_tag(want),
+            };
+            // A conversion that fails matches nothing, not an absent component.
+            let Some(want) = want else {
+                return false;
+            };
+            let Some(have) = have.get(id.as_str()) else {
+                return false;
+            };
+            if have != &want {
+                return false;
+            }
+        }
+    }
+    // A custom predicate needs the predicate registry, which the place
+    // does not carry; only an empty map holds.
+    !predicate
+        .get("predicates")
+        .and_then(Value::as_object)
+        .is_some_and(|p| !p.is_empty())
+}
 
 impl<R: RandomSource> Context<'_, R> {
     /// A `LootContext.EntityTarget` parameter.
@@ -1323,6 +1810,8 @@ impl<R: RandomSource> Context<'_, R> {
                     {
                         continue;
                     }
+                    // The effect's own level is ENCHANTMENT_LEVEL here.
+                    self.enchant_level = *level;
                     if !effect["requirements"].is_null() && !self.condition(&effect["requirements"])
                     {
                         continue;
@@ -1338,9 +1827,33 @@ impl<R: RandomSource> Context<'_, R> {
             }
         }
     }
-    /// EntityPredicate.matches (false without an entity).
+    /// EntityPredicate.matches (false without an entity): vanilla's
+    /// `LootItemEntityPropertyCondition.test` passes the roll's level and
+    /// ORIGIN, which the captured place carries.
     fn entity_matches(&self, p: &Value, e: Option<&LootEntity>) -> bool {
-        self.data.entity_matches(p, e)
+        let place = current_native_loot_place();
+        self.data.entity_matches_at(p, e, place.as_deref())
+    }
+
+    /// `LocationCheck.test` / `LocationPredicate.matches`: the predicate at
+    /// `ORIGIN + offset`. A field whose data the roll did not capture fails;
+    /// it is never taken as unconstrained.
+    fn location_matches(&self, c: &Value) -> bool {
+        // The captured place, else the parameters' ORIGIN alone: a death's
+        // `damageContext` carries the victim's position even where no place
+        // was captured around the roll, so a position predicate still tests
+        // there (fields only a place can answer fail).
+        let place = current_native_loot_place().or_else(|| {
+            self.origin.map(|origin| {
+                Arc::new(LootPlace {
+                    origin: Some(origin),
+                    ..Default::default()
+                })
+            })
+        });
+        evaluate_location_check(c, place.as_deref(), self.biome, &|registry, value| {
+            self.data.holder_set(registry, value)
+        })
     }
     /// A number provider. An unknown type gives 0, as in items.rs `number`
     /// (a data pack's typo yields nothing rather than a full roll).
@@ -1378,6 +1891,9 @@ impl<R: RandomSource> Context<'_, R> {
                         self.random.next_float() * (max - min) + min
                     }
                 }
+                // `EnchantmentLevelProvider`: its amount at the level the
+                // evaluated enchantment carries as ENCHANTMENT_LEVEL.
+                "minecraft:enchantment_level" => level_value(&v["amount"], self.enchant_level),
                 _ => 0.,
             },
             _ => 0.,
@@ -1469,21 +1985,7 @@ impl<R: RandomSource> Context<'_, R> {
                     let chance = self.float(&c["chance"]);
                     self.random.next_float() < chance
                 }
-                "minecraft:location_check" => {
-                    let Some(biome) = self.biome else {
-                        return false;
-                    };
-                    // `LocationPredicate.biomes`: a HolderSet, so a `#tag`
-                    // (the loot data's biome tags, packs included), an id or
-                    // a list of ids.
-                    match &c["predicate"]["biomes"] {
-                        Value::Null => true,
-                        set => data
-                            .holder_set("worldgen/biome", set)
-                            .iter()
-                            .any(|b| b == biome),
-                    }
-                }
+                "minecraft:location_check" => self.location_matches(c),
                 // A mod's own kind: the hook answers; a bare type name is
                 // minecraft's own and an unknown one fails.
                 k if k.contains(':') && !k.starts_with("minecraft:") => {
@@ -1606,7 +2108,12 @@ impl<R: RandomSource> Context<'_, R> {
             }
             "minecraft:set_enchantments" => {
                 if let Some(map) = f["enchantments"].as_object() {
-                    set_enchantments(&mut stack, map, |value| self.int(value));
+                    set_enchantments(
+                        &mut stack,
+                        map,
+                        f["add"].as_bool().unwrap_or(false),
+                        |value| self.int(value),
+                    );
                 }
             }
             "minecraft:set_potion" => stack.potion = f["id"].as_str().map(str::to_owned),
@@ -2111,12 +2618,13 @@ impl<R: RandomSource> Context<'_, R> {
             if !pool["condition"].is_null() && !self.condition(&pool["condition"]) {
                 continue;
             }
+            let base = self.int(&pool["rolls"]);
             let bonus = if pool["bonus_rolls"].is_null() {
                 0.0
             } else {
                 self.float(&pool["bonus_rolls"])
             };
-            let rolls = self.int(&pool["rolls"]) + (bonus * self.luck).floor() as i32;
+            let rolls = base + (bonus * self.luck).floor() as i32;
             for _ in 0..rolls {
                 self.add_random_item(pool, &mut |c, stack| {
                     let stack = c.modify(&pool["modifier"], stack);
@@ -2250,30 +2758,85 @@ struct Choice<'v> {
     item: Option<String>,
 }
 /// `SetEnchantmentsFunction.run`: set each enchantment in `map` to its level
-/// and keep the others (a book transmutes to an enchanted book first).
+/// clamped to 0..=255 (`add` adds it to the level already there first) and
+/// keep the others (a book transmutes to an enchanted book first).
 fn set_enchantments(
     stack: &mut LootStack,
     map: &serde_json::Map<String, serde_json::Value>,
+    add: bool,
     mut level: impl FnMut(&serde_json::Value) -> i32,
 ) {
     if stack.item == "minecraft:book" {
         stack.item = "minecraft:enchanted_book".into();
     }
     for (name, value) in map {
-        enchant(stack, name, level(value).max(0));
+        let provided = level(value);
+        let target = if add {
+            let existing = stack
+                .enchantments
+                .iter()
+                .find(|(n, _)| n == name)
+                .map_or(0, |(_, l)| *l);
+            (i64::from(existing) + i64::from(provided)).clamp(0, 255) as i32
+        } else {
+            provided.clamp(0, 255)
+        };
+        enchant(stack, name, target);
     }
 }
 
+/// `ItemEnchantments.Mutable.set`: a level of 0 or below takes the entry
+/// away, any other is capped at 255 — the only clamp the loot functions
+/// that write through it ever see, whatever the enchantment's own maximum.
 fn enchant(stack: &mut LootStack, name: &str, level: i32) {
-    match stack.enchantments.iter_mut().find(|(n, _)| n == name) {
-        Some(slot) => slot.1 = level,
-        None => stack.enchantments.push((name.to_owned(), level)),
+    match stack.enchantments.iter().position(|(n, _)| n == name) {
+        Some(slot) if level <= 0 => {
+            stack.enchantments.remove(slot);
+        }
+        Some(slot) => stack.enchantments[slot].1 = level.min(255),
+        None if level > 0 => stack.enchantments.push((name.to_owned(), level.min(255))),
+        None => {}
     }
 }
 
 #[cfg(test)]
 mod namespace_tests {
     use super::*;
+
+    /// A pack's `filter` hides the root's own loot tables.
+    #[test]
+    fn a_pack_filter_hides_the_roots_loot_tables() {
+        let root = std::env::temp_dir().join(format!("horizon-loot-filter-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table/blocks")).unwrap();
+        for name in ["blocks/stone", "blocks/dirt"] {
+            fs::write(
+                root.join(format!("data/minecraft/loot_table/{name}.json")),
+                r#"{"pools":[]}"#,
+            )
+            .unwrap();
+        }
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/test",
+            &serde_json::json!({"filter":{"block":[{"path":"^loot_table/blocks/stone"}]}}),
+        )
+        .unwrap();
+        let hidden = [filter];
+        let overlay = PackOverlay {
+            hidden: &hidden,
+            ..PackOverlay::NONE
+        };
+        let tables = shared_tables(&root, &overlay).unwrap();
+        assert!(!tables.contains_key("minecraft:blocks/stone"));
+        assert!(tables.contains_key("minecraft:blocks/dirt"));
+        // The unfiltered tables are another load, not the filtered one's.
+        assert!(
+            shared_tables(&root, &PackOverlay::NONE)
+                .unwrap()
+                .contains_key("minecraft:blocks/stone")
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
 
     #[test]
     fn conditional_loot_selection_and_cache_follow_the_owning_inventory() {
@@ -2305,6 +2868,7 @@ mod namespace_tests {
         let on = PackOverlay {
             files: &files,
             conditions: &enabled,
+            hidden: &[],
         };
         let absent = shared_tables(&root, &off).unwrap();
         assert!(!absent.contains_key("demo:base"));
@@ -2337,7 +2901,7 @@ mod namespace_tests {
         stack.enchantments.push(("minecraft:sharpness".into(), 1));
         stack.enchantments.push(("minecraft:mending".into(), 1));
         let map = serde_json::json!({"minecraft:sharpness": 2, "minecraft:unbreaking": 3});
-        set_enchantments(&mut stack, map.as_object().unwrap(), |value| {
+        set_enchantments(&mut stack, map.as_object().unwrap(), false, |value| {
             value.as_i64().unwrap_or(0) as i32
         });
         assert_eq!(&*stack.item, "minecraft:enchanted_book");
@@ -2349,6 +2913,43 @@ mod namespace_tests {
                 ("minecraft:unbreaking".to_owned(), 3),
             ]
         );
+    }
+
+    /// `SetEnchantmentsFunction` with `add`: the provider's level is added
+    /// to the one already on the stack, the sum (or the provider's alone,
+    /// without `add`) clamped to 0..=255, and a clamped 0 takes the entry
+    /// away (`ItemEnchantments.Mutable.set`) — no reference to any
+    /// enchantment's own maximum anywhere.
+    #[test]
+    fn set_enchantments_adds_clamps_and_removes_at_zero() {
+        let mut stack = LootStack::new("minecraft:diamond_sword");
+        stack.enchantments.push(("minecraft:sharpness".into(), 250));
+        stack.enchantments.push(("minecraft:mending".into(), 1));
+        let map = serde_json::json!({
+            "minecraft:sharpness": 10,
+            "minecraft:mending": -1,
+            "minecraft:unbreaking": 300,
+        });
+        set_enchantments(&mut stack, map.as_object().unwrap(), true, |value| {
+            value.as_i64().unwrap_or(0) as i32
+        });
+        assert_eq!(
+            stack.enchantments,
+            [
+                ("minecraft:sharpness".to_owned(), 255),
+                ("minecraft:unbreaking".to_owned(), 255),
+            ]
+        );
+        // Without `add` the same map replaces: 10, gone at a negative
+        // provider clamped to 0, and 255 for the over-maximum provider.
+        let map = serde_json::json!({
+            "minecraft:sharpness": 10,
+            "minecraft:unbreaking": -3,
+        });
+        set_enchantments(&mut stack, map.as_object().unwrap(), false, |value| {
+            value.as_i64().unwrap_or(0) as i32
+        });
+        assert_eq!(stack.enchantments, [("minecraft:sharpness".to_owned(), 10)]);
     }
 
     /// The same root and packs share one map while it is held; other packs
@@ -2450,7 +3051,15 @@ mod namespace_tests {
         let unrelated = root.join("data/enchantment/recipe/enchantment/broken.json");
         fs::create_dir_all(unrelated.parent().unwrap()).unwrap();
         fs::write(&unrelated, b"{").unwrap();
-        assert!(load_kind(&root.join("data"), "recipe", &mut HashMap::new()).is_err());
+        assert!(
+            load_kind(
+                &root.join("data"),
+                "recipe",
+                &mut HashMap::new(),
+                &PackOverlay::NONE
+            )
+            .is_err()
+        );
         fs::remove_file(unrelated).unwrap();
         let defaults = crate::item_defaults::read(&root).unwrap();
         let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
@@ -3018,6 +3627,7 @@ mod namespace_tests {
                     vec![br#"{"values": ["minecraft:infinity"]}"#.to_vec()],
                 ),
             ],
+            hidden: &[],
         };
         let item: Vec<_> = overlay.tag_kind("item").map(|(id, _)| id).collect();
         assert_eq!(item, ["minecraft:food"]);
@@ -3049,6 +3659,7 @@ mod namespace_tests {
                     br#"{"replace": true, "values": ["minecraft:apple"]}"#.to_vec(),
                 ],
             )],
+            hidden: &[],
         };
         let defaults = crate::item_defaults::read(&root).unwrap();
         let data = LootData::load(&root, &overlay, &defaults).unwrap();
@@ -3418,17 +4029,20 @@ mod recipe_result_tests;
 mod location_check_biome_tests {
     use super::*;
 
-    /// A table that drops one stone where `biomes` matches, read with a
-    /// jungle biome tag of the game's own and `packs` over it.
-    fn table(name: &str, biomes: &str, packs: &[(String, Vec<Vec<u8>>)]) -> LootData {
+    /// A table that drops one stone where the `location_check` `condition`
+    /// (the fields after the type) holds, read with a jungle biome tag of the
+    /// game's own and `packs` over it.
+    fn table_with(name: &str, condition: &str, packs: &[(String, Vec<Vec<u8>>)]) -> LootData {
         let root = std::env::temp_dir().join(format!("loot-biomes-{name}-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let dir = root.join("data/minecraft/loot_table");
         fs::create_dir_all(&dir).unwrap();
-        let json = format!(
-            r#"{{"pools":[{{"rolls":1,"entries":[{{"type":"minecraft:item","name":"minecraft:stone",
-                "condition":{{"type":"minecraft:location_check","predicate":{{"biomes":{biomes}}}}}}}]}}]}}"#
-        );
+        let json = [
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone","condition":"#,
+            condition,
+            "}]}]}",
+        ]
+        .concat();
         fs::write(dir.join("test.json"), json).unwrap();
         let tags = root.join("data/minecraft/tags/worldgen/biome");
         fs::create_dir_all(&tags).unwrap();
@@ -3442,6 +4056,16 @@ mod location_check_biome_tests {
         let data = LootData::load(&root, &PackOverlay::new(packs), &defaults).unwrap();
         let _ = fs::remove_dir_all(&root);
         data
+    }
+
+    fn table(name: &str, biomes: &str, packs: &[(String, Vec<Vec<u8>>)]) -> LootData {
+        let condition = [
+            r#"{"type":"minecraft:location_check","predicate":{"biomes":"#,
+            biomes,
+            "}}",
+        ]
+        .concat();
+        table_with(name, &condition, packs)
     }
 
     fn drops(data: &LootData, biome: Option<&str>) -> bool {
@@ -3507,6 +4131,516 @@ mod location_check_biome_tests {
         assert!(drops(&data, Some("minecraft:bamboo_jungle")));
         assert!(drops(&data, Some("minecraft:desert")));
         assert!(!drops(&data, Some("minecraft:savanna")));
+    }
+
+    /// `LocationCheck.test` with an offset reads the biome at the checked
+    /// position, not the origin's. The roll captured the origin biome only,
+    /// so a nonzero offset fails instead of reusing it; zero still matches.
+    #[test]
+    fn a_nonzero_offset_biome_check_fails() {
+        let offset = table_with(
+            "offset",
+            r#"{"type":"minecraft:location_check","offsetX":100,"predicate":{"biomes":"minecraft:jungle"}}"#,
+            &[],
+        );
+        assert!(!drops(&offset, Some("minecraft:jungle")));
+        let at_origin = table_with(
+            "offset_zero",
+            r#"{"type":"minecraft:location_check","offsetX":0,"predicate":{"biomes":"minecraft:jungle"}}"#,
+            &[],
+        );
+        assert!(drops(&at_origin, Some("minecraft:jungle")));
+    }
+
+    /// An entity roll has no explicit biome (`roll_entity_with` leaves it
+    /// None), so a biome-only predicate reads the roll site's: it matches at
+    /// a known biome and fails when the place captured none, never matching
+    /// unconstrained.
+    #[test]
+    fn entity_loot_reads_the_places_biome() {
+        let data = table("entity", r#""minecraft:jungle""#, &[]);
+        let place = |biome: Option<&str>| LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                ..LootLevel::default()
+            }),
+            biome: biome.map(str::to_owned),
+            ..LootPlace::default()
+        };
+        let drops = |place: Option<LootPlace>| {
+            let roll = || {
+                !data
+                    .roll_entity(
+                        "minecraft:test",
+                        &mut LegacyRandom::new(1),
+                        &EntityLootParams::default(),
+                    )
+                    .is_empty()
+            };
+            match place {
+                Some(place) => with_native_loot_place(place, roll),
+                None => roll(),
+            }
+        };
+        assert!(drops(Some(place(Some("minecraft:jungle")))));
+        assert!(!drops(Some(place(Some("minecraft:desert")))));
+        assert!(!drops(Some(place(None))), "no captured biome fails");
+        assert!(!drops(None), "no place fails");
+    }
+
+    /// A biome the roll names itself (the fishing roll) wins over the
+    /// place's, which is captured at the origin only.
+    #[test]
+    fn an_explicit_biome_wins_over_the_places() {
+        let data = table("explicit", r#""minecraft:jungle""#, &[]);
+        let place = |biome: &str| LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            biome: Some(biome.to_owned()),
+            ..LootPlace::default()
+        };
+        let with_place = |place: LootPlace, biome: Option<&str>| {
+            with_native_loot_place(place, || drops(&data, biome))
+        };
+        assert!(with_place(
+            place("minecraft:desert"),
+            Some("minecraft:jungle")
+        ));
+        assert!(!with_place(
+            place("minecraft:jungle"),
+            Some("minecraft:desert")
+        ));
+    }
+}
+
+#[cfg(test)]
+mod location_check_fields_tests {
+    use super::*;
+
+    /// One stone drop whose `location_check` is `condition` (the fields after
+    /// the type).
+    fn table(name: &str, condition: &str) -> LootData {
+        let root =
+            std::env::temp_dir().join(format!("loot-location-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let dir = root.join("data/minecraft/loot_table");
+        fs::create_dir_all(&dir).unwrap();
+        let json =
+            r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone",
+            "condition":{"type":"minecraft:location_check",CONDITION}}]}]}"#
+                .replace("CONDITION", condition);
+        fs::write(dir.join("test.json"), json).unwrap();
+        let tags = root.join("data/minecraft/tags/block");
+        fs::create_dir_all(&tags).unwrap();
+        fs::write(
+            tags.join("logs.json"),
+            r#"{"values":["minecraft:oak_log"]}"#,
+        )
+        .unwrap();
+        let structures = root.join("data/minecraft/tags/worldgen/structure");
+        fs::create_dir_all(&structures).unwrap();
+        fs::write(
+            structures.join("village.json"),
+            r#"{"values":["minecraft:village_plains","minecraft:village_taiga"]}"#,
+        )
+        .unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        data
+    }
+
+    fn drops(data: &LootData, place: LootPlace) -> bool {
+        with_native_loot_place(place, || {
+            !data
+                .roll("minecraft:test", &mut LegacyRandom::new(1), 0.0, None, None)
+                .is_empty()
+        })
+    }
+
+    fn place() -> LootPlace {
+        LootPlace {
+            origin: Some([0.5, 64.0, 0.5]),
+            level: Some(LootLevel {
+                dimension: "minecraft:overworld".to_owned(),
+                ..LootLevel::default()
+            }),
+            ..LootPlace::default()
+        }
+    }
+
+    fn block_place(name: &str, properties: &[(&str, &str)]) -> LootPlace {
+        LootPlace {
+            block: Some(LootBlockState {
+                name: name.to_owned(),
+                properties: properties
+                    .iter()
+                    .map(|(k, v)| ((*k).to_owned(), (*v).to_owned()))
+                    .collect(),
+            }),
+            ..place()
+        }
+    }
+
+    fn with_dimension(dimension: &str) -> LootPlace {
+        LootPlace {
+            level: Some(LootLevel {
+                dimension: dimension.to_owned(),
+                ..LootLevel::default()
+            }),
+            ..place()
+        }
+    }
+
+    /// `LocationPredicate.dimension` is a `ResourceKey<Level>`; a bare path
+    /// names the `minecraft:` dimension.
+    #[test]
+    fn dimension_matches_the_place_level() {
+        let data = table(
+            "dimension",
+            r#""predicate":{"dimension":"minecraft:the_nether"}"#,
+        );
+        assert!(drops(&data, with_dimension("minecraft:the_nether")));
+        assert!(!drops(&data, with_dimension("minecraft:overworld")));
+
+        let bare = table(
+            "dimension_bare",
+            r#""predicate":{"dimension":"the_nether"}"#,
+        );
+        assert!(drops(&bare, with_dimension("minecraft:the_nether")));
+
+        // Without a level in the place there is nothing to compare.
+        let missing = table(
+            "dimension_missing",
+            r#""predicate":{"dimension":"minecraft:overworld"}"#,
+        );
+        assert!(!drops(
+            &missing,
+            LootPlace {
+                level: None,
+                ..place()
+            }
+        ));
+    }
+
+    /// `LocationPredicate.position` reads the x, y and z `MinMaxBounds` at
+    /// `ORIGIN + offset`; the offset is `LocationCheck`'s.
+    #[test]
+    fn position_reads_the_origin_and_offset() {
+        let data = table(
+            "position",
+            r#""predicate":{"position":{"x":{"min":1.0,"max":2.0},"y":64.0,"z":{"max":0.5}}}"#,
+        );
+        let mut at = place();
+        at.origin = Some([1.5, 64.0, 0.5]);
+        assert!(drops(&data, at.clone()));
+        at.origin = Some([1.5, 64.001, 0.5]);
+        assert!(!drops(&data, at.clone()));
+        at.origin = Some([0.5, 64.0, 0.5]);
+        assert!(!drops(&data, at.clone()));
+
+        let offset = table(
+            "position_offset",
+            r#""predicate":{"position":{"x":{"min":2.0,"max":3.0}}},"offsetX":2"#,
+        );
+        at.origin = Some([0.5, 64.0, 0.5]);
+        assert!(drops(&offset, at.clone()));
+        at.origin = Some([1.5, 64.0, 0.5]);
+        assert!(!drops(&offset, at.clone()));
+
+        let offset_y = table(
+            "position_offset_y",
+            r#""predicate":{"position":{"y":65.0}},"offsetY":1"#,
+        );
+        at.origin = Some([0.5, 64.0, 0.5]);
+        assert!(drops(&offset_y, at));
+    }
+
+    /// `BlockPredicate.blocks` is a HolderSet (`#tag`, an id or a list) and
+    /// `state` is a `StatePropertiesPredicate` (exact or ranged).
+    #[test]
+    fn block_matches_its_holder_set_state_and_properties() {
+        let data = table(
+            "block",
+            r##""predicate":{"block":{"blocks":"#minecraft:logs","state":{"axis":"x"}}}"##,
+        );
+        assert!(drops(
+            &data,
+            block_place("minecraft:oak_log", &[("axis", "x")])
+        ));
+        assert!(!drops(
+            &data,
+            block_place("minecraft:oak_log", &[("axis", "y")])
+        ));
+        assert!(!drops(
+            &data,
+            block_place("minecraft:stone", &[("axis", "x")])
+        ));
+
+        let list = table(
+            "block_list",
+            r#""predicate":{"block":{"blocks":["minecraft:oak_log","minecraft:birch_log"]}}"#,
+        );
+        assert!(drops(&list, block_place("minecraft:birch_log", &[])));
+
+        let ranged = table(
+            "block_range",
+            r#""predicate":{"block":{"blocks":"minecraft:wheat","state":{"age":{"min":"2","max":"4"}}}}"#,
+        );
+        assert!(drops(
+            &ranged,
+            block_place("minecraft:wheat", &[("age", "3")])
+        ));
+        assert!(!drops(
+            &ranged,
+            block_place("minecraft:wheat", &[("age", "5")])
+        ));
+        assert!(!drops(&ranged, block_place("minecraft:wheat", &[])));
+    }
+
+    /// `BlockPredicate.nbt` compares the block entity's full metadata.
+    #[test]
+    fn block_nbt_matches_the_block_entity() {
+        let data = table(
+            "block_nbt",
+            r#""predicate":{"block":{"nbt":"{id:\"minecraft:chest\",Lock:\"key\"}"}}"#,
+        );
+        let mut p = block_place("minecraft:chest", &[]);
+        p.block_entity = Some(Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            ("Lock", Tag::String("key".into())),
+        ]));
+        assert!(drops(&data, p.clone()));
+        p.block_entity = Some(Tag::compound([
+            ("id", Tag::String("minecraft:chest".into())),
+            ("Lock", Tag::String("other".into())),
+        ]));
+        assert!(!drops(&data, p));
+    }
+
+    /// `BlockPredicate.components` reads the components the roll collected
+    /// for the block entity; a different value or none does not match.
+    #[test]
+    fn block_components_read_the_collected_map() {
+        let data = table(
+            "block_components",
+            r#""predicate":{"block":{"blocks":"minecraft:chest","components":{"minecraft:custom_name":"Loot"}}}"#,
+        );
+        let mut p = block_place("minecraft:chest", &[]);
+        p.block_entity_components = Some(Tag::compound([(
+            "minecraft:custom_name",
+            Tag::String("Loot".into()),
+        )]));
+        assert!(drops(&data, p.clone()));
+        p.block_entity_components = Some(Tag::compound([(
+            "minecraft:custom_name",
+            Tag::String("Other".into()),
+        )]));
+        assert!(!drops(&data, p.clone()));
+        p.block_entity_components = None;
+        assert!(!drops(&data, p));
+    }
+
+    /// `LightPredicate.composite` reads the captured
+    /// `getMaxLocalRawBrightness`.
+    #[test]
+    fn light_reads_the_captured_brightness() {
+        let data = table(
+            "light",
+            r#""predicate":{"light":{"light":{"min":10,"max":15}}}"#,
+        );
+        let mut p = place();
+        p.light = Some(12);
+        assert!(drops(&data, p.clone()));
+        p.light = Some(5);
+        assert!(!drops(&data, p.clone()));
+        p.light = None;
+        assert!(!drops(&data, p.clone()));
+
+        let exact = table("light_exact", r#""predicate":{"light":{"light":7}}"#);
+        p.light = Some(7);
+        assert!(drops(&exact, p));
+    }
+
+    /// `FluidPredicate.fluids` is a HolderSet of the captured fluid. A
+    /// captured empty fluid is loaded and matches an empty fluids set (or
+    /// a fluids-free predicate), however it is recorded (`minecraft:empty`,
+    /// or no fluid with `fluid_captured`); an uncaptured fluid fails
+    /// either, as `FluidPredicate.matches` fails where the level is not
+    /// loaded.
+    #[test]
+    fn fluid_reads_the_captured_fluid() {
+        let data = table(
+            "fluid",
+            r#""predicate":{"fluid":{"fluids":"minecraft:water"}}"#,
+        );
+        let mut p = place();
+        assert!(!drops(&data, p.clone()), "uncaptured fluid must not match");
+        p.fluid_captured = true;
+        p.fluid = Some("minecraft:water".to_owned());
+        assert!(drops(&data, p.clone()));
+        p.fluid = Some("minecraft:lava".to_owned());
+        assert!(!drops(&data, p.clone()));
+
+        let any = table("fluid_any", r#""predicate":{"fluid":{}}"#);
+        let mut uncaptured = place();
+        uncaptured.fluid = None;
+        assert!(
+            !drops(&any, uncaptured),
+            "uncaptured fluid must not match empty"
+        );
+        // A captured empty fluid matches a fluids-free predicate, recorded
+        // as `minecraft:empty` or as no fluid with `fluid_captured` (p's
+        // state since it captured water above).
+        p.fluid = Some("minecraft:empty".to_owned());
+        assert!(drops(&any, p.clone()));
+        p.fluid = None;
+        assert!(drops(&any, p.clone()), "captured empty fluid matches");
+
+        let empty = table(
+            "fluid_empty",
+            r#""predicate":{"fluid":{"fluids":"minecraft:empty"}}"#,
+        );
+        p.fluid = Some("minecraft:empty".to_owned());
+        assert!(drops(&empty, p.clone()));
+        p.fluid = None;
+        assert!(drops(&empty, p.clone()));
+        p.fluid = Some("minecraft:water".to_owned());
+        assert!(!drops(&empty, p.clone()));
+        // Uncaptured again: neither the flag nor a recorded fluid, so the
+        // empty fluid no longer matches.
+        p.fluid = None;
+        p.fluid_captured = false;
+        assert!(!drops(&empty, p.clone()));
+
+        let state = table(
+            "fluid_state",
+            r#""predicate":{"fluid":{"state":{"level":"0"}}}"#,
+        );
+        p.fluid = Some("minecraft:water".to_owned());
+        assert!(!drops(&state, p));
+    }
+
+    /// `LocationPredicate.canSeeSky` reads the captured `Level.canSeeSky`.
+    #[test]
+    fn can_see_sky_reads_the_captured_flag() {
+        let data = table("sky", r#""predicate":{"can_see_sky":true}"#);
+        let mut p = place();
+        p.can_see_sky = Some(true);
+        assert!(drops(&data, p.clone()));
+        p.can_see_sky = Some(false);
+        assert!(!drops(&data, p.clone()));
+        let dark = table("sky_dark", r#""predicate":{"can_see_sky":false}"#);
+        p.can_see_sky = Some(false);
+        assert!(drops(&dark, p));
+    }
+
+    /// `LocationPredicate.smokey` reads `CampfireBlock.isSmokeyPos`: the
+    /// captured answer at the origin compares against the wanted flag both
+    /// ways, and an uncaptured place fails either way.
+    #[test]
+    fn smokey_reads_the_captured_flag() {
+        let smokey = table("smokey_true", r#""predicate":{"smokey":true}"#);
+        let mut p = place();
+        p.smokey = Some(true);
+        assert!(drops(&smokey, p.clone()));
+        p.smokey = Some(false);
+        assert!(!drops(&smokey, p.clone()));
+        let clear = table("smokey_false", r#""predicate":{"smokey":false}"#);
+        assert!(drops(&clear, p.clone()));
+        p.smokey = None;
+        assert!(!drops(&clear, p));
+    }
+
+    /// `LocationPredicate.structures` reads `getStructureWithPieceAt`: the
+    /// structures whose start box reaches the position and whose pieces cover
+    /// it too.
+    #[test]
+    fn structures_read_the_structures_with_a_piece_at_the_place() {
+        let data = table(
+            "structures",
+            r##""predicate":{"structures":"#minecraft:village"}"##,
+        );
+        let mut p = place();
+        // A village start with a piece at the origin matches the tag.
+        p.structures = Some(vec![LootStructure {
+            name: "minecraft:village_plains".to_owned(),
+            piece: true,
+        }]);
+        assert!(drops(&data, p.clone()));
+        // A start whose box reaches the origin but no piece covers it is
+        // `getStructureAt` without `getStructureWithPieceAt`: no match.
+        p.structures = Some(vec![LootStructure {
+            name: "minecraft:village_plains".to_owned(),
+            piece: false,
+        }]);
+        assert!(!drops(&data, p.clone()));
+        // Outside: a structure with a piece there, but not a village.
+        p.structures = Some(vec![LootStructure {
+            name: "minecraft:shipwreck".to_owned(),
+            piece: true,
+        }]);
+        assert!(!drops(&data, p.clone()));
+        // The place had no level to ask: the predicate fails instead of
+        // passing unconstrained.
+        p.structures = None;
+        assert!(!drops(&data, p.clone()));
+        // A single id and a bare path match too.
+        let id = table(
+            "structures_id",
+            r#""predicate":{"structures":"minecraft:village_plains"}"#,
+        );
+        p.structures = Some(vec![LootStructure {
+            name: "minecraft:village_plains".to_owned(),
+            piece: true,
+        }]);
+        assert!(drops(&id, p.clone()));
+        let bare = table(
+            "structures_bare",
+            r#""predicate":{"structures":"village_plains"}"#,
+        );
+        assert!(drops(&bare, p.clone()));
+        // The place captured only the origin, so an offset cannot be
+        // answered.
+        let offset = table(
+            "structures_offset",
+            r##""predicate":{"structures":"#minecraft:village"},"offsetY":1"##,
+        );
+        assert!(!drops(&offset, p));
+    }
+
+    /// Fields whose data the place does not capture fail instead of passing
+    /// unconstrained: `smokey`, uncollected components, fluid state
+    /// properties, a snapshot field at a non-zero offset, and no origin.
+    #[test]
+    fn fields_without_captured_data_fail() {
+        for (name, condition) in [
+            ("smokey", r#""predicate":{"smokey":false}"#),
+            (
+                "components",
+                r#""predicate":{"block":{"blocks":"minecraft:oak_log","components":{"minecraft:custom_name":"x"}}}"#,
+            ),
+            (
+                "offset_block",
+                r#""predicate":{"block":{"blocks":"minecraft:oak_log"}},"offsetY":1"#,
+            ),
+        ] {
+            let data = table(name, condition);
+            assert!(
+                !drops(&data, block_place("minecraft:oak_log", &[])),
+                "{name}"
+            );
+        }
+
+        let no_origin = table("no_origin", r#""predicate":{"position":{"y":64.0}}"#);
+        assert!(!drops(
+            &no_origin,
+            LootPlace {
+                origin: None,
+                ..place()
+            }
+        ));
     }
 }
 
@@ -3612,9 +4746,121 @@ mod enchanted_level_tests {
     }
 }
 
+/// `Enchantment.damageContext` for `equipment_drop_chance`: the victim's
+/// position is ORIGIN and each effect's own level is ENCHANTMENT_LEVEL, so
+/// a `location_check` requirement tests the victim's position and an
+/// `enchantment_level` chance provider is nonzero at the effect's level.
+#[cfg(test)]
+mod damage_context_tests {
+    use super::*;
+
+    fn data() -> LootData {
+        let root = std::env::temp_dir().join(format!("loot-damage-context-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let files = [
+            (
+                "items.json",
+                r#"{"minecraft:diamond_sword": {}, "minecraft:shield": {}}"#,
+            ),
+            (
+                "data/minecraft/loot_table/test.json",
+                r#"{"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:stone"}]}]}"#,
+            ),
+            (
+                "data/minecraft/enchantment/test_drop.json",
+                r#"{"supported_items":"minecraft:diamond_sword","max_level":3,
+                    "slots":["mainhand"],
+                    "effects":{"minecraft:equipment_drops":[
+                      {"effect":{"type":"minecraft:add","value":0.5},"enchanted":"attacker",
+                       "requirements":{"type":"minecraft:location_check",
+                         "predicate":{"position":{"y":{"min":60.0}}}}},
+                      {"effect":{"type":"minecraft:add","value":0.25},"enchanted":"attacker",
+                       "requirements":{"type":"minecraft:random_chance",
+                         "chance":{"type":"minecraft:enchantment_level",
+                           "amount":{"type":"minecraft:linear","base":0.0,"per_level_above_first":0.5}}}}
+                    ]}}"#,
+            ),
+            (
+                "data/minecraft/enchantment/test_drop_offhand.json",
+                r#"{"supported_items":"minecraft:shield","max_level":3,
+                    "slots":["offhand"],
+                    "effects":{"minecraft:equipment_drops":[
+                      {"effect":{"type":"minecraft:add","value":0.125},"enchanted":"attacker",
+                       "requirements":{"type":"minecraft:random_chance",
+                         "chance":{"type":"minecraft:enchantment_level",
+                           "amount":{"type":"minecraft:linear","base":0.0,"per_level_above_first":0.5}}}}
+                    ]}}"#,
+            ),
+        ];
+        for (name, text) in files {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, text).unwrap();
+        }
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = std::fs::remove_dir_all(&root);
+        data
+    }
+
+    fn chance(data: &LootData, origin: Option<[f64; 3]>) -> f32 {
+        // The sword's enchantment is level 3 (its linear amount is
+        // 0 + 0.5 * 2 = 1.0, always passing); the offhand's is level 1
+        // (amount 0, never passing). A level read of 0 would fail the
+        // sword's effect too, so the totals pin the per-effect level.
+        let mut sword = LootStack::new("minecraft:diamond_sword");
+        sword.enchantments = vec![("minecraft:test_drop".to_owned(), 3)];
+        let mut shield = LootStack::new("minecraft:shield");
+        shield.enchantments = vec![("minecraft:test_drop_offhand".to_owned(), 1)];
+        let mut attacker = LootEntity::new("minecraft:player");
+        attacker.equipment = vec![
+            ("mainhand".to_owned(), sword),
+            ("offhand".to_owned(), shield),
+        ];
+        let params = EntityLootParams {
+            this: LootEntity::new("minecraft:zombie"),
+            damage: Some(LootDamage {
+                kind: "minecraft:player_attack".to_owned(),
+                source: Some(attacker),
+                direct: None,
+            }),
+            origin,
+            ..Default::default()
+        };
+        data.equipment_drop_chance(&params, 0.0)
+    }
+
+    /// At a high origin the location-gated add lands and the
+    /// `enchantment_level` chance (amount 1.0 at any level) always passes;
+    /// low or absent, only the chance add lands.
+    #[test]
+    fn equipment_drops_read_origin_and_the_effects_level() {
+        let data = data();
+        assert_eq!(chance(&data, Some([0.5, 64.0, 0.5])), 0.75);
+        assert_eq!(chance(&data, Some([0.5, 0.0, 0.5])), 0.25);
+        assert_eq!(chance(&data, None), 0.25);
+    }
+}
+
 impl LootData {
     /// `EntityPredicate.matches`: the existing pure matcher shared by loot contexts.
     pub fn entity_matches(&self, p: &Value, e: Option<&LootEntity>) -> bool {
+        let place = current_native_loot_place();
+        self.entity_matches_at(p, e, place.as_deref())
+    }
+
+    /// `EntityPredicate.matches(level, position, entity)` as
+    /// `LootItemEntityPropertyCondition.test` calls it: `place` is the
+    /// roll's captured place (its level and ORIGIN). A sub-predicate whose
+    /// facts the place or the entity capture does not hold fails, as
+    /// vanilla's fail without a level or an origin; it is never taken as
+    /// unconstrained.
+    pub fn entity_matches_at(
+        &self,
+        p: &Value,
+        e: Option<&LootEntity>,
+        place: Option<&LootPlace>,
+    ) -> bool {
         let Some(e) = e else { return false };
         let Some(parts) = p.as_object() else {
             return true;
@@ -3677,12 +4923,67 @@ impl LootData {
             "minecraft:type_specific/cube_mob" => {
                 e.cube_size.is_some_and(|size| int_bounds(&v["size"], size))
             }
-            // RaiderPredicate: no raid is running here.
+            // RaiderPredicate.matches: both fields default to false.
             "minecraft:type_specific/raider" => e.captain.is_some_and(|captain| {
-                !v["has_raid"].as_bool().unwrap_or(false)
+                e.has_raid == v["has_raid"].as_bool().unwrap_or(false)
                     && captain == v["is_captain"].as_bool().unwrap_or(false)
             }),
-            "minecraft:vehicle" => self.entity_matches(v, e.vehicle.as_deref()),
+            // DistanceToPlayerPredicate.matches: ORIGIN against the entity,
+            // false without an origin (`position == null` in vanilla).
+            "minecraft:distance" => match (place.and_then(|p| p.origin), e.position) {
+                (Some(from), Some(at)) => {
+                    let d = [from[0] - at[0], from[1] - at[1], from[2] - at[2]];
+                    bounds_f(&v["x"], d[0].abs())
+                        && bounds_f(&v["y"], d[1].abs())
+                        && bounds_f(&v["z"], d[2].abs())
+                        && bounds_f(&v["horizontal"], (d[0] * d[0] + d[2] * d[2]).sqrt())
+                        && bounds_f(
+                            &v["absolute"],
+                            (d[0] * d[0] + d[1] * d[1] + d[2] * d[2]).sqrt(),
+                        )
+                }
+                _ => false,
+            },
+            // EntityLocationPredicate.matches: the location predicate at
+            // the entity, on the roll's level. The place captured its
+            // block facts at ORIGIN, so they stand for the entity's block
+            // only in the entity's own block; elsewhere they are dropped
+            // and a predicate naming them fails instead of reading the
+            // origin's. Position and dimension read the entity and the
+            // level either way.
+            "minecraft:location" => match e.position {
+                Some(at) => {
+                    let mut here = place.cloned().unwrap_or_default();
+                    let same_block = here
+                        .origin
+                        .is_some_and(|o| o.map(|c| c.floor()) == at.map(|c| c.floor()));
+                    here.origin = Some(at);
+                    if !same_block {
+                        here.biome = None;
+                        here.block = None;
+                        here.light = None;
+                        here.can_see_sky = None;
+                        here.fluid = None;
+                        here.fluid_captured = false;
+                        here.smokey = None;
+                        here.structures = None;
+                    }
+                    let condition = serde_json::json!({"predicate": v});
+                    evaluate_location_check(&condition, Some(&here), None, &|registry, value| {
+                        data.holder_set(registry, value)
+                    })
+                }
+                None => false,
+            },
+            // PlayerPredicate.matches: a ServerPlayer first. The loot
+            // capture holds none of its level, food, gamemode, stats,
+            // recipes, advancements, looking-at or input facts, so a
+            // predicate naming any of those fails closed, as the whole
+            // arm did before; an empty one is the is-a-player test.
+            "minecraft:type_specific/player" => {
+                e.kind == "minecraft:player" && v.as_object().is_some_and(|o| o.is_empty())
+            }
+            "minecraft:vehicle" => self.entity_matches_at(v, e.vehicle.as_deref(), place),
             _ => false,
         })
     }
@@ -3909,5 +5210,136 @@ mod slots_predicate_tests {
             r#"{"minecraft:slots":{"armor.head":{"items":"minecraft:diamond_helmet"}}}"#,
         );
         assert!(!drops(&helmet, this));
+    }
+}
+
+#[cfg(test)]
+mod entity_place_tests {
+    use super::*;
+
+    fn data(tag: &str) -> LootData {
+        let root =
+            std::env::temp_dir().join(format!("loot-entity-place-{tag}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("data/minecraft/loot_table")).unwrap();
+        fs::write(root.join("items.json"), "{}").unwrap();
+        let defaults = crate::item_defaults::read(&root).unwrap();
+        let data = LootData::load(&root, &PackOverlay::NONE, &defaults).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        data
+    }
+
+    fn placed_entity(kind: &str) -> LootEntity {
+        let mut e = LootEntity::new(kind);
+        e.position = Some([0.5, 64.0, 0.5]);
+        e
+    }
+
+    fn place(origin: [f64; 3], dimension: &str) -> LootPlace {
+        LootPlace {
+            origin: Some(origin),
+            level: Some(LootLevel {
+                dimension: dimension.to_owned(),
+                ..LootLevel::default()
+            }),
+            ..LootPlace::default()
+        }
+    }
+
+    /// `EntityPredicate.matches(level, ORIGIN, entity)` as a loot roll
+    /// calls it: `distance` reads ORIGIN against the entity, `location`
+    /// reads the entity on the roll's level, and an empty `player`
+    /// sub-predicate is the is-a-player test. Without the place facts
+    /// they fail, as vanilla's do without a level or an origin.
+    #[test]
+    fn distance_location_and_player_read_the_place() {
+        let data = data("place");
+        let player = placed_entity("minecraft:player");
+        let near = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        let far = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        let matches = |p: &Value, e: &LootEntity, place: Option<&LootPlace>| {
+            data.entity_matches_at(p, Some(e), place)
+        };
+        let dist = serde_json::json!({"minecraft:distance": {"absolute": {"max": 1.0}}});
+        assert!(matches(&dist, &player, Some(&near)));
+        assert!(!matches(&dist, &player, Some(&far)));
+        assert!(!matches(&dist, &player, None));
+        // The bound itself is inclusive, on either side of it.
+        let edge = place([1.5, 64.0, 0.5], "minecraft:overworld");
+        let exact = serde_json::json!({"minecraft:distance": {
+            "absolute": {"min": 1.0, "max": 1.0}}});
+        assert!(matches(&exact, &player, Some(&edge)));
+        let inside = serde_json::json!({"minecraft:distance": {
+            "absolute": {"max": 0.5}}});
+        assert!(!matches(&inside, &player, Some(&edge)));
+
+        let loc = serde_json::json!({"minecraft:location": {
+            "dimension": "minecraft:overworld", "position": {"y": 64.0}}});
+        assert!(matches(&loc, &player, Some(&near)));
+        let nether = place([0.5, 64.0, 0.5], "minecraft:the_nether");
+        assert!(!matches(&loc, &player, Some(&nether)));
+        let pos_only = serde_json::json!({"minecraft:location": {
+            "position": {"y": {"min": 63.0, "max": 65.0}}}});
+        assert!(matches(&pos_only, &player, None));
+        let mut no_pos = placed_entity("minecraft:player");
+        no_pos.position = None;
+        assert!(!matches(&pos_only, &no_pos, None));
+
+        let is_player = serde_json::json!({"minecraft:type_specific/player": {}});
+        assert!(matches(&is_player, &player, Some(&near)));
+        assert!(!matches(
+            &is_player,
+            &placed_entity("minecraft:zombie"),
+            Some(&near)
+        ));
+
+        // Block facts captured at ORIGIN stand for the entity's block only
+        // in that same block: a block predicate passes there and fails
+        // across blocks, instead of reading the origin's block.
+        let mut stone = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        stone.block = Some(LootBlockState {
+            name: "minecraft:stone".to_owned(),
+            properties: crate::chunk::BlockProperties::new(),
+        });
+        let at_stone = serde_json::json!({"minecraft:location": {
+            "block": {"blocks": "minecraft:stone"}}});
+        assert!(matches(&at_stone, &player, Some(&stone)));
+        let mut far_stone = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        far_stone.block = stone.block.clone();
+        assert!(!matches(&at_stone, &player, Some(&far_stone)));
+
+        // `flags` reads the captured fire state both ways.
+        let mut burning = placed_entity("minecraft:player");
+        burning.on_fire = true;
+        let on_fire = serde_json::json!({"minecraft:flags": {"is_on_fire": true}});
+        let not_on_fire = serde_json::json!({"minecraft:flags": {"is_on_fire": false}});
+        assert!(matches(&on_fire, &burning, Some(&near)));
+        assert!(!matches(&not_on_fire, &burning, Some(&near)));
+        assert!(matches(&not_on_fire, &player, Some(&near)));
+        assert!(!matches(&on_fire, &player, Some(&near)));
+    }
+
+    /// `EntityLocationPredicate`'s fluid is `FluidPredicate` at the
+    /// entity. The place captured its fluid at ORIGIN, so it stands only
+    /// in the entity's own block: there a captured empty fluid passes an
+    /// empty fluids set and captured water does not. In another block,
+    /// or with no place, the fluid is uncaptured and fails closed even
+    /// against `minecraft:empty` — uncaptured is not the empty fluid.
+    #[test]
+    fn location_fluid_fails_closed_without_a_capture_at_the_entity() {
+        let data = data("fluid");
+        let player = placed_entity("minecraft:player");
+        let wants_empty = serde_json::json!({"minecraft:location": {
+            "fluid": {"fluids": "minecraft:empty"}}});
+        let mut same = place([0.5, 64.0, 0.5], "minecraft:overworld");
+        same.fluid = Some("minecraft:empty".to_owned());
+        assert!(data.entity_matches_at(&wants_empty, Some(&player), Some(&same)));
+        same.fluid = Some("minecraft:water".to_owned());
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&same)));
+
+        let mut far = place([10.5, 64.0, 0.5], "minecraft:overworld");
+        far.fluid = Some("minecraft:empty".to_owned());
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), Some(&far)));
+        assert!(!data.entity_matches_at(&wants_empty, Some(&player), None));
     }
 }

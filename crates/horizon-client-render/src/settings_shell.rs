@@ -254,6 +254,7 @@ pub(crate) fn page_tab(
     name: &str,
     (has, open, focused): (bool, bool, bool),
     cursor: (f32, f32),
+    draw_open_bg: bool,
 ) {
     let [px, py, pw, ph] = rect;
     crate::widgets::record(name, rect, has);
@@ -267,7 +268,7 @@ pub(crate) fn page_tab(
     if has {
         crate::widgets::target_as(rect, crate::widgets::Kind::Tab(open));
     }
-    if open {
+    if open && draw_open_bg {
         style::open_page(batch, atlas, rect);
     }
     let color = match (open || hover, has) {
@@ -454,6 +455,7 @@ pub(crate) fn slider_step(pos: f32, steps: Option<u32>, width: f32, forward: boo
 
 /// A setting's row as the screen reads it.
 pub(crate) struct RowView<'a> {
+    pub(crate) agent_id: Option<&'static str>,
     /// The whole caption ("Render Distance: 12 chunks"), for the narrator.
     pub(crate) label: &'a str,
     pub(crate) name: &'a str,
@@ -476,6 +478,7 @@ pub(crate) struct RowView<'a> {
 /// A setting's row at `y`, its name on the left and its control on the right.
 pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view: &RowView) {
     let &RowView {
+        agent_id,
         label,
         name,
         value,
@@ -516,7 +519,7 @@ pub(crate) fn row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32
         },
         None => crate::widgets::Kind::Button,
     };
-    crate::widgets::record_as(label, rect, live, kind);
+    crate::widgets::record_with_id(agent_id, label, rect, live, kind);
     crate::widgets::narratable(|| {
         match (switch, slider) {
             (Some(on), _) => crate::widgets::Narratable::checkbox(name.to_owned(), on, rect, live),
@@ -722,7 +725,7 @@ fn pad_row(batch: &mut HudBatch, atlas: &HudAtlas, cols: &Columns, y: f32, view:
     // The chip: the button's art, or its name where there is no art or nothing is bound.
     let art = glyph.filter(|g| pad_glyph::art(atlas, *g).is_some());
     let text = match glyph {
-        Some(g) => g.label().to_owned(),
+        Some(g) => g.text().into_owned(),
         None => lang::get(NOT_BOUND),
     };
     let inner = match art {
@@ -1181,7 +1184,7 @@ impl Binding {
         match &self.shown {
             Shown::Key(text) => text.clone(),
             Shown::Pad { glyph, .. } => {
-                let name = glyph.map_or_else(|| lang::get(NOT_BOUND), |g| g.label().to_owned());
+                let name = glyph.map_or_else(|| lang::get(NOT_BOUND), |g| g.text().into_owned());
                 if self.shared.is_empty() {
                     name
                 } else {
@@ -1194,7 +1197,7 @@ impl Binding {
     /// button; `None` leaves the row's own description.
     fn note(&self, waiting: bool) -> Option<String> {
         match (&self.shown, waiting) {
-            (Shown::Pad { cancel, .. }, true) => Some(lang::tr(WAITING_PAD, &[&cancel.label()])),
+            (Shown::Pad { cancel, .. }, true) => Some(lang::tr(WAITING_PAD, &[&cancel.text()])),
             (Shown::Pad { glyph: None, .. }, false) => Some(lang::get(UNBOUND)),
             _ if !self.shared.is_empty() => Some(lang::tr(SHARED, &[&self.shared.join(", ")])),
             _ => None,
@@ -1225,6 +1228,7 @@ const RESET_INSET: f32 = 2.0;
 #[derive(Clone, Debug)]
 pub(crate) struct Row<R> {
     pub(crate) id: R,
+    pub(crate) agent_id: Option<&'static str>,
     pub(crate) name: String,
     pub(crate) value: Value,
     /// What it does: found by the search, and shown in the strip.
@@ -1249,6 +1253,7 @@ impl<R> Row<R> {
     pub(crate) fn new(id: R, name: String, value: Value) -> Self {
         Self {
             id,
+            agent_id: None,
             name,
             value,
             about: String::new(),
@@ -1664,6 +1669,10 @@ pub(crate) struct Shell<S: Screen> {
     /// The page list as last drawn: what a press or a key picks is what is on the screen (the
     /// collapsed row's arrows sit either side of a name as wide as the font draws it).
     drawn: Option<PageList<S::Page>>,
+    /// The last open tab and its y, for sliding the highlight when the tab changes.
+    lit_tab: Option<(S::Page, f32)>,
+    /// Active tab-highlight slide (`from_y`, `to_y`, `started_at`), cleared once settled.
+    tab_slide: Option<(f32, f32, std::time::Instant)>,
 }
 impl<S: Screen + Default> Default for Shell<S> {
     fn default() -> Self {
@@ -1692,6 +1701,8 @@ impl<S: Screen + Default> Default for Shell<S> {
             path: Vec::new(),
             pending: false,
             drawn: None,
+            lit_tab: None,
+            tab_slide: None,
         }
     }
 }
@@ -1957,17 +1968,72 @@ impl<S: Screen> Shell<S> {
     fn places(&self, view: &View<S::Page, S::Row>) -> PageList<S::Page> {
         (self.drawn.clone()).unwrap_or_else(|| self.page_list(view, None))
     }
+    fn tab_tween() -> crate::hud_kit::motion::Tween {
+        let m = crate::menu_style::get().motion;
+        crate::hud_kit::motion::Tween::new(std::time::Duration::from_millis(m.ms), m.curve)
+    }
+    /// Tracks tab changes and returns the sliding highlight rect (snapped to GUI px) while in flight.
+    fn update_tab_slide(
+        &mut self,
+        list: &PageList<S::Page>,
+        clock: crate::hud_kit::motion::Clock,
+    ) -> Option<[f32; 4]> {
+        if style::vanilla_surfaces() || list.strip.is_some() {
+            self.tab_slide = None;
+            self.lit_tab = None;
+            return None;
+        }
+        let current = list.lit.and_then(|lit| {
+            list.places
+                .iter()
+                .find(|&&(p, _, part)| p == lit && part == Part::Tab)
+                .map(|&(p, rect, _)| (p, rect))
+        });
+        let Some((lit, rect)) = current else {
+            self.tab_slide = None;
+            self.lit_tab = None;
+            return None;
+        };
+        let tween = Self::tab_tween();
+        if let Some((prev_lit, prev_y)) = self.lit_tab {
+            if prev_lit != lit {
+                let start_y = self.tab_slide.map_or(prev_y, |(from_y, to_y, at)| {
+                    tween.lerp(clock, at, from_y, to_y)
+                });
+                if (start_y - rect[1]).abs() > 0.5 && !clock.still {
+                    self.tab_slide = Some((start_y, rect[1], clock.now));
+                } else {
+                    self.tab_slide = None;
+                }
+            } else if (prev_y - rect[1]).abs() > 0.5 {
+                self.tab_slide = None;
+            }
+        }
+        self.lit_tab = Some((lit, rect[1]));
+        let (from_y, to_y, at) = self.tab_slide?;
+        if tween.done(clock, at) {
+            self.tab_slide = None;
+            return None;
+        }
+        let y = tween.lerp(clock, at, from_y, to_y).round();
+        Some([rect[0], y, rect[2], rect[3]])
+    }
     /// The page list: each section's line, the collapsed row and each place to pick a page.
     fn draw_pages(
-        &self,
+        &mut self,
         batch: &mut HudBatch,
         atlas: &HudAtlas,
         view: &View<S::Page, S::Row>,
         list: &PageList<S::Page>,
         cursor: (f32, f32),
+        clock: crate::hud_kit::motion::Clock,
     ) {
         for (text, rect) in &list.headings {
             heading(batch, atlas, text, *rect);
+        }
+        let sliding = self.update_tab_slide(list, clock);
+        if let Some(slide_rect) = sliding {
+            style::open_page(batch, atlas, slide_rect);
         }
         if let Some((strip, shown)) = &list.strip {
             // The row's page is open: lit as the list's open page is.
@@ -1982,6 +2048,7 @@ impl<S: Screen> Shell<S> {
                 .find(|p| p.id == page)
                 .map(|p| p.name.clone())
         };
+        let draw_open_bg = sliding.is_none();
         for &(page, rect, part) in &list.places {
             let flags = (
                 self.has(page, view),
@@ -1994,7 +2061,7 @@ impl<S: Screen> Shell<S> {
                 Part::Tab | Part::Shown => name_of(page).unwrap_or_default(),
             };
             match (part, &list.strip) {
-                (Part::Tab, _) => page_tab(batch, atlas, rect, &name, flags, cursor),
+                (Part::Tab, _) => page_tab(batch, atlas, rect, &name, flags, cursor, draw_open_bg),
                 // The shown page's ring goes round the whole row, as a listed page's does.
                 (Part::Shown, Some((strip, _))) => {
                     strip_place(batch, atlas, (rect, strip.area), &name, flags, cursor)
@@ -2272,6 +2339,7 @@ impl<S: Screen> Shell<S> {
             return;
         }
         let view = RowView {
+            agent_id: row.agent_id,
             label: &label,
             name: &row.name,
             value: value.as_deref(),
@@ -2416,7 +2484,11 @@ impl<S: Screen + Default> Hosted for Shell<S> {
         let current = self.current(&view);
         self::mark(batch, atlas, &cols, &lang::get(self.screen.title()));
         let pages = self.page_list(&view, Some(atlas));
-        self.draw_pages(batch, atlas, &view, &pages, cursor);
+        let clock = crate::hud_kit::motion::Clock::new(
+            std::time::Instant::now(),
+            crate::random_source::still(),
+        );
+        self.draw_pages(batch, atlas, &view, &pages, cursor, clock);
         side_lines(batch, atlas, &cols, pages.used, &self.screen.side());
         self.drawn = Some(pages);
         let focused = self.focus == Some(Target::Search);

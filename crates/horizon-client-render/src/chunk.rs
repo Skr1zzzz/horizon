@@ -5,7 +5,7 @@ use horizon_core::nbt::{Compound, Tag};
 use horizon_core::paletted::{PalettedContainer, Strategy};
 use horizon_world::registry::BlockStateId;
 use std::sync::atomic::{AtomicI16, AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 pub mod block_entity;
 
@@ -219,26 +219,31 @@ impl ColumnLayout {
             sections: (height / 16) as usize,
         })
     }
+    #[inline(always)]
     pub fn min_y(self) -> i32 {
         self.min_y
     }
     /// One above the highest block.
+    #[inline(always)]
     pub fn max_y(self) -> i32 {
         self.min_y + self.height()
     }
+    #[inline(always)]
     pub fn height(self) -> i32 {
         self.sections as i32 * 16
     }
+    #[inline(always)]
     pub fn sections(self) -> usize {
         self.sections
     }
     /// The index of the section holding block `y`, if the column holds it.
+    #[inline(always)]
     pub fn section_index(self, y: i32) -> Option<usize> {
-        usize::try_from((i64::from(y) - i64::from(self.min_y)) >> 4)
-            .ok()
-            .filter(|&s| s < self.sections)
+        let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
+        (s < self.sections).then_some(s)
     }
     /// The minimum block Y of section `index`.
+    #[inline(always)]
     pub fn section_y(self, index: usize) -> i32 {
         self.min_y + index as i32 * 16
     }
@@ -265,16 +270,34 @@ pub const BIOME_STRATEGY: Strategy = Strategy::biomes(16);
 static BLOCK_BITS: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(16);
 /// States in the registry, set with [`BLOCK_BITS`].
 static BLOCK_STATES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(u32::MAX);
+/// Incremented in [`set_block_states`] whenever the block-state palette
+/// configuration changes and the shared uniform section pool is cleared.
+static SHARED_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+/// Global palette bit width for block states.
+#[inline(always)]
+pub fn block_state_bits() -> u8 {
+    BLOCK_BITS.load(Ordering::Acquire)
+}
+
+/// Generation counter incremented whenever [`set_block_states`] updates the
+/// block-state palette configuration and clears the shared uniform section pool.
+#[inline(always)]
+pub fn shared_generation() -> u64 {
+    SHARED_GENERATION.load(Ordering::Acquire)
+}
 
 /// Block states are `PalettedContainer`s over the registry: vanilla's 16-bit
 /// global palette, wider with enough content mods.
+#[inline(always)]
 pub fn block_strategy() -> Strategy {
-    Strategy::blocks(BLOCK_BITS.load(std::sync::atomic::Ordering::Relaxed))
+    Strategy::blocks(block_state_bits())
 }
 
 /// Whether the registry has this state. Every id is known until the registry is loaded.
+#[inline(always)]
 pub fn known_block_state(id: u32) -> bool {
-    id < BLOCK_STATES.load(std::sync::atomic::Ordering::Relaxed)
+    id < BLOCK_STATES.load(Ordering::Acquire)
 }
 
 /// A server's block container in our palette width. Ids past our registry (a
@@ -282,7 +305,9 @@ pub fn known_block_state(id: u32) -> bool {
 /// indexed by them, and a palette's unused entries are scanned too.
 pub fn known_blocks_only(blocks: PalettedContainer) -> PalettedContainer {
     let ours = block_strategy();
-    let unknown = |id: u32| !known_block_state(id) || u64::from(id) >> ours.global_bits != 0;
+    let limit = BLOCK_STATES.load(Ordering::Acquire);
+    let max_valid = u64::from(limit).min(1u64 << ours.global_bits.min(32));
+    let unknown = |id: u32| u64::from(id) >= max_valid;
     let any_unknown = if blocks.is_global() {
         blocks.has(unknown)
     } else {
@@ -290,6 +315,10 @@ pub fn known_blocks_only(blocks: PalettedContainer) -> PalettedContainer {
     };
     if !any_unknown && blocks.strategy().global_bits == ours.global_bits {
         return blocks;
+    }
+    if blocks.bits() == 0 {
+        let v = blocks.get(0);
+        return PalettedContainer::new(ours, if unknown(v) { 0 } else { v });
     }
     let mut values = [0u32; 4096];
     blocks.unpack(&mut values);
@@ -318,52 +347,122 @@ pub fn free_columns<T: Send + 'static>(columns: T, count: usize) {
 /// Sizes the block states' global palette for a registry of `states`.
 pub fn set_block_states(states: usize) {
     let bits = horizon_core::paletted::ceil_log2(states).max(16);
-    BLOCK_BITS.store(bits, std::sync::atomic::Ordering::Relaxed);
-    BLOCK_STATES.store(
-        u32::try_from(states).unwrap_or(u32::MAX),
-        std::sync::atomic::Ordering::Relaxed,
-    );
-    forget_shared();
+    let mut shared = SHARED
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    BLOCK_BITS.store(bits, Ordering::Release);
+    BLOCK_STATES.store(u32::try_from(states).unwrap_or(u32::MAX), Ordering::Release);
+    SHARED_GENERATION.fetch_add(1, Ordering::AcqRel);
+    *shared = None;
 }
 
 /// One allocation per kind of uniform section (a single block, a single
-/// biome and one light value), shared by every column that has it, keyed by
-/// (block, biome, light). A tall column is mostly such sections: air with
-/// full sky light above the terrain. Edits copy them (`Arc::make_mut`).
-type SharedSections = std::collections::HashMap<(u32, u32, u8), Arc<Section>>;
-static SHARED: std::sync::Mutex<Option<SharedSections>> = std::sync::Mutex::new(None);
+/// biome, one light value and the block palette's global bit width), shared
+/// by every column that has it. A tall column is mostly such sections: air
+/// with full sky light above the terrain. Edits copy them (`Arc::make_mut`).
+type UniformKey = (u32, u32, u8, u8);
+type SharedSections = crate::fast_hash::FxHashMap<UniformKey, Arc<Section>>;
+static SHARED: std::sync::RwLock<Option<SharedSections>> = std::sync::RwLock::new(None);
 
-/// Replaces the uniform sections of `sections` with the shared ones.
-pub fn share_uniform(sections: &mut [Arc<Section>]) {
-    let key = |s: &Section| -> Option<(u32, u32, u8)> {
-        let Light::Uniform(light) = s.light else {
-            return None;
-        };
-        if s.blocks.bits() != 0 || s.biomes.bits() != 0 {
-            return None;
-        }
-        Some((s.blocks.uniform()?, s.biomes.uniform()?, light))
+#[inline]
+fn uniform_key(s: &Section) -> Option<UniformKey> {
+    let Light::Uniform(light) = s.light else {
+        return None;
     };
-    let Ok(mut shared) = SHARED.lock() else {
+    if s.blocks.bits() != 0 || s.biomes.bits() != 0 {
+        return None;
+    }
+    Some((
+        s.blocks.uniform()?,
+        s.biomes.uniform()?,
+        light,
+        s.blocks.strategy().global_bits,
+    ))
+}
+
+/// The shared all-air, biome-0, full-sky-light section.
+fn shared_empty_section() -> Arc<Section> {
+    if let Ok(shared) = SHARED.read() {
+        let key = (0, 0, 0xF0, block_state_bits());
+        if let Some(one) = shared.as_ref().and_then(|map| map.get(&key)) {
+            return Arc::clone(one);
+        }
+    }
+    let Ok(mut shared) = SHARED.write() else {
+        return Arc::new(Section::default());
+    };
+    let key = (0, 0, 0xF0, block_state_bits());
+    let map = shared.get_or_insert_with(Default::default);
+    Arc::clone(
+        map.entry(key)
+            .or_insert_with(|| Arc::new(Section::default())),
+    )
+}
+
+fn insert_shared_uniform(sections: &mut [Arc<Section>], expected_generation: Option<u64>) {
+    let Ok(mut shared) = SHARED.write() else {
         return;
     };
+    if let Some(expected) = expected_generation
+        && SHARED_GENERATION.load(Ordering::Acquire) != expected
+    {
+        return;
+    }
+    let current_bits = block_state_bits();
+    if !sections
+        .iter()
+        .any(|s| uniform_key(s).is_some_and(|k| k.3 == current_bits))
+    {
+        return;
+    }
     let shared = shared.get_or_insert_with(Default::default);
     for section in sections {
-        let Some(k) = key(section) else {
+        let Some(k) = uniform_key(section) else {
             continue;
         };
-        let one = shared.entry(k).or_insert_with(|| section.clone());
+        if k.3 != current_bits {
+            continue;
+        }
+        let one = shared.entry(k).or_insert_with(|| Arc::clone(section));
         if !Arc::ptr_eq(one, section) {
-            *section = one.clone();
+            *section = Arc::clone(one);
         }
     }
 }
 
-/// Forgets the shared sections, when the palette changes.
-fn forget_shared() {
-    if let Ok(mut shared) = SHARED.lock() {
-        *shared = None;
+/// Replaces the uniform sections of `sections` with the shared ones.
+pub fn share_uniform(sections: &mut [Arc<Section>]) {
+    let current_bits = block_state_bits();
+    if !sections
+        .iter()
+        .any(|s| uniform_key(s).is_some_and(|k| k.3 == current_bits))
+    {
+        return;
     }
+    if let Ok(shared) = SHARED.read() {
+        let current_bits = block_state_bits();
+        let map = shared.as_ref();
+        let mut need_write = false;
+        for section in sections.iter_mut() {
+            let Some(k) = uniform_key(section) else {
+                continue;
+            };
+            if k.3 != current_bits {
+                continue;
+            }
+            if let Some(one) = map.and_then(|m| m.get(&k)) {
+                if !Arc::ptr_eq(one, section) {
+                    *section = Arc::clone(one);
+                }
+            } else {
+                need_write = true;
+            }
+        }
+        if !need_write {
+            return;
+        }
+    }
+    insert_shared_uniform(sections, None);
 }
 /// Packed light per block: sky light in the high nibble, block light in the
 /// low one. A section keeps only the kind of light that varies in it
@@ -379,12 +478,12 @@ pub enum Light {
     Block(Box<[u8; 2048]>, u8),
     Full(Box<[u8; 4096]>),
 }
-#[inline]
+#[inline(always)]
 fn nibble(layer: &[u8; 2048], i: usize) -> u8 {
-    layer[i >> 1] >> ((i & 1) << 2) & 15
+    (layer[i >> 1] >> ((i & 1) << 2)) & 15
 }
 impl Light {
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u8 {
         match self {
             Self::Uniform(v) => *v,
@@ -397,8 +496,8 @@ impl Light {
     pub fn packed(light: Box<[u8; 4096]>) -> Self {
         match Self::classify(&light) {
             (false, false, first) => Self::Uniform(first),
-            (true, false, first) => Self::Sky(Self::pack_layer(&light, 4), first & 15),
-            (false, true, first) => Self::Block(Self::pack_layer(&light, 0), first >> 4),
+            (true, false, first) => Self::Sky(Self::pack_sky(&light), first & 15),
+            (false, true, first) => Self::Block(Self::pack_block(&light), first >> 4),
             (true, true, _) => Self::Full(light),
         }
     }
@@ -407,25 +506,57 @@ impl Light {
     pub fn from_slice(light: &[u8; 4096]) -> Self {
         match Self::classify(light) {
             (false, false, first) => Self::Uniform(first),
-            (true, false, first) => Self::Sky(Self::pack_layer(light, 4), first & 15),
-            (false, true, first) => Self::Block(Self::pack_layer(light, 0), first >> 4),
+            (true, false, first) => Self::Sky(Self::pack_sky(light), first & 15),
+            (false, true, first) => Self::Block(Self::pack_block(light), first >> 4),
             (true, true, _) => Self::Full(Box::new(*light)),
         }
     }
     fn classify(light: &[u8; 4096]) -> (bool, bool, u8) {
         let first = light[0];
-        let (mut sky_varies, mut block_varies) = (false, false);
-        for &v in light.iter() {
-            let d = v ^ first;
-            sky_varies |= d & 0xF0 != 0;
-            block_varies |= d & 15 != 0;
+        let pattern = u64::from_ne_bytes([first; 8]);
+        let mut diff = 0u64;
+        let (words, _) = light.as_chunks::<8>();
+        for line in words.as_chunks::<8>().0 {
+            let mut d = 0u64;
+            for w in line {
+                d |= u64::from_ne_bytes(*w) ^ pattern;
+            }
+            diff |= d;
+            if (diff & 0xF0F0_F0F0_F0F0_F0F0) != 0 && (diff & 0x0F0F_0F0F_0F0F_0F0F) != 0 {
+                return (true, true, first);
+            }
         }
-        (sky_varies, block_varies, first)
+        (
+            (diff & 0xF0F0_F0F0_F0F0_F0F0) != 0,
+            (diff & 0x0F0F_0F0F_0F0F_0F0F) != 0,
+            first,
+        )
     }
-    fn pack_layer(light: &[u8; 4096], shift: u32) -> Box<[u8; 2048]> {
+    fn pack_sky(light: &[u8; 4096]) -> Box<[u8; 2048]> {
         let mut layer = Box::new([0u8; 2048]);
-        for (out, pair) in layer.iter_mut().zip(light.as_chunks::<2>().0) {
-            *out = (pair[0] >> shift & 15) | (pair[1] >> shift & 15) << 4;
+        for (out, src) in layer
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(light.as_chunks::<16>().0)
+        {
+            for k in 0..8 {
+                out[k] = (src[k * 2] >> 4) | (src[k * 2 + 1] & 0xF0);
+            }
+        }
+        layer
+    }
+    fn pack_block(light: &[u8; 4096]) -> Box<[u8; 2048]> {
+        let mut layer = Box::new([0u8; 2048]);
+        for (out, src) in layer
+            .as_chunks_mut::<8>()
+            .0
+            .iter_mut()
+            .zip(light.as_chunks::<16>().0)
+        {
+            for k in 0..8 {
+                out[k] = (src[k * 2] & 0x0F) | (src[k * 2 + 1] << 4);
+            }
         }
         layer
     }
@@ -436,13 +567,45 @@ impl Light {
             Self::Uniform(v) => out.fill(*v),
             Self::Full(a) => out.copy_from_slice(&a[at..at + out.len()]),
             Self::Sky(layer, block) => {
-                for (k, o) in out.iter_mut().enumerate() {
-                    *o = nibble(layer, at + k) << 4 | block;
+                let block = *block;
+                let mut dst = out;
+                let mut idx = at;
+                if idx & 1 != 0 && !dst.is_empty() {
+                    let (first, rest) = dst.split_first_mut().unwrap();
+                    *first = (layer[idx >> 1] & 0xF0) | block;
+                    idx += 1;
+                    dst = rest;
+                }
+                let (pairs, rem) = dst.as_chunks_mut::<2>();
+                let start = idx >> 1;
+                let n = pairs.len();
+                for (pair, &byte) in pairs.iter_mut().zip(&layer[start..start + n]) {
+                    pair[0] = (byte << 4) | block;
+                    pair[1] = (byte & 0xF0) | block;
+                }
+                if let Some(last) = rem.first_mut() {
+                    *last = (layer[start + n] << 4) | block;
                 }
             }
             Self::Block(layer, sky) => {
-                for (k, o) in out.iter_mut().enumerate() {
-                    *o = sky << 4 | nibble(layer, at + k);
+                let sky_hi = *sky << 4;
+                let mut dst = out;
+                let mut idx = at;
+                if idx & 1 != 0 && !dst.is_empty() {
+                    let (first, rest) = dst.split_first_mut().unwrap();
+                    *first = sky_hi | (layer[idx >> 1] >> 4);
+                    idx += 1;
+                    dst = rest;
+                }
+                let (pairs, rem) = dst.as_chunks_mut::<2>();
+                let start = idx >> 1;
+                let n = pairs.len();
+                for (pair, &byte) in pairs.iter_mut().zip(&layer[start..start + n]) {
+                    pair[0] = sky_hi | (byte & 0x0F);
+                    pair[1] = sky_hi | (byte >> 4);
+                }
+                if let Some(last) = rem.first_mut() {
+                    *last = sky_hi | (layer[start + n] & 0x0F);
                 }
             }
         }
@@ -452,27 +615,68 @@ impl Light {
         match self {
             Self::Full(a) => a.clone(),
             Self::Uniform(v) => Box::new([*v; 4096]),
-            _ => Box::new(std::array::from_fn(|i| self.get(i))),
+            _ => {
+                let mut out = Box::new([0u8; 4096]);
+                self.copy_run(0, &mut out[..]);
+                out
+            }
         }
     }
     /// Whether any block's packed light has a bit of `mask` set.
     pub fn any(&self, mask: u8) -> bool {
-        let layer_any = |layer: &[u8; 2048]| layer.iter().any(|&v| v != 0);
+        let layer_any = |layer: &[u8; 2048]| {
+            layer
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|w| u64::from_ne_bytes(*w) != 0)
+        };
         match self {
             Self::Uniform(v) => v & mask != 0,
             Self::Sky(layer, block) => block & mask != 0 || (mask & 0xF0 != 0 && layer_any(layer)),
             Self::Block(layer, sky) => {
                 (sky << 4) & mask != 0 || (mask & 15 != 0 && layer_any(layer))
             }
-            Self::Full(a) => a.iter().any(|v| v & mask != 0),
+            Self::Full(a) => {
+                let mask64 = u64::from_ne_bytes([mask; 8]);
+                a.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .any(|w| u64::from_ne_bytes(*w) & mask64 != 0)
+            }
         }
     }
     /// Whether any block's packed light differs from `v` in the bits of `mask`.
     pub fn any_not(&self, mask: u8, v: u8) -> bool {
+        let layer_any_not = |layer: &[u8; 2048], nibble_mask: u8, nibble_v: u8| {
+            let bm = nibble_mask | (nibble_mask << 4);
+            let bv = nibble_v | (nibble_v << 4);
+            let bm64 = u64::from_ne_bytes([bm; 8]);
+            let bv64 = u64::from_ne_bytes([bv; 8]);
+            layer
+                .as_chunks::<8>()
+                .0
+                .iter()
+                .any(|w| (u64::from_ne_bytes(*w) ^ bv64) & bm64 != 0)
+        };
         match self {
             Self::Uniform(u) => (u ^ v) & mask != 0,
-            Self::Full(a) => a.iter().any(|u| (u ^ v) & mask != 0),
-            _ => (0..4096).any(|i| (self.get(i) ^ v) & mask != 0),
+            Self::Sky(layer, block) => {
+                (*block ^ v) & (mask & 0x0F) != 0
+                    || (mask & 0xF0 != 0 && layer_any_not(layer, mask >> 4, v >> 4))
+            }
+            Self::Block(layer, sky) => {
+                ((*sky << 4) ^ v) & (mask & 0xF0) != 0
+                    || (mask & 0x0F != 0 && layer_any_not(layer, mask & 0x0F, v & 0x0F))
+            }
+            Self::Full(a) => {
+                let mask64 = u64::from_ne_bytes([mask; 8]);
+                let v64 = u64::from_ne_bytes([v; 8]);
+                a.as_chunks::<8>()
+                    .0
+                    .iter()
+                    .any(|w| (u64::from_ne_bytes(*w) ^ v64) & mask64 != 0)
+            }
         }
     }
     /// Heap bytes it holds.
@@ -491,37 +695,117 @@ impl Light {
             (Self::Sky(a, x), Self::Sky(b, y)) | (Self::Block(a, x), Self::Block(b, y)) => {
                 x == y && a == b
             }
+            (Self::Uniform(v), other) | (other, Self::Uniform(v)) => !other.any_not(0xFF, *v),
+            (Self::Sky(_, block), Self::Block(_, sky))
+            | (Self::Block(_, sky), Self::Sky(_, block)) => {
+                let v = sky << 4 | block;
+                !self.any_not(0xFF, v) && !other.any_not(0xFF, v)
+            }
             _ => (0..4096).all(|i| self.get(i) == other.get(i)),
         }
     }
 }
+/// Most writes a packet map keeps unread before giving up its packet heights:
+/// an unread column at a farm or clock surface would otherwise log without
+/// bound, and every snapshot clone would copy the whole log.
+const MAX_PENDING_WRITES: usize = 4096;
+
 /// One of a chunk's heightmaps (`Chunk::surface`): the heights, built whole on the first read,
 /// and the columns a write may have moved since, each found again on its next read. Reads share
 /// the chunk (helper threads read the world): a stale column is found the same by any of them.
+///
+/// A map installed from a chunk packet (`Heightmap.setRawData`) keeps the packet's heights
+/// instead of the sections': found again whole would lose them, so its writes are applied by
+/// `Heightmap.update` on the next read.
 #[derive(Default)]
 struct Heights {
     heights: OnceLock<Box<[AtomicI16; 256]>>,
     stale: [AtomicU64; 4],
+    /// The heights came from a chunk packet rather than the sections.
+    packet: bool,
+    /// The packet log overflowed and was dropped (`write`): stale columns derive
+    /// from the sections above `dimension_min_y` instead of replaying the packet
+    /// heights, so memory and cloning stay bounded however long a column is unread.
+    packet_dropped: bool,
+    /// The dimension minimum Y a packet map's heights are offset from: its clearing-write
+    /// rescan stops there and falls back to it, even where this column's storage pads
+    /// below the dimension (a Nether/End packet map at 0 in a `-64` column), matching
+    /// vanilla, whose chunk minimum Y is the dimension's.
+    dimension_min_y: i32,
+    /// Writes to a packet map since its last read, in order (column, y, new state). Only a
+    /// write at or above its column's height minus one can move the height, so deeper writes
+    /// are not kept; a write clearing the top rescans below itself in the sections then
+    /// current, as `Heightmap.update` does. Capped at [`MAX_PENDING_WRITES`]: past it the
+    /// log is dropped and the map derives from the sections (`packet_dropped`).
+    pending: Mutex<Vec<(u16, i32, u32)>>,
 }
 impl Heights {
     /// `Heightmap.update`: a write two or more below column `i`'s height can't move it; any
-    /// other marks the column.
-    fn write(&mut self, i: usize, y: i32) {
+    /// other marks the column (and, for a packet map, is kept for the next read).
+    fn write(&mut self, i: usize, y: i32, state: u32) {
         let Some(heights) = self.heights.get_mut() else {
             return;
         };
-        let stale = self.stale[i >> 6].get_mut();
-        if *stale & 1 << (i & 63) == 0 && y >= i32::from(*heights[i].get_mut()) - 1 {
-            *stale |= 1 << (i & 63);
+        if y < i32::from(*heights[i].get_mut()) - 1 {
+            return;
         }
+        *self.stale[i >> 6].get_mut() |= 1 << (i & 63);
+        if self.packet {
+            let overflow = {
+                let pending = self.pending_mut();
+                if pending.len() >= MAX_PENDING_WRITES {
+                    true
+                } else {
+                    pending.push((i as u16, y, state));
+                    false
+                }
+            };
+            if overflow {
+                // An unread column (a clock or farm at a chunk's surface) must not
+                // log without bound, nor clone that whole log into every snapshot:
+                // drop the packet heights. Every logged column is already stale, so
+                // its next read re-derives it from the sections. Releases the log.
+                *self.pending_mut() = Vec::new();
+                self.packet = false;
+                self.packet_dropped = true;
+            }
+        }
+    }
+    /// `ChunkAccess.setHeightmap` with the packet's heights: they stand until a write moves
+    /// them by `Heightmap.update`.
+    fn install(&mut self, heights: [i16; 256], dimension_min_y: i32) {
+        self.heights = OnceLock::new();
+        let _ = self.heights.set(Box::new(heights.map(AtomicI16::new)));
+        for stale in &mut self.stale {
+            *stale.get_mut() = 0;
+        }
+        self.packet = true;
+        self.packet_dropped = false;
+        self.dimension_min_y = dimension_min_y;
+        self.pending_mut().clear();
+    }
+    fn pending_mut(&mut self) -> &mut Vec<(u16, i32, u32)> {
+        self.pending.get_mut().unwrap_or_else(|e| e.into_inner())
+    }
+    fn pending_lock(&self) -> MutexGuard<'_, Vec<(u16, i32, u32)>> {
+        self.pending.lock().unwrap_or_else(|e| e.into_inner())
     }
 }
 impl Clone for Heights {
     fn clone(&self) -> Self {
-        let copy = Self::default();
+        let mut copy = Self {
+            packet: self.packet,
+            packet_dropped: self.packet_dropped,
+            dimension_min_y: self.dimension_min_y,
+            ..Self::default()
+        };
         // A reader can refresh a height and then clear its stale bit while we clone. Copy the
         // bits first: a stale snapshot will rescan; a clean one acquires the refreshed height.
-        // Copying heights first could keep an old height with a newly cleared bit.
+        // Copying heights first could keep an old height with a newly cleared bit. A packet
+        // map's writes are applied under its lock together with the height store, so copy
+        // heights and writes under the same lock: a snapshot never reapplies a write a reader
+        // has already applied, nor loses one it has not.
+        let pending = self.packet.then(|| self.pending_lock());
         for (to, from) in copy.stale.iter().zip(&self.stale) {
             to.store(from.load(Ordering::Acquire), Ordering::Relaxed);
         }
@@ -530,14 +814,17 @@ impl Clone for Heights {
                 AtomicI16::new(heights[i].load(Ordering::Relaxed))
             })));
         }
+        if let Some(pending) = pending {
+            *copy.pending_mut() = pending.clone();
+        }
         copy
     }
 }
-#[inline]
+#[inline(always)]
 fn column(x: i32, z: i32) -> usize {
     ((z & 15) << 4 | (x & 15)) as usize
 }
-#[inline]
+#[inline(always)]
 pub fn index(x: i32, y: i32, z: i32) -> usize {
     ((y & 15) << 8 | (z & 15) << 4 | (x & 15)) as usize
 }
@@ -558,14 +845,16 @@ impl Default for Section {
     }
 }
 impl Section {
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, i: usize) -> u32 {
         self.blocks.get(i)
     }
+    #[inline]
     pub fn set(&mut self, i: usize, v: u32) -> u32 {
         self.blocks.set(i, v)
     }
     /// All 4,096 block states in index order.
+    #[inline]
     pub fn unpack(&self, out: &mut [u32; 4096]) {
         self.blocks.unpack(out);
     }
@@ -573,10 +862,11 @@ impl Section {
     pub fn from_blocks(values: &[u32; 4096]) -> PalettedContainer {
         PalettedContainer::from_values(block_strategy(), values)
     }
-    #[inline]
+    #[inline(always)]
     pub fn light(&self, i: usize) -> u8 {
         self.light.get(i)
     }
+    #[inline]
     pub fn is_uniform(&self, v: u32) -> bool {
         self.blocks.is_uniform(v)
     }
@@ -651,6 +941,8 @@ pub struct Chunk {
     /// `Heightmap.Types.WORLD_SURFACE` per column (`z << 4 | x`): one above
     /// the highest non-air block, or the column's minimum Y. Built on the first read; a
     /// `set` that can move a column's surface marks that column, found again on its next read.
+    /// A packet's map (see [`Self::install_packet_heightmaps`]) stands instead until a write
+    /// moves it by `Heightmap.update`.
     surface: Heights,
     /// `Heightmap.Types.MOTION_BLOCKING` per column, kept like `surface`.
     motion_blocking: Heights,
@@ -664,6 +956,9 @@ pub struct Chunk {
     pub generated: bool,
     /// Block entities read from a save, moved into the world on arrival.
     pub block_entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
+    /// On a save snapshot, the store revision each of `block_entities` had
+    /// when it was copied, by index ([`Self::block_entity_revision`]).
+    block_entity_revisions: Vec<((i32, i32, i32), Option<u64>)>,
     /// `CustomName` of the container block entities (shown as the screen title).
     pub block_names: Vec<((i32, i32, i32), Tag)>,
     /// Generation postprocessing marks (ProtoChunk.postProcessing) as world
@@ -691,19 +986,111 @@ pub struct Chunk {
     pub dynamic_pending: bool,
 }
 impl Chunk {
+    /// Sets the block entities of a save snapshot with the store revision of
+    /// each (`BlockEntities::revision`), in the same order. A revision says
+    /// the copy is the one the store had then; `None` says nothing. Take
+    /// revisions only from `BlockEntities::revision`, a process-wide counter
+    /// that never repeats, not hand-made values: saves cache tags by them.
+    pub fn set_revised_block_entities(
+        &mut self,
+        entities: Vec<((i32, i32, i32), block_entity::BlockEntity)>,
+        revisions: impl IntoIterator<Item = Option<u64>>,
+    ) {
+        self.block_entity_revisions = entities
+            .iter()
+            .zip(revisions)
+            .map(|((pos, _), revision)| (*pos, revision))
+            .collect();
+        self.block_entities = entities;
+    }
+    /// The store revision of `block_entities[index]` as it was copied, if it
+    /// is still the entry at that index. An entry replaced in the list since
+    /// has none; one changed in place keeps it, so a snapshot is not changed
+    /// after it is made.
+    pub fn block_entity_revision(&self, index: usize) -> Option<u64> {
+        let (pos, _) = self.block_entities.get(index)?;
+        if self.block_entity_revisions.len() != self.block_entities.len() {
+            return None;
+        }
+        let (at, revision) = self.block_entity_revisions[index];
+        revision.filter(|_| at == *pos)
+    }
     /// An all-air chunk in the current `layout`.
     pub fn empty(x: i32, z: i32) -> Self {
         Self::with_layout(x, z, ColumnLayout::VANILLA)
     }
     pub fn with_layout(x: i32, z: i32, layout: ColumnLayout) -> Self {
-        let mut one = [Arc::new(Section::default())];
-        share_uniform(&mut one);
-        let [empty] = one;
+        let empty = shared_empty_section();
+        Self::new_with_sections(x, z, layout, vec![empty; layout.sections()])
+    }
+    /// Builds a chunk directly from owned sections, resolving uniform sections
+    /// from the shared pool without allocating throwaway `Arc<Section>`s.
+    pub fn from_sections(
+        x: i32,
+        z: i32,
+        layout: ColumnLayout,
+        sections: &mut Vec<Section>,
+    ) -> Self {
+        Self::from_sections_with_generation(x, z, layout, sections, shared_generation())
+    }
+
+    /// Like [`Self::from_sections`], but skips the shared pool if
+    /// [`set_block_states`] has incremented [`shared_generation`] since
+    /// `generation` was captured (e.g. before a background decode started).
+    pub fn from_sections_with_generation(
+        x: i32,
+        z: i32,
+        layout: ColumnLayout,
+        sections: &mut Vec<Section>,
+        generation: u64,
+    ) -> Self {
+        debug_assert_eq!(sections.len(), layout.sections());
+        let mut out = Vec::with_capacity(sections.len());
+        let mut had_miss = false;
+        let current_bits = block_state_bits();
+        let can_share = SHARED_GENERATION.load(Ordering::Acquire) == generation
+            && sections
+                .iter()
+                .any(|s| uniform_key(s).is_some_and(|k| k.3 == current_bits));
+        if can_share
+            && let Ok(shared) = SHARED.read()
+            && SHARED_GENERATION.load(Ordering::Acquire) == generation
+        {
+            let current_bits = block_state_bits();
+            let map = shared.as_ref();
+            for section in sections.drain(..) {
+                if let Some(k) = uniform_key(&section)
+                    && k.3 == current_bits
+                {
+                    if let Some(one) = map.and_then(|m| m.get(&k)) {
+                        out.push(Arc::clone(one));
+                    } else {
+                        out.push(Arc::new(section));
+                        had_miss = true;
+                    }
+                } else {
+                    out.push(Arc::new(section));
+                }
+            }
+        } else {
+            out.extend(sections.drain(..).map(Arc::new));
+        }
+        if had_miss {
+            insert_shared_uniform(&mut out, Some(generation));
+        }
+        Self::new_with_sections(x, z, layout, out)
+    }
+    fn new_with_sections(
+        x: i32,
+        z: i32,
+        layout: ColumnLayout,
+        sections: Vec<Arc<Section>>,
+    ) -> Self {
         Self {
             x,
             z,
             min_y: layout.min_y(),
-            sections: (0..layout.sections()).map(|_| empty.clone()).collect(),
+            sections,
             surface: Heights::default(),
             motion_blocking: Heights::default(),
             lit: false,
@@ -711,6 +1098,7 @@ impl Chunk {
             fresh: false,
             generated: false,
             block_entities: Vec::new(),
+            block_entity_revisions: Vec::new(),
             block_names: Vec::new(),
             structure_refs: Vec::new(),
             structure_starts: Vec::new(),
@@ -736,11 +1124,12 @@ impl Chunk {
         }
     }
     /// The minimum block Y of the column.
-    #[inline]
+    #[inline(always)]
     pub fn min_y(&self) -> i32 {
         self.min_y
     }
     /// The column the chunk holds.
+    #[inline(always)]
     pub fn layout(&self) -> ColumnLayout {
         ColumnLayout {
             min_y: self.min_y,
@@ -748,25 +1137,25 @@ impl Chunk {
         }
     }
     /// One above the column's highest block.
-    #[inline]
+    #[inline(always)]
     pub fn max_y(&self) -> i32 {
         self.min_y + self.sections.len() as i32 * 16
     }
     /// The index of the section holding block `y`, if the column holds it.
-    #[inline]
+    #[inline(always)]
     pub fn section_index(&self, y: i32) -> Option<usize> {
-        usize::try_from((i64::from(y) - i64::from(self.min_y)) >> 4)
-            .ok()
-            .filter(|&s| s < self.sections.len())
+        let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
+        (s < self.sections.len()).then_some(s)
     }
-    #[inline]
+    #[inline(always)]
     pub fn get(&self, x: i32, y: i32, z: i32) -> u32 {
-        match self.section_index(y) {
-            Some(s) => self.sections[s].get(index(x, y, z)),
+        let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
+        match self.sections.get(s) {
+            Some(section) => section.get(index(x, y, z)),
             None => 0,
         }
     }
-    #[inline]
+    #[inline(always)]
     pub fn block(&self, x: i32, y: i32, z: i32) -> BlockStateId {
         BlockStateId(self.get(x, y, z))
     }
@@ -777,19 +1166,31 @@ impl Chunk {
         matches: impl Fn(BlockStateId) -> bool,
     ) -> Vec<horizon_core::position::BlockPos> {
         let mut out = Vec::new();
+        let (base_x, base_z) = (self.x * 16, self.z * 16);
+        let mut values = [0u32; 4096];
         for (s, section) in self.sections.iter().enumerate() {
             if !section.blocks.maybe_has(|v| matches(BlockStateId(v))) {
                 continue;
             }
-            let base = self.min_y + 16 * s as i32;
-            for y in base..base + 16 {
-                for lz in 0..16 {
-                    for lx in 0..16 {
-                        let (wx, wz) = (self.x * 16 + lx, self.z * 16 + lz);
-                        if matches(self.block(wx, y, wz)) {
-                            out.push(horizon_core::position::BlockPos::new(wx, y, wz));
-                        }
-                    }
+            let base_y = self.min_y + 16 * s as i32;
+            if section.blocks.bits() == 0 {
+                for i in 0..4096i32 {
+                    out.push(horizon_core::position::BlockPos::new(
+                        base_x + (i & 15),
+                        base_y + (i >> 8),
+                        base_z + ((i >> 4) & 15),
+                    ));
+                }
+                continue;
+            }
+            section.unpack(&mut values);
+            for (i, &state) in values.iter().enumerate() {
+                if matches(BlockStateId(state)) {
+                    out.push(horizon_core::position::BlockPos::new(
+                        base_x + (i & 15) as i32,
+                        base_y + (i >> 8) as i32,
+                        base_z + ((i >> 4) & 15) as i32,
+                    ));
                 }
             }
         }
@@ -812,18 +1213,24 @@ impl Chunk {
         let Some(s) = self.section_index(y) else {
             return v;
         };
-        let previous = Arc::make_mut(&mut self.sections[s]).set(index(x, y, z), v);
+        let i = index(x, y, z);
+        let previous = if let Some(section) = Arc::get_mut(&mut self.sections[s]) {
+            section.set(i, v)
+        } else if self.sections[s].get(i) == v {
+            return v;
+        } else {
+            Arc::make_mut(&mut self.sections[s]).set(i, v)
+        };
         // `Heightmap.update`: a write two or more below a map's height can't
         // move it. Any other change rebuilds that map on the next read.
         if previous != v {
             // A part's answer was for the state the cell held.
             if !self.dynamic_emission.is_empty() {
-                self.dynamic_emission
-                    .remove(&((s as u32) << 12 | index(x, y, z) as u32));
+                self.dynamic_emission.remove(&((s as u32) << 12 | i as u32));
             }
-            for map in [&mut self.surface, &mut self.motion_blocking] {
-                map.write(column(x, z), y);
-            }
+            let col = column(x, z);
+            self.surface.write(col, y, v);
+            self.motion_blocking.write(col, y, v);
         }
         previous
     }
@@ -842,6 +1249,25 @@ impl Chunk {
         self.surface = Heights::default();
         self.motion_blocking = Heights::default();
     }
+    /// `LevelChunk.replaceWithPacketData`'s heightmaps (`ChunkAccess.setHeightmap`): the
+    /// packet's `WORLD_SURFACE` and `MOTION_BLOCKING` heights (absolute Ys, `z << 4 | x`)
+    /// replace this column's maps, standing until a `set` moves them by `Heightmap.update`.
+    /// `dimension_min_y` is the dimension's minimum Y (the packet heights' offset, not
+    /// this column's storage minimum, which may pad below it). A map the packet did not
+    /// send keeps deriving from the sections.
+    pub fn install_packet_heightmaps(
+        &mut self,
+        surface: Option<[i16; 256]>,
+        motion_blocking: Option<[i16; 256]>,
+        dimension_min_y: i32,
+    ) {
+        if let Some(heights) = surface {
+            self.surface.install(heights, dimension_min_y);
+        }
+        if let Some(heights) = motion_blocking {
+            self.motion_blocking.install(heights, dimension_min_y);
+        }
+    }
     /// `getHeight(Heightmap.Types.WORLD_SURFACE, x, z)` (`x`, `z` within the
     /// chunk): one above the highest block that isn't `air`, or the column's
     /// minimum Y.
@@ -859,66 +1285,166 @@ impl Chunk {
     /// One column's height in `map`: the whole map built on its first read, a column a write
     /// marked found again down that column alone.
     fn height(&self, map: &Heights, x: i32, z: i32, counts: impl Fn(u32) -> bool) -> i32 {
-        let heights = map.heights.get_or_init(|| {
-            let built = self.prime(&counts);
-            Box::new(std::array::from_fn(|i| AtomicI16::new(built[i])))
-        });
+        let heights = map.heights.get_or_init(|| self.prime(&counts));
         let i = column(x, z);
         let (word, bit) = (i >> 6, 1u64 << (i & 63));
         if map.stale[word].load(Ordering::Acquire) & bit != 0 {
-            let height = self.column_height(i, &counts);
+            if map.packet {
+                return self.packet_height(map, heights, i, word, bit, &counts);
+            }
+            // A dropped packet map re-derives above its dimension's minimum Y,
+            // not this column's: a padded Nether/End column still stops at 0.
+            let floor = if map.packet_dropped {
+                map.dimension_min_y
+            } else {
+                self.min_y
+            };
+            let height = self.column_height(i, &counts, floor);
             heights[i].store(height, Ordering::Relaxed);
             map.stale[word].fetch_and(!bit, Ordering::Release);
             return i32::from(height);
         }
         i32::from(heights[i].load(Ordering::Relaxed))
     }
-    /// [`Self::prime`] for column `i` alone.
-    fn column_height(&self, i: usize, counts: impl Fn(u32) -> bool) -> i16 {
+    /// A packet map's height after the writes since its last read, each applied by
+    /// `Heightmap.update` in order. The writes are taken and the height stored under the
+    /// pending lock, which a cloning snapshot takes too, so a concurrent read applies them
+    /// once and a snapshot holds either both or neither.
+    fn packet_height(
+        &self,
+        map: &Heights,
+        heights: &[AtomicI16; 256],
+        i: usize,
+        word: usize,
+        bit: u64,
+        counts: &impl Fn(u32) -> bool,
+    ) -> i32 {
+        let mut pending = map.pending_lock();
+        let mut mine = Vec::new();
+        let mut rest = Vec::with_capacity(pending.len());
+        for write in pending.drain(..) {
+            if write.0 as usize == i {
+                mine.push(write);
+            } else {
+                rest.push(write);
+            }
+        }
+        *pending = rest;
+        if mine.is_empty() {
+            map.stale[word].fetch_and(!bit, Ordering::Release);
+            return i32::from(heights[i].load(Ordering::Relaxed));
+        }
+        let mut height = i32::from(heights[i].load(Ordering::Relaxed));
+        for (_, y, state) in mine {
+            height = self.packet_height_update(i, height, y, state, counts, map.dimension_min_y);
+        }
+        heights[i].store(height as i16, Ordering::Relaxed);
+        map.stale[word].fetch_and(!bit, Ordering::Release);
+        height
+    }
+    /// `Heightmap.update(localX, localY, localZ, state)` applied to `height` (the map's
+    /// first available Y in column `i`): a counting write at or above it raises it to one
+    /// above the write; a non-counting write at the top block lowers it to the highest
+    /// counting block below; anything else leaves it.
+    fn packet_height_update(
+        &self,
+        i: usize,
+        height: i32,
+        y: i32,
+        state: u32,
+        counts: &impl Fn(u32) -> bool,
+        floor: i32,
+    ) -> i32 {
+        if y <= height - 2 {
+            return height;
+        }
+        if counts(state) {
+            return if y >= height { y + 1 } else { height };
+        }
+        if y == height - 1 {
+            return self.column_height_below(i, y, counts, floor);
+        }
+        height
+    }
+    /// [`Self::prime`] for column `i` alone, above `floor`.
+    fn column_height(&self, i: usize, counts: impl Fn(u32) -> bool, floor: i32) -> i16 {
+        self.column_height_below(i, self.max_y(), &counts, floor) as i16
+    }
+    /// One above the highest counting block in column `i` at or above `floor` and below
+    /// `below`, or `floor` itself: a derived map's floor is this column's minimum Y, a
+    /// packet map's its dimension's (see [`Heights::dimension_min_y`]).
+    fn column_height_below(
+        &self,
+        i: usize,
+        below: i32,
+        counts: &impl Fn(u32) -> bool,
+        floor: i32,
+    ) -> i32 {
         for (s, section) in self.sections.iter().enumerate().rev() {
+            let base = self.min_y + s as i32 * 16;
+            if base >= below {
+                continue;
+            }
             if section.blocks.uniform().is_some_and(|v| !counts(v)) {
                 continue;
             }
-            let base = self.min_y + s as i32 * 16;
-            if let Some(dy) = (0..16)
+            let lo = (floor - base).max(0);
+            let top = (below - 1 - base).min(15);
+            if let Some(dy) = (lo..=top)
                 .rev()
-                .find(|&dy| counts(section.blocks.get(dy << 8 | i)))
+                .find(|&dy| counts(section.blocks.get((dy as usize) << 8 | i)))
             {
-                return (base + dy as i32 + 1) as i16;
+                return base + dy + 1;
             }
         }
-        self.min_y as i16
+        floor
     }
     /// `Heightmap.primeHeightmaps`: each section from the top, skipping
     /// those of one state that doesn't count, until every column is found.
-    fn prime(&self, counts: impl Fn(u32) -> bool) -> Box<[i16; 256]> {
-        let mut surface = Box::new([self.min_y as i16; 256]);
+    fn prime(&self, counts: impl Fn(u32) -> bool) -> Box<[AtomicI16; 256]> {
+        let mut surface = [self.min_y as i16; 256];
         let mut found = [false; 256];
-        let mut left = 256;
+        let mut left = 256usize;
         let mut values = [0u32; 4096];
         for (s, section) in self.sections.iter().enumerate().rev() {
             if left == 0 {
                 break;
             }
+            let base = self.min_y + s as i32 * 16;
+            if section.blocks.bits() == 0 {
+                if counts(section.blocks.get(0)) {
+                    let top = (base + 16) as i16;
+                    for i in 0..256 {
+                        if !found[i] {
+                            surface[i] = top;
+                        }
+                    }
+                    break;
+                }
+                continue;
+            }
             if section.blocks.uniform().is_some_and(|v| !counts(v)) {
                 continue;
             }
             section.unpack(&mut values);
-            let base = self.min_y + s as i32 * 16;
-            for i in 0..256 {
-                if found[i] {
-                    continue;
+            for dy in (0..16).rev() {
+                if left == 0 {
+                    break;
                 }
-                if let Some(dy) = (0..16).rev().find(|&dy| counts(values[dy << 8 | i])) {
-                    surface[i] = (base + dy as i32 + 1) as i16;
-                    found[i] = true;
-                    left -= 1;
+                let row = &values[dy << 8..(dy << 8) + 256];
+                let h = (base + dy as i32 + 1) as i16;
+                for i in 0..256 {
+                    if !found[i] && counts(row[i]) {
+                        surface[i] = h;
+                        found[i] = true;
+                        left -= 1;
+                    }
                 }
             }
         }
-        surface
+        Box::new(surface.map(AtomicI16::new))
     }
-    #[inline]
+    #[inline(always)]
     pub fn light(&self, x: i32, y: i32, z: i32) -> u8 {
         match self.section_at(y) {
             Ok(section) => section.light(index(x, y, z)),
@@ -927,12 +1453,15 @@ impl Chunk {
     }
     /// The section holding block height `y`, or the light of the air outside the
     /// column's sections there: none below them, full sky above.
-    #[inline]
+    #[inline(always)]
     pub fn section_at(&self, y: i32) -> Result<&Section, u8> {
-        match self.section_index(y) {
-            Some(s) => Ok(&self.sections[s]),
-            None if y < self.min_y => Err(0),
-            None => Err(0xF0),
+        let s = (y.wrapping_sub(self.min_y) as u32 >> 4) as usize;
+        if let Some(section) = self.sections.get(s) {
+            Ok(section)
+        } else if y < self.min_y {
+            Err(0)
+        } else {
+            Err(0xF0)
         }
     }
     /// Heap bytes held by the sections (benchmark accounting).
@@ -977,12 +1506,9 @@ impl Chunk {
     }
     /// Biome table index at a block position (`ChunkAccess.getNoiseBiome` with
     /// the quart y clamped to the column).
-    #[inline]
+    #[inline(always)]
     pub fn biome(&self, x: i32, y: i32, z: i32) -> u16 {
-        let qy = ((y - self.min_y) >> 2).clamp(0, self.sections.len() as i32 * 4 - 1);
-        self.sections[(qy >> 2) as usize]
-            .biomes
-            .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
+        biome_in_sections(self.min_y, &self.sections, x, y, z)
     }
     /// Sets the biome of one quart cell (`qy` counts from the column's bottom).
     pub fn set_biome_cell(&mut self, qx: i32, qy: i32, qz: i32, biome: u16) {
@@ -992,6 +1518,21 @@ impl Chunk {
             u32::from(biome),
         );
     }
+}
+
+/// [`Chunk::biome`] over a detached column snapshot.
+#[inline(always)]
+pub(crate) fn biome_in_sections(
+    min_y: i32,
+    sections: &[Arc<Section>],
+    x: i32,
+    y: i32,
+    z: i32,
+) -> u16 {
+    let qy = ((y - min_y) >> 2).clamp(0, sections.len() as i32 * 4 - 1);
+    sections[(qy >> 2) as usize]
+        .biomes
+        .get(((qy & 3) << 4 | ((z & 15) >> 2) << 2 | (x & 15) >> 2) as usize) as u16
 }
 
 /// A proto chunk saved before it became final. Decoration writes into a
@@ -1076,6 +1617,7 @@ pub struct ChunkExtras {
     /// The NBT of the modelled block entities as loaded, to restore the fields and
     /// detail Horizon does not model when it saves them (`block_entity_nbt::overlay`).
     pub block_entity_sources: Vec<((i32, i32, i32), Tag)>,
+    pub block_stack_ids: Vec<((i32, i32, i32), horizon_core::provenance::StackId)>,
     /// Every saved block entity's position in the order of the save's list,
     /// the order `SerializableChunkData` puts them in the chunk's maps.
     pub block_entity_order: Vec<(i32, i32, i32)>,
@@ -1087,7 +1629,7 @@ pub struct ChunkExtras {
     /// Game time written as `LastUpdate`.
     pub last_update: i64,
     /// Unopened tables, owned only here and indexed by absolute block position.
-    pub pending_loot: std::collections::HashMap<(i32, i32, i32), PendingContainerLoot>,
+    pub pending_loot: crate::fast_hash::FxHashMap<(i32, i32, i32), PendingContainerLoot>,
 }
 
 #[cfg(test)]
@@ -1295,6 +1837,117 @@ mod tests {
         assert_eq!(surface(&chunk, column), top);
         assert!(seen.borrow().iter().all(|&v| v == 0 || v == state(column)));
     }
+    /// A packet's heightmaps stand over the sections' own heights
+    /// (`Heightmap.setRawData`), and a write moves them by `Heightmap.update`: below them
+    /// nothing moves, a counting block above raises them to one above it, and clearing the
+    /// top block drops them to the highest counting block below.
+    #[test]
+    fn packet_heightmaps_stand_and_follow_writes() {
+        let mut chunk = Chunk::empty(0, 0);
+        // The sections' own surface at (3, 3) is 11, far from the packet's 50 / 40 below.
+        chunk.set(3, 10, 3, 1);
+        chunk.install_packet_heightmaps(Some([50; 256]), Some([40; 256]), MIN_Y);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 50);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 40);
+        assert_eq!(chunk.world_surface(0, 0, |v| v == 0), 50);
+
+        // Two or more below both heights: neither moves, though the sections gain a block.
+        chunk.set(3, 30, 3, 1);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 50);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 40);
+
+        // Above both: both rise to one above the write.
+        chunk.set(3, 60, 3, 1);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 61);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 61);
+
+        // The top block cleared: both fall to the block at 30.
+        chunk.set(3, 60, 3, 0);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 31);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 31);
+
+        // Placed and cleared again with no read between: the pair still lands on 31.
+        chunk.set(3, 70, 3, 1);
+        chunk.set(3, 70, 3, 0);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 31);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 31);
+    }
+    /// A Nether/End packet map (dimension minimum Y 0) on a column whose storage pads
+    /// down to -64: clearing the block at Y 0 drops the height back to the dimension
+    /// minimum, not to a padded block below it or the storage minimum.
+    #[test]
+    fn packet_heightmaps_stop_at_the_dimension_minimum() {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(3, -10, 3, 1);
+        chunk.install_packet_heightmaps(Some([0; 256]), Some([0; 256]), 0);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 0);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 0);
+        chunk.set(3, 0, 3, 1);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 1);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 1);
+        chunk.set(3, 0, 3, 0);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 0);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 0);
+    }
+    /// Thousands of unread surface edits on a packet-backed chunk (a clock at the
+    /// surface of a chunk nobody reads) must not grow an unbounded log: past the
+    /// cap the map drops its packet heights, the log is released, and the next
+    /// read derives the exact height from the sections, still stopping at the
+    /// dimension minimum on a padded column.
+    #[test]
+    fn packet_heightmaps_drop_their_log_past_the_cap() {
+        let mut chunk = Chunk::empty(0, 0);
+        chunk.set(3, 10, 3, 1);
+        chunk.install_packet_heightmaps(Some([11; 256]), Some([11; 256]), MIN_Y);
+        // Below the cap the packets still replay exactly: placed on top and
+        // cleared again unread, the pair lands back on the block at 10.
+        chunk.set(3, 11, 3, 1);
+        chunk.set(3, 11, 3, 0);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), 11);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), 11);
+        // Unread toggling of the surface block: the log stays capped, and past
+        // it the map drops out of packet mode with the log released.
+        for _ in 0..1000 {
+            chunk.set(3, 11, 3, 1);
+            chunk.set(3, 11, 3, 0);
+        }
+        assert!(
+            chunk.surface.pending_lock().len() <= MAX_PENDING_WRITES,
+            "unread surface writes grew the pending log past its cap"
+        );
+        for _ in 1000..3000 {
+            chunk.set(3, 11, 3, 1);
+            chunk.set(3, 11, 3, 0);
+        }
+        assert!(chunk.surface.packet_dropped && !chunk.surface.packet);
+        assert!(chunk.surface.pending_lock().is_empty());
+        // The exact height survives the drop: one above the block at 10, as an
+        // independent scan of the sections finds, in a snapshot clone too.
+        let scan = (MIN_Y..MIN_Y + HEIGHT)
+            .rev()
+            .find(|&y| chunk.get(3, y, 3) != 0)
+            .map_or(MIN_Y, |y| y + 1);
+        assert_eq!(scan, 11);
+        assert_eq!(chunk.world_surface(3, 3, |v| v == 0), scan);
+        assert_eq!(chunk.motion_blocking(3, 3, |v| v != 0), scan);
+        let snapshot = chunk.clone();
+        assert_eq!(snapshot.world_surface(3, 3, |v| v == 0), scan);
+
+        // The dimension floor survives the drop too: a padded Nether-style map
+        // (dimension minimum 0 in a `-64` column) flooded at Y 0 reads back 0,
+        // never the padded block below it or the storage minimum.
+        let mut padded = Chunk::empty(0, 0);
+        padded.set(3, -10, 3, 1);
+        padded.install_packet_heightmaps(Some([0; 256]), Some([0; 256]), 0);
+        assert_eq!(padded.world_surface(3, 3, |v| v == 0), 0);
+        for _ in 0..3000 {
+            padded.set(3, 0, 3, 1);
+            padded.set(3, 0, 3, 0);
+        }
+        assert!(padded.surface.packet_dropped && !padded.surface.packet);
+        assert_eq!(padded.world_surface(3, 3, |v| v == 0), 0);
+        assert_eq!(padded.motion_blocking(3, 3, |v| v != 0), 0);
+    }
     /// Chunk snapshots can be cloned while helper threads refresh a stale height. No snapshot
     /// may retain the old height with its stale bit cleared, for either map.
     #[test]
@@ -1431,5 +2084,93 @@ mod tests {
         assert_eq!(chunk.light(0, -65, 0), 0);
         chunk.set_biome_cell(0, 130 * 4 + 3, 0, 9);
         assert_eq!(chunk.biome(0, 5000, 0), 9);
+    }
+
+    #[test]
+    fn shared_uniform_sections_reject_stale_palette_width_and_generation() {
+        let layout = ColumnLayout::new(0, 32).unwrap();
+        let current_bits = block_state_bits();
+        let stale_bits = current_bits + 1;
+        let stale_block = 0x7FFF_1111;
+        let stale_section = Section {
+            blocks: PalettedContainer::new(Strategy::blocks(stale_bits), stale_block),
+            biomes: PalettedContainer::new(BIOME_STRATEGY, 3),
+            light: Light::Uniform(0xF0),
+        };
+        let current_section = Section {
+            blocks: PalettedContainer::new(Strategy::blocks(current_bits), stale_block),
+            biomes: PalettedContainer::new(BIOME_STRATEGY, 3),
+            light: Light::Uniform(0xF0),
+        };
+        assert_eq!(
+            uniform_key(&stale_section),
+            Some((stale_block, 3, 0xF0, stale_bits))
+        );
+        assert_eq!(
+            uniform_key(&current_section),
+            Some((stale_block, 3, 0xF0, current_bits))
+        );
+
+        // Stale palette width must never enter SHARED via share_uniform or from_sections.
+        let mut single = [Arc::new(stale_section.clone())];
+        share_uniform(&mut single);
+        let mut stale_vec = vec![stale_section.clone(); layout.sections()];
+        let stale_chunk = Chunk::from_sections(0, 0, layout, &mut stale_vec);
+        assert!(stale_vec.is_empty());
+        assert_eq!(
+            stale_chunk.sections[0].blocks.strategy().global_bits,
+            stale_bits
+        );
+        if let Ok(shared) = SHARED.read()
+            && let Some(map) = shared.as_ref()
+        {
+            assert!(!map.contains_key(&(stale_block, 3, 0xF0, stale_bits)));
+        }
+
+        // Current-width sections share with each other and never adopt the stale-width section.
+        let mut current_a = vec![current_section.clone(); layout.sections()];
+        let chunk_a = Chunk::from_sections(1, 0, layout, &mut current_a);
+        let mut current_b = vec![current_section; layout.sections()];
+        let chunk_b = Chunk::from_sections(2, 0, layout, &mut current_b);
+        assert_eq!(
+            chunk_a.sections[0].blocks.strategy().global_bits,
+            current_bits
+        );
+        assert!(!Arc::ptr_eq(&chunk_a.sections[0], &stale_chunk.sections[0]));
+        assert!(Arc::ptr_eq(&chunk_a.sections[0], &chunk_b.sections[0]));
+
+        // A decode started under an older generation must not insert into SHARED even if its
+        // palette width happens to match the current width.
+        let gen_block = 0x7FFF_2222;
+        let gen_section = Section {
+            blocks: PalettedContainer::new(block_strategy(), gen_block),
+            biomes: PalettedContainer::new(BIOME_STRATEGY, 5),
+            light: Light::Uniform(0xA0),
+        };
+        let current_gen = shared_generation();
+        let stale_gen = current_gen.wrapping_sub(1);
+        let mut stale_gen_vec = vec![gen_section.clone(); layout.sections()];
+        let stale_gen_chunk =
+            Chunk::from_sections_with_generation(3, 0, layout, &mut stale_gen_vec, stale_gen);
+        assert!(stale_gen_vec.is_empty());
+        if let Ok(shared) = SHARED.read()
+            && let Some(map) = shared.as_ref()
+        {
+            assert!(!map.contains_key(&(gen_block, 5, 0xA0, current_bits)));
+        }
+        let mut fresh_a = vec![gen_section.clone(); layout.sections()];
+        let fresh_chunk_a =
+            Chunk::from_sections_with_generation(4, 0, layout, &mut fresh_a, current_gen);
+        let mut fresh_b = vec![gen_section; layout.sections()];
+        let fresh_chunk_b =
+            Chunk::from_sections_with_generation(5, 0, layout, &mut fresh_b, current_gen);
+        assert!(!Arc::ptr_eq(
+            &fresh_chunk_a.sections[0],
+            &stale_gen_chunk.sections[0]
+        ));
+        assert!(Arc::ptr_eq(
+            &fresh_chunk_a.sections[0],
+            &fresh_chunk_b.sections[0]
+        ));
     }
 }

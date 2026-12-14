@@ -358,8 +358,8 @@ fn refuses_what_this_build_does_not_read() {
     assert!(refused(no_stage).contains("no stage"));
     let mirror = format!("{no_stage}[sky]\nfile = \"sky.wgsl\"\n[reflection]\n");
     assert!(refused(&mirror).contains("[reflection] needs [material]"));
-    let many = (0..13).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
-    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("13 post passes"));
+    let many = (0..41).map(|i| format!("[[post]]\nfile = \"p{i}.wgsl\"\n"));
+    assert!(refused(&format!("{no_stage}{}", many.collect::<String>())).contains("41 post passes"));
 }
 
 #[test]
@@ -479,6 +479,27 @@ fn a_sky_can_keep_or_replace_minecrafts_clouds_sun_moon_and_stars() {
             );
         }
     }
+}
+
+#[test]
+fn a_sky_can_tilt_the_suns_path() {
+    let manifest = |stages: &str| {
+        Manifest::parse(&format!(
+            "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n{stages}"
+        ))
+    };
+    let m = manifest("[sky]\nfile = \"s.wgsl\"\nsun_path_rotation = -40.0\n").unwrap();
+    assert_eq!(m.sky.unwrap().sun_path_rotation, Some(-40.0));
+    let m = manifest("[sky]\nfile = \"s.wgsl\"\n").unwrap();
+    assert_eq!(m.sky.unwrap().sun_path_rotation, None);
+    for tilt in ["90.5", "-120.0"] {
+        let e = manifest(&format!(
+            "[sky]\nfile = \"s.wgsl\"\nsun_path_rotation = {tilt}\n"
+        ));
+        assert!(e.unwrap_err().to_string().contains("sun_path_rotation"));
+    }
+    let e = manifest("[material]\nfile = \"m.wgsl\"\nsun_path_rotation = 30.0\n");
+    assert!(e.unwrap_err().to_string().contains("keys of [sky] only"));
 }
 
 #[test]
@@ -717,6 +738,21 @@ fn materials_name_blocks_and_move_sprites_to_the_translucent_pass() {
         m.material_blocks(),
         "block.7=oak_log grass_block:snowy=true\n"
     );
+    assert!(!m.material_block_tags());
+    // A block tag goes to `block.properties` as `%tag`, resolved against the world's tags.
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [material]\nfile = \"m.wgsl\"\n[[materials]]\nid = 3\n";
+    let tagged = Manifest::parse(&format!(
+        "{head}blocks = [\"#logs\", \"#c:ores\", \"stone\"]\n"
+    ))
+    .unwrap();
+    assert_eq!(tagged.material_blocks(), "block.3=%logs %c:ores stone\n");
+    assert!(tagged.material_block_tags());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#\"]\n")).is_err());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#minecraft:\"]\n")).is_err());
+    // An empty name after any namespace.
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#c:\"]\n")).is_err());
+    assert!(Manifest::parse(&format!("{head}blocks = [\"#:\"]\n")).is_err());
     assert_eq!(
         m.translucent_layers(&[(0, 9), (2, 8)], 4),
         [false, false, true, false]
@@ -737,6 +773,48 @@ fn reads_particle_lights_and_refuses_bad_ones() {
     assert_eq!(m.particle_lights[0].reach, 4.0);
     assert!(refused(&entry("color = [2.0, 0.0, 0.0]\nreach = 4.0")).contains("0..=1"));
     assert!(refused(&entry("color = [1.0, 1.0, 1.0]\nreach = 40.0")).contains("reach"));
+}
+
+#[test]
+fn reads_entity_materials_and_refuses_bad_ones() {
+    use horizon_shader_api::manifest::entity_material;
+    let with = |entries: &str| {
+        format!(
+            "schema = 1\nid = \"t\"\nname = \"t\"\nversion = \"1\"\napi = \"0.2\"\n\
+             [entity]\nfile = \"e.wgsl\"\n{entries}"
+        )
+    };
+    let m = Manifest::parse(&with(
+        "[[entity_materials]]\nid = 2\nentities = [\"spider\", \"cave_spider\"]\n\
+         block_entities = [\"*_sign\"]\n\
+         [[entity_materials]]\nid = 7\nentities = [\"*\"]\n\
+         [[entity_materials]]\nid = 300\nitems = [\"*_ingot\"]\n",
+    ))
+    .unwrap();
+    let e = &m.entity_materials;
+    assert_eq!(entity_material(e, "minecraft:spider", 0), 2);
+    assert_eq!(entity_material(e, "minecraft:oak_sign", 1), 2);
+    // Entities, block entities and items are named apart; the first entry naming one wins.
+    assert_eq!(entity_material(e, "minecraft:chest", 1), 0);
+    assert_eq!(entity_material(e, "minecraft:zombie", 0), 7);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 2), 300);
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 0), 7);
+    // The hand and particles have none.
+    assert_eq!(entity_material(e, "minecraft:iron_ingot", 4), 0);
+    let bad = [
+        ("id = 65536\nentities = [\"pig\"]", "not in 1..=65535"),
+        ("id = 0\nentities = [\"pig\"]", "not in 1..=65535"),
+        ("id = 1", "needs entities, block_entities or items"),
+    ];
+    for (entry, why) in bad {
+        let r = refused(&with(&format!("[[entity_materials]]\n{entry}\n")));
+        assert!(r.contains(why), "{r}");
+    }
+    let sky = format!(
+        "{}[[entity_materials]]\nid = 1\nentities = [\"pig\"]\n",
+        sample_text()
+    );
+    assert!(refused(&sky).contains("give it an [entity]"));
 }
 
 #[test]
@@ -784,8 +862,9 @@ const SMALLEST: &str = "schema = 1\nid = \"p\"\nname = \"P\"\nversion = \"1\"\na
 
 #[test]
 fn the_frame_tonemap_and_entity_keys_are_read() {
-    use horizon_shader_api::{Blend, Coverage, Fog, Primaries};
+    use horizon_shader_api::{Blend, Coverage, Fog, Jitter, Primaries};
     let m = Manifest::parse(SMALLEST).unwrap();
+    assert_eq!(m.jitter, Jitter::Off);
     assert_eq!((m.blend, m.tonemap.is_none()), (Blend::Gamma, true));
     assert_eq!(m.primaries, Primaries::Bt709);
     let named = format!("{SMALLEST}[frame]\nprimaries = \"bt709\"\n");
@@ -831,6 +910,16 @@ fn the_frame_tonemap_and_entity_keys_are_read() {
     assert_eq!(Manifest::parse(&own).unwrap().fog, Fog::Pack);
     let engine = format!("{both}[frame]\nfog = \"engine\"\n");
     assert_eq!(Manifest::parse(&engine).unwrap().fog, Fog::Engine);
+    // The world's sub-pixel offset under the pack's own post chain: always, or while an
+    // option is on.
+    let jitter = |value: &str, options: &str| {
+        let text = format!("{SMALLEST}{options}[frame]\njitter = {value}\n");
+        Manifest::parse(&text).unwrap().jitter
+    };
+    assert_eq!(jitter("true", ""), Jitter::On);
+    assert_eq!(jitter("false", ""), Jitter::Off);
+    let taa = "[[options]]\nid = \"taa\"\nname = \"TAA\"\ntype = \"bool\"\ndefault = true\n";
+    assert_eq!(jitter("\"taa\"", taa), Jitter::While("taa".into()));
     let tonemap = format!("{SMALLEST}[tonemap]\nfile = \"t.wgsl\"\nname = \"Curve\"\n");
     let m = Manifest::parse(&tonemap).unwrap();
     assert_eq!(m.tonemap.as_ref().unwrap().name.as_deref(), Some("Curve"));
@@ -850,6 +939,19 @@ fn the_frame_tonemap_and_entity_keys_are_read() {
     let m = Manifest::parse(&entity).unwrap();
     assert_eq!(m.entity.as_ref().unwrap().name.as_deref(), Some("Mobs"));
     assert_eq!(m.files(), ["light.wgsl", "e.wgsl"]);
+}
+
+/// `[entity] surface`: off unless the entity stage sets it.
+#[test]
+fn the_entity_surface_key_is_read() {
+    let surface = |keys: &str| {
+        let text = format!("{SMALLEST}[entity]\nfile = \"e.wgsl\"\n{keys}");
+        Manifest::parse(&text).unwrap().entity_surface
+    };
+    assert!(!Manifest::parse(SMALLEST).unwrap().entity_surface);
+    assert!(!surface(""));
+    assert!(!surface("surface = false\n"));
+    assert!(surface("surface = true\n"));
 }
 
 #[test]
@@ -884,8 +986,20 @@ fn the_frame_tonemap_and_entity_keys_are_checked() {
             "`coverage` is a key of [material] and [entity] only",
         ),
         (
+            format!("{SMALLEST}[material]\nfile = \"m.wgsl\"\nsurface = true\n"),
+            "`surface` is a key of [entity] only",
+        ),
+        (
+            format!("{SMALLEST}[[post]]\nfile = \"b.wgsl\"\nsurface = false\n"),
+            "`surface` is a key of [entity] only",
+        ),
+        (
             format!("{SMALLEST}[frame]\nfog = \"none\"\n"),
             "frame.fog \"none\": engine or pack",
+        ),
+        (
+            format!("{SMALLEST}[frame]\njitter = \"taa\"\n"),
+            "frame.jitter: `taa` is no option",
         ),
         (
             format!(
@@ -903,7 +1017,42 @@ fn the_frame_tonemap_and_entity_keys_are_checked() {
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.wgsl\"\nclouds = false\n"),
-            "`clouds`, `sun`, `moon` and `stars` are keys of [sky] only",
+            "`clouds`, `sun`, `moon`, `stars`, `sun_path_rotation`, `sun_path_rotation_option`, \
+             `moon_period` and `moon_period_option` are keys of [sky] only",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 0.5\n"),
+            "[sky] moon_period 0.5 is not in",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period_option = \"orbit\"\n"),
+            "[sky] moon_period_option needs moon_period",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nmoon_period = 8.0\nmoon_period_option = \"orbit\"\n"
+            ),
+            "sky.moon_period_option: `orbit` is no option",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n"),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
+        ),
+        (
+            format!(
+                "{SMALLEST}[sky]\nfile = \"s.wgsl\"\nsun_path_rotation_option = \"tilt\"\n\
+                 [[options]]\nid = \"tilt\"\nname = \"Tilt\"\ntype = \"choice\"\n\
+                 values = [\"0\", \"120\"]\ndefault = \"0\"\n"
+            ),
+            "sky.sun_path_rotation_option: `tilt` is no int or choice of tilts in -90..=90",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\nscale = 0.3\n"),
+            "[sky] scale 0.3 is not one of",
+        ),
+        (
+            format!("{SMALLEST}[sky]\nfile = \"s.wgsl\"\noutput = \"sky\"\n"),
+            "`scale` and `output` are keys of [[post]] only",
         ),
         (
             format!("{SMALLEST}[entity]\nfile = \"e.glsl\"\n"),
@@ -1095,4 +1244,86 @@ file = \"s.wgsl\"
     );
     let why = Manifest::parse(&sky).unwrap_err().to_string();
     assert!(why.contains("a [material] or an [entity]"), "{why}");
+}
+
+/// A pack may declare 128 options: a ray-traced pack with pages for its water, clouds, sky,
+/// lights and materials declares about 80. The sample declares 5.
+#[test]
+fn a_pack_declares_up_to_128_options() {
+    let with = |extra: usize| {
+        let options: String = (0..extra)
+            .map(|i| format!("[[options]]\nid = \"o{i}\"\nname = \"O{i}\"\ntype = \"bool\"\ndefault = false\n"))
+            .collect();
+        format!("{}{options}", sample_text())
+    };
+    let m = Manifest::parse(&with(123)).unwrap();
+    assert_eq!(m.options.len(), 128);
+    assert!(refused(&with(124)).contains("129 options; a pack may declare 128"));
+}
+
+/// A `w`×`h` RGBA PNG, texel i being `[i, 0, 0, 255]`.
+fn rgba_png(w: u32, h: u32) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut encoder = png::Encoder::new(&mut bytes, w, h);
+    encoder.set_color(png::ColorType::Rgba);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header().unwrap();
+    let data: Vec<u8> = (0..w * h).flat_map(|i| [i as u8, 0, 0, 255]).collect();
+    writer.write_image_data(&data).unwrap();
+    writer.finish().unwrap();
+    bytes
+}
+
+#[test]
+fn a_pack_texture_with_depth_is_a_3d_texture_of_stacked_slices() {
+    let head = "schema = 1\nid = \"a\"\nname = \"A\"\nversion = \"1\"\napi = \"0.2\"\n\
+                [sky]\nfile = \"s.wgsl\"\n";
+    let texture = "[[textures]]\nid = \"cloud\"\nfile = \"cloud.png\"\ndepth = 2\n";
+    let dir = std::env::temp_dir().join(format!("horizon-pack-texture-3d-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(MANIFEST), format!("{head}{texture}")).unwrap();
+    std::fs::write(
+        dir.join("s.wgsl"),
+        "fn sky(input: SkyInput) -> vec4<f32> {\n    \
+         return textureSampleLevel(cloud, cloud_sampler, vec3(input.direction.xy, 0.5), 0.0);\n}\n",
+    )
+    .unwrap();
+    // Two 2×1 slices, stacked.
+    std::fs::write(dir.join("cloud.png"), rgba_png(2, 2)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    assert_eq!(pack.manifest.textures[0].depth, 2);
+    let report = horizon_shader_api::check(&pack).unwrap();
+    let image = &report.textures[0].1;
+    assert_eq!((image.width, image.height), (2, 2));
+    assert_eq!(image.rgba[4..8], [1, 0, 0, 255]);
+    // An image that is not whole slices is the check's refusal.
+    std::fs::write(dir.join("cloud.png"), rgba_png(2, 3)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    let e = horizon_shader_api::check(&pack).unwrap_err();
+    assert!(format!("{e:?}").contains("2 slices"), "{e:?}");
+    // As is a slice past the 3D limit.
+    std::fs::write(dir.join("cloud.png"), rgba_png(300, 2)).unwrap();
+    let pack = Pack::read(&dir).unwrap();
+    assert!(horizon_shader_api::check(&pack).is_err());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let declared = horizon_shader_api::stages::texture_declarations(
+        &Manifest::parse(&format!("{head}{texture}"))
+            .unwrap()
+            .textures,
+    );
+    assert!(
+        declared.contains("var cloud: texture_3d<f32>;"),
+        "{declared}"
+    );
+    for depth in ["0", "1", "257"] {
+        let e = Manifest::parse(&format!(
+            "{head}{}",
+            texture.replace("depth = 2", &format!("depth = {depth}"))
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(e.contains("2 to 256 slices"), "{e}");
+    }
 }

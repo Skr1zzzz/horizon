@@ -26,11 +26,29 @@ impl Launcher {
         if self.native_step.is_some() {
             return;
         }
-        // Every way to a build asks first while native mods aren't allowed (permission taken
-        // back in Storage, say, with a card still open): the question, never a refusal.
-        // The card stays under the question: Cancel goes back to it.
-        if self.settings.native_mods_allowed_at.is_none() {
-            self.request_native_build_consent();
+        let instance = instances::selected();
+        // A mod that cannot be read has no digest to consent to: asking would loop (allow
+        // records nothing for it, the next ask names it again). Report it for repair, as a
+        // build that reached staging always did, and ask about the rest next time.
+        let unreadable = native_status::unreadable_enabled(&instance.home);
+        if !unreadable.is_empty() {
+            let error = trf(
+                "These native mods can't be read, so they can't be allowed: {mods}. \
+                 Remove or reinstall them, then build again.",
+                &[("mods", &unreadable.join(", "))],
+            )
+            .to_string();
+            self.native_log_preflight(&error);
+            self.native_error = Some(error);
+            return;
+        }
+        // Consent binds to each native mod as it now stands: a mod never consented to (a
+        // new one, say one a modpack turned on, or one whose files changed since) asks by
+        // name first, even when native mods were allowed before. The card stays under the
+        // question: Cancel goes back to it and turns just those mods off.
+        let unconsented = native_status::unconsented_enabled(&self.settings, &instance.home);
+        if !unconsented.is_empty() {
+            self.pending_consent = Some(PendingConsent::Build(unconsented, instance.home.clone()));
             self.native_consent_build = Some((base, back_up));
             return;
         }
@@ -42,7 +60,6 @@ impl Launcher {
         // This attempt's own log, starting empty: an open panel shows it rather than the last
         // attempt's (`native_log_page`).
         self.native_log_reset();
-        let instance = instances::selected();
         self.native_for = Some(instance.id.clone());
         let plays = self.version_of(&instance).cloned();
         let base = base.or_else(|| native_mods::base_for(plays.as_deref(), &self.installed, false));
@@ -104,9 +121,16 @@ impl Launcher {
                 None => self.native_step = None,
             },
             Next::Prepare => {
-                self.prepare_version(waiting.needs.clone(), backend::MinecraftFrom::Install);
+                let needs = waiting.needs.clone();
+                let started = self.prepare_version(needs.clone(), backend::MinecraftFrom::Install);
                 waiting.started = true;
                 self.wait_for_prepare(waiting);
+                // Refused before a preparation ran (its base was deleted): no preparation will
+                // end to wake the build, so it reads the refusal as a preparation that failed.
+                if !started {
+                    let error = self.prepare_error.clone();
+                    self.native_look_again(Some(&needs), error.as_deref());
+                }
             }
             Next::Wait => self.wait_for_prepare(waiting),
             Next::Stop(error) => {
@@ -126,7 +150,7 @@ impl Launcher {
         back_up: bool,
     ) -> Snapshot {
         let plays = self.version_of(instance).cloned();
-        let consent = self.settings.native_mods_allowed_at.is_some();
+        let consent = native_status::unconsented_enabled(&self.settings, &instance.home).is_empty();
         Snapshot::of(instance, plays, base, back_up, consent)
     }
 
@@ -145,7 +169,11 @@ impl Launcher {
             .into_iter()
             .map(|(id, ..)| id)
             .collect();
+        // Cleared here, on the window's thread before Stop shows, and not by the worker: a Stop
+        // pressed before the worker runs must still end this build.
+        native_mods::arm_cancel();
         self.native_step = Some(tr("Starting the build").into());
+        self.native_stopping = false;
         self.native_progress = None;
         // The first build downloads the compiler: the card says so, with its size.
         self.first_build = horizon_launcher::rust_toolchain::installed()
@@ -203,6 +231,13 @@ impl Launcher {
                 }
                 self.native_step = None;
                 self.native_done = Some(tr(native_mods::CANCELLED).into());
+            }
+            // A download or unpack under way can take a moment to see the stop: the card says
+            // so at once, and the build's later steps don't replace it.
+            None if self.native_step.is_some() => {
+                native_mods::cancel();
+                self.native_stopping = true;
+                self.native_step = Some(tr("Stopping the build…").into());
             }
             None => native_mods::cancel(),
         }

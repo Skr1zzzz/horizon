@@ -294,6 +294,20 @@ pub fn text(size: f32, weight: FontWeight, a: f32) -> Div {
         .text_color(white(a))
 }
 
+/// OpenType tabular figures (`tnum`): gives digits `0`–`9` equal advance width in bundled
+/// fonts that support it so live numbers do not shift surrounding text.
+pub fn tabular_nums() -> gpui::FontFeatures {
+    static TNUM: std::sync::OnceLock<gpui::FontFeatures> = std::sync::OnceLock::new();
+    TNUM.get_or_init(|| gpui::FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)])))
+        .clone()
+}
+
+/// Enables OpenType tabular figures (`tnum`) on an element and its descendants without
+/// switching away from the UI font family.
+pub fn tabular<E: Styled>(el: E) -> E {
+    el.font_features(tabular_nums())
+}
+
 /// The widths text was laid out in, by key, as [`room`] recorded them on the last frame: what
 /// [`cut`] compares a text's own width against.
 pub type Rooms = Rc<RefCell<HashMap<SharedString, f32>>>;
@@ -1225,14 +1239,19 @@ pub fn list_head(note: impl Into<SharedString>) -> Div {
 }
 
 /// A link in a line of text (`font-medium text-white underline-offset-4 hover:underline`).
-pub fn link(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
-    div()
+pub fn link(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    t: &Theme,
+) -> Stateful<Div> {
+    let d = div()
         .id(id.into())
         .font_weight(FontWeight::MEDIUM)
         .text_color(white(ink::FULL))
         .cursor_pointer()
         .hover(|s| s.underline())
-        .child(label.into())
+        .child(label.into());
+    keyboard(d, t)
 }
 
 /// A field (`WIDE_FIELD`): 44 px, round at 12, white at 7 %, 11 % with the focus, 14 px. Red at
@@ -1278,6 +1297,16 @@ pub fn toggle(
     on_accent: u32,
     t: &Theme,
 ) -> Stateful<Div> {
+    keyboard(toggle_face(id, on, accent, on_accent), t)
+}
+
+/// The switch without a tab stop, for use inside a focusable label.
+pub(super) fn toggle_face(
+    id: impl Into<SharedString>,
+    on: bool,
+    accent: u32,
+    on_accent: u32,
+) -> Stateful<Div> {
     let id = id.into();
     let knob = div()
         .absolute()
@@ -1286,23 +1315,20 @@ pub fn toggle(
         .rounded_full()
         .bg(if on { color(on_accent) } else { white(0.7) });
     let knob = crate::motion::knob(&id, on, knob, 4., 16.);
-    keyboard(
-        div()
-            .id(id)
-            .relative()
-            .flex_none()
-            .w(px(40.))
-            .h(px(24.))
-            .rounded_full()
-            .bg(if on {
-                color(accent)
-            } else {
-                white(fill::BUTTON_HOVER)
-            })
-            .cursor_pointer()
-            .child(knob),
-        t,
-    )
+    div()
+        .id(id)
+        .relative()
+        .flex_none()
+        .w(px(40.))
+        .h(px(24.))
+        .rounded_full()
+        .bg(if on {
+            color(accent)
+        } else {
+            white(fill::BUTTON_HOVER)
+        })
+        .cursor_pointer()
+        .child(knob)
 }
 
 /// The generic [`button`](crate::button) in the glass look, 36 px: `Primary` is the mockup's
@@ -1740,5 +1766,70 @@ mod hover_back_tests {
         let old = now - Duration::from_secs(1);
         assert!(back_phase(Some((true, old)), len).is_some());
         assert_eq!(back_phase(Some((false, old)), len), None);
+    }
+}
+
+/// Verifies GPUI's OpenType `tnum` pipeline end-to-end through the real OS font shaper rather
+/// than `NoopTextSystem` (which gives all glyphs equal width) or hand-rolled font table parsing.
+/// Custom fonts without `tnum` simply render unmodded; macOS is skipped because `MacPlatform`
+/// panics off the main thread in standard `cargo test` worker threads.
+#[cfg(all(
+    test,
+    any(target_os = "linux", target_os = "freebsd", target_os = "windows")
+))]
+mod tabular_shaping_tests {
+    use super::tabular_nums;
+    use gpui::{
+        px, Font, FontFeatures, FontWeight, SharedString, TextRun, TextSystem, WindowTextSystem,
+    };
+    use std::borrow::Cow;
+    use std::sync::Arc;
+
+    fn verify_shaping() {
+        let platform = gpui_platform::current_platform(cfg!(not(target_os = "windows")));
+        let text_system = Arc::new(TextSystem::new(platform.text_system()));
+        text_system
+            .add_fonts(vec![Cow::Borrowed(horizon_theme::fonts::GEIST_SEMIBOLD)])
+            .expect("load Geist SemiBold");
+        let shaper = WindowTextSystem::new(text_system);
+
+        let width_for = |text: &'static str, features: FontFeatures| {
+            let mut font = Font {
+                weight: FontWeight::SEMIBOLD,
+                ..gpui::font(horizon_theme::glass::FONT)
+            };
+            font.features = features;
+            let runs = [TextRun {
+                len: text.len(),
+                font,
+                ..Default::default()
+            }];
+            shaper
+                .shape_line(SharedString::from(text), px(16.), &runs, None)
+                .width
+        };
+
+        let prop_ones = width_for("1111%", FontFeatures::default());
+        let prop_eights = width_for("8888%", FontFeatures::default());
+        assert!(
+            prop_ones < prop_eights,
+            "expected proportional '1111%' ({prop_ones:?}) < '8888%' ({prop_eights:?})"
+        );
+
+        let tab_ones = width_for("1111%", tabular_nums());
+        let tab_eights = width_for("8888%", tabular_nums());
+        assert!(
+            (tab_ones - tab_eights).abs() < px(0.1),
+            "expected tabular '1111%' ({tab_ones:?}) == '8888%' ({tab_eights:?})"
+        );
+    }
+
+    #[test]
+    fn tabular_numbers_equalize_digit_widths_on_platform_text_system() {
+        if cfg!(target_os = "windows") {
+            std::thread::spawn(verify_shaping).join().unwrap();
+        } else {
+            verify_shaping();
+        }
     }
 }

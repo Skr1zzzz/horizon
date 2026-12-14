@@ -52,6 +52,38 @@ impl Game<'_> {
         let merged = horizon_client::data_cmd::merged(&old, &nbt);
         merged != old && self.apply_entity_nbt(t, merged).is_ok()
     }
+    /// Keeps the entity out of the level's saves (`saved` false) or puts it
+    /// back in (true, what every entity starts as): the autosave and the save
+    /// of its chunk's unload write the level without it, so it is gone at the
+    /// next start. For an entity a mod owns and removes itself (a display that
+    /// follows another entity, a floating number): call it right after
+    /// `summon`, so a crash or an unload before the mod's own cleanup leaves
+    /// nothing behind. Whatever rides it is saved under it, so goes unsaved
+    /// with it; an entity that rides another is saved with its vehicle, so
+    /// keep the vehicle out. False for a player, a stale handle and on a
+    /// client.
+    pub(super) fn entity_set_saved(&mut self, entity: EntityRef, saved: bool) -> bool {
+        if !self.is_logical_server() {
+            return false;
+        }
+        let Some(t) = self.native_entity_target(entity) else {
+            return false;
+        };
+        if matches!(t, Target::Player | Target::Guest(_)) {
+            return false;
+        }
+        let Some(id) = super::native_entities::target_id(t) else {
+            return false;
+        };
+        if saved {
+            self.persist.unsaved.remove(&id);
+        } else {
+            // The save finds the entity by the UUID it writes: fix one.
+            self.uuid_for(id);
+            self.persist.unsaved.insert(id);
+        }
+        true
+    }
     /// The entity's tags (`Entity.getTags`), as `/tag <entity> list` shows
     /// them. API 386.
     pub(super) fn entity_tags(&self, entity: EntityRef) -> Option<Vec<String>> {
@@ -178,22 +210,36 @@ impl Game<'_> {
         true
     }
     /// The category of the entity's type (`EntityType.getCategory`): a mob's
-    /// from its type, `Monster` for the dragon, `Misc` for every other kind.
+    /// from its type, a general entity's as its type declared it, `Monster` for
+    /// the dragon, `Misc` for every other kind.
     pub(super) fn entity_classification(&self, entity: EntityRef) -> Option<MobCategory> {
         Some(match self.native_entity_target(entity)? {
-            Target::Mob(id) => match self.mobs.iter().find(|m| m.id == id)?.category() {
-                "monster" => MobCategory::Monster,
-                "creature" => MobCategory::Creature,
-                "ambient" => MobCategory::Ambient,
-                "axolotls" => MobCategory::Axolotls,
-                "underground_water_creature" => MobCategory::UndergroundWaterCreature,
-                "water_creature" => MobCategory::WaterCreature,
-                "water_ambient" => MobCategory::WaterAmbient,
-                _ => MobCategory::Misc,
-            },
+            Target::Mob(id) => category_named(self.mobs.iter().find(|m| m.id == id)?.category()),
             Target::Dragon(_) => MobCategory::Monster,
+            // A general row: its type's declared category.
+            Target::General(id) => {
+                let row = self
+                    .resident_entities
+                    .general
+                    .rows
+                    .iter()
+                    .find(|r| r.id == id)?;
+                let catalog = crate::game::general::general_type_catalog();
+                crate::game::general::mob_category(catalog.category(row.type_slot))
+            }
             _ => MobCategory::Misc,
         })
+    }
+    /// `EntityType.getCategory` for the type `kind` with no entity: a mob type's category
+    /// from its data, `Monster` for the dragon. None for a kind that is no mob type, such
+    /// as `minecraft:item`; an entity's own `entity_classification` answers those.
+    /// None for a kind Horizon does not load.
+    pub(super) fn entity_type_classification(&self, kind: &str) -> Option<MobCategory> {
+        if kind == "minecraft:ender_dragon" {
+            return Some(MobCategory::Monster);
+        }
+        let mob = self.res.mob_types().get(kind)?;
+        Some(category_named(&mob.category))
     }
     /// Whether the entity is in its level: from when `entity_join_level` let
     /// it in (false while that hook runs for it and before) until it
@@ -263,6 +309,21 @@ fn named_id(t: Target) -> Option<u32> {
         | Target::Fangs(id)
         | Target::Cloud(id) => Some(id),
         _ => None,
+    }
+}
+
+/// A category's name in the mob data (`EntityType.getCategory`'s `getName`) as its `MobCategory`;
+/// anything else is `Misc`.
+fn category_named(name: &str) -> MobCategory {
+    match name {
+        "monster" => MobCategory::Monster,
+        "creature" => MobCategory::Creature,
+        "ambient" => MobCategory::Ambient,
+        "axolotls" => MobCategory::Axolotls,
+        "underground_water_creature" => MobCategory::UndergroundWaterCreature,
+        "water_creature" => MobCategory::WaterCreature,
+        "water_ambient" => MobCategory::WaterAmbient,
+        _ => MobCategory::Misc,
     }
 }
 
@@ -382,6 +443,35 @@ mod tests {
             game.dragon.replace(dragon);
             let dragon = game.entity(28).unwrap();
             assert_eq!(dragon.classification(game), Some(MobCategory::Monster));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn type_classification_needs_no_entity() {
+        with_game(|game| {
+            for (kind, category) in [
+                ("minecraft:zombie", MobCategory::Monster),
+                ("minecraft:cow", MobCategory::Creature),
+                ("minecraft:bat", MobCategory::Ambient),
+                (
+                    "minecraft:glow_squid",
+                    MobCategory::UndergroundWaterCreature,
+                ),
+                ("minecraft:cod", MobCategory::WaterAmbient),
+                ("minecraft:ender_dragon", MobCategory::Monster),
+            ] {
+                assert_eq!(
+                    game.entity_type_classification(kind),
+                    Some(category),
+                    "{kind}"
+                );
+            }
+            assert_eq!(game.entity_type_classification("minecraft:item"), None);
+            assert_eq!(
+                game.entity_type_classification("minecraft:no_such_kind"),
+                None
+            );
         });
     }
 

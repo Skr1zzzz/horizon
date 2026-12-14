@@ -86,6 +86,11 @@ pub const OPTIONS: &[LaunchOption] = &[
         "Joins this server at start.",
     ),
     option(
+        "--gpu-diag",
+        None,
+        "Prints GPU/backend/limit diagnostics as JSON and exits 0.",
+    ),
+    option(
         "--launch-api",
         None,
         "Prints the reply below and exits 0, before anything else runs.",
@@ -102,7 +107,25 @@ pub mod exit_code {
     pub const USAGE: i32 = 2;
     /// A panic; a crash report was saved.
     pub const PANIC: i32 = 101;
+    /// A dedicated server's `/restart`: saved and stopped, to be started again by `horizon-server`
+    /// (crates/horizon-server/src/engine.rs holds the same number).
+    pub const RESTART: i32 = 75;
+
+    static RESTART_REQUESTED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// `/restart` stopped a dedicated server: entry.rs exits with `exit_code::RESTART` once it is saved.
+    pub fn restart_requested() -> bool {
+        RESTART_REQUESTED.load(std::sync::atomic::Ordering::SeqCst)
+    }
+
+    pub fn set_restart_requested() {
+        RESTART_REQUESTED.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
 }
+
+/// Set by `horizon-server` in the game's environment: something outlives the game and starts it again.
+pub const SUPERVISED_ENV: &str = "HORIZON_SUPERVISED";
 
 const EXIT_CODES: &[(i32, &str)] = &[
     (
@@ -120,6 +143,10 @@ const EXIT_CODES: &[(i32, &str)] = &[
     (
         exit_code::PANIC,
         "The game panicked. A crash report was saved.",
+    ),
+    (
+        exit_code::RESTART,
+        "A dedicated server saved and stopped on `/restart`: horizon-server starts it again.",
     ),
 ];
 
@@ -416,7 +443,7 @@ mod tests {
             let game = super::super::Options::from_launch(launch).unwrap().unwrap();
             let selected: Vec<_> =
                 content_packages(game.game_dir.as_deref().unwrap(), &enabled, &game.mods.dev)
-                    .map(|p| p.package.manifest.id)
+                    .map(|p| p.package.manifest.id.clone())
                     .collect();
             assert_eq!(selected, case.ids);
         }

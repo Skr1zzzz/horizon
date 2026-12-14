@@ -1,15 +1,54 @@
 //! A controller button as the player sees it: Horizon's own art where the pad's family has one
 //! (`assets/horizon/textures/gui/controller/`, which a resource pack can replace), else the label
-//! printed on the pad, in its colour, on a dark key. Whatever shows a button draws and measures it
-//! here, from a [`Glyph`]: what the button does (`GlyphOf`), in the player's [`Glyphs`]. A Nintendo
-//! pad going by its letters is part of `Glyphs`, which only the settings make, so no caller handles
-//! the letters, and nothing outside this module can turn a bare button into art or a label.
+//! printed on the pad, in its colour, on a dark key. Gameplay and menu prompts ask for what the
+//! button does (`GlyphOf`) in the player's [`Glyphs`]. [`Glyph::physical`] instead documents a
+//! physical button, independent of the roles assigned to it.
 use crate::gamepad::{Button, GlyphOf, GlyphStyle, MenuJob, PadSettings};
 use crate::hud::{HudAtlas, HudBatch, rgba};
 use crate::pad_cursor;
 
+/// Prepare fixed-size copies of static controller images for GUI scale 1.
+/// Names are tracked explicitly so a pack's own `@1x` sprite is never consumed.
+pub(crate) fn scale_one_images(
+    images: &[(String, u32, u32, Vec<u8>)],
+    animated: &[String],
+) -> (
+    Vec<(String, u32, u32, Vec<u8>)>,
+    std::collections::HashMap<String, String>,
+) {
+    let mut copies = Vec::new();
+    let mut names = std::collections::HashMap::new();
+    for (name, w, h, data) in images {
+        if !name.starts_with("horizon:gui/controller/")
+            || animated.contains(name)
+            || name == pad_cursor::SPRITE
+            || *w == 0
+            || *h <= DRAWN_HEIGHT as u32
+            || data.len() != (*w as usize) * (*h as usize) * 4
+        {
+            continue;
+        }
+        let tall = DRAWN_HEIGHT as u32;
+        let wide =
+            ((u64::from(*w) * u64::from(tall) + u64::from(*h) / 2) / u64::from(*h)).max(1) as u32;
+        let mut copy_name = format!("{name}@1x");
+        while images.iter().any(|image| image.0 == copy_name) || names.contains_key(&copy_name) {
+            copy_name.push_str("@1x");
+        }
+        copies.push((
+            copy_name.clone(),
+            wide,
+            tall,
+            crate::hud::resample_rgba(data, *w, *h, wide, tall),
+        ));
+        names.insert(copy_name, name.clone());
+    }
+    (copies, names)
+}
+
 /// The art's height as drawn, in GUI pixels. Its texture is twice that, so it maps pixel for pixel
-/// at GUI scale 2 and to whole pixels at 4.
+/// at GUI scale 2 and to whole pixels at 4; at scale 1 the atlas packs a copy already filtered to
+/// the size it shows there (`HudAtlas::at_scale_one`), which [`draw_tinted`] prefers.
 const DRAWN_HEIGHT: f32 = 16.0;
 /// The clear edge the art has all round.
 const MARGIN: f32 = 2.0;
@@ -203,9 +242,8 @@ impl Glyphs {
     }
 }
 
-/// A glyph ready to draw: the part a button plays, in a player's [`Glyphs`]. It is only built from
-/// what the button does (`GlyphOf`), so a rebinding or a pad's letters reach every glyph; there is
-/// no way to draw or name a bare button.
+/// A glyph ready to draw: a bound action or a menu job in a player's [`Glyphs`], or the physical
+/// button itself when a prompt explicitly documents its position.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Glyph {
     part: Button,
@@ -225,6 +263,21 @@ impl Glyph {
             glyphs,
         }
     }
+    /// The artwork of an actual button by position, not the action it plays. An already resolved
+    /// physical button must not be turned back into a Nintendo letter role.
+    pub fn physical(button: Button, family: GlyphStyle) -> Self {
+        Self {
+            part: button,
+            glyphs: Glyphs {
+                family,
+                letters: false,
+            },
+        }
+    }
+    /// The artwork family and button position the glyph depicts, after any letter remap.
+    pub fn art_input(self) -> (GlyphStyle, Button) {
+        self.glyphs.on_pad(self.part)
+    }
     /// The part this glyph is for (what the pad reads, after any letters), for `pad status`.
     pub fn part(self) -> Button {
         self.part
@@ -233,6 +286,15 @@ impl Glyph {
     pub fn label(self) -> &'static str {
         let (family, button) = self.glyphs.on_pad(self.part);
         printed(button, family)
+    }
+    /// [`Self::label`] as a player reads it: the buttons printed with a word (View, Menu, Create,
+    /// Options) in the player's language. `label` stays the English one for `pad status`.
+    pub fn text(self) -> std::borrow::Cow<'static, str> {
+        let label = self.label();
+        match printed_word_key(label) {
+            Some(key) => crate::lang::get_or(key, label).into(),
+            None => label.into(),
+        }
     }
     /// The colour (RGB) of the button that plays the part.
     pub fn color(self) -> [u8; 3] {
@@ -257,6 +319,16 @@ fn printed(button: Button, style: GlyphStyle) -> &'static str {
             "→",
         ][i],
     }
+}
+/// The translation key of a button printed with a word, not a letter or a symbol.
+fn printed_word_key(label: &str) -> Option<&'static str> {
+    Some(match label {
+        "View" => "horizon.pad.button.view",
+        "Menu" => "horizon.pad.button.menu",
+        "Create" => "horizon.pad.button.create",
+        "Options" => "horizon.pad.button.options",
+        _ => return None,
+    })
 }
 /// The glyph's colour (RGB): face buttons in their family's colours,
 /// the rest white.
@@ -321,7 +393,7 @@ pub fn width(atlas: &HudAtlas, glyph: Glyph) -> f32 {
     let (family, button) = glyph.glyphs.on_pad(glyph.part);
     match art(atlas, glyph).and_then(|_| source()?.width(family, button)) {
         Some(width) => width,
-        None => HudBatch::text_width(atlas, glyph.label()).ceil() + 4.0,
+        None => key_label_width(atlas, &glyph.text()),
     }
 }
 
@@ -334,21 +406,73 @@ pub fn rect(atlas: &HudAtlas, glyph: Glyph, x: f32, y: f32) -> [f32; 4] {
 /// only: the art brings its own.
 pub fn draw(batch: &mut HudBatch, atlas: &HudAtlas, glyph: Glyph, x: f32, y: f32) {
     let [left, top, wide, tall] = rect(atlas, glyph, x, y);
+    draw_tinted(batch, atlas, glyph, [left, top, wide, tall], u32::MAX);
+}
+
+/// Draw a control glyph with a colour multiplier (packed as [`rgba`]), in its layout box.
+pub fn draw_tinted(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    glyph: Glyph,
+    rect: [f32; 4],
+    tint: u32,
+) {
+    let [left, top, wide, tall] = rect;
     if let Some(name) = art(atlas, glyph) {
-        batch.sprite_scaled(
-            atlas,
-            name,
-            left - MARGIN,
-            top - MARGIN,
-            wide + 2.0 * MARGIN,
-            tall + 2.0 * MARGIN,
-            u32::MAX,
-        );
+        let (x, y) = (left - MARGIN, top - MARGIN);
+        let (w, h) = (wide + 2.0 * MARGIN, tall + 2.0 * MARGIN);
+        // The art's texture is twice the size it shows: sampling it nearest is exact at GUI
+        // scale 2, but halved at 1 it drops the thin strokes of a pack's art, so the copy
+        // the atlas filtered to this size draws the glyph where there is one.
+        let small = atlas.sprites.get(name).copied().and_then(|full| {
+            let (_, texels) = full.texels((atlas.width, atlas.height));
+            if h * batch.scale <= DRAWN_HEIGHT && h * batch.scale < texels as f32 {
+                atlas.at_scale_one.get(name).copied()
+            } else {
+                None
+            }
+        });
+        match small {
+            Some(small) => batch.rect_uv(x, y, w, h, small, tint),
+            None => batch.sprite_scaled(atlas, name, x, y, w, h, tint),
+        }
     } else {
-        let [r, g, b] = glyph.color();
-        batch.fill(atlas, left, top, wide, tall, rgba(40, 40, 40, 255));
-        batch.text(atlas, glyph.label(), x + 1.0, y, rgba(r, g, b, 255), false);
+        draw_key_label(batch, atlas, &glyph.text(), rect, glyph.color(), tint);
     }
+}
+
+/// The width of a stock text key, including its padding.
+pub fn key_label_width(atlas: &HudAtlas, label: &str) -> f32 {
+    HudBatch::text_width(atlas, label).ceil() + 4.0
+}
+
+/// Draw a stock text key: the same dark cap and baseline used for controller text glyphs.
+pub fn draw_key_label(
+    batch: &mut HudBatch,
+    atlas: &HudAtlas,
+    label: &str,
+    [left, top, wide, tall]: [f32; 4],
+    rgb: [u8; 3],
+    tint: u32,
+) {
+    let [r, g, b, a] = tint.to_le_bytes();
+    let mul = |base: u8, channel: u8| ((u16::from(base) * u16::from(channel) + 127) / 255) as u8;
+    batch.fill(
+        atlas,
+        left,
+        top,
+        wide,
+        tall,
+        rgba(mul(40, r), mul(40, g), mul(40, b), a),
+    );
+    batch.text(
+        atlas,
+        label,
+        left + 2.0,
+        top + 2.0,
+        rgba(mul(rgb[0], r), mul(rgb[1], g), mul(rgb[2], b), a),
+        false,
+    );
 }
 
 /// Horizon's art for the atlas: each `(sprite, width, height, RGBA texels)`.
@@ -385,6 +509,29 @@ fn decode(bytes: &[u8]) -> Option<(u32, u32, Vec<u8>)> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn filtered_art_skips_animation_and_never_uses_an_existing_name() {
+        let image = |name: &str| (name.to_owned(), 32, 32, vec![255; 32 * 32 * 4]);
+        let name = "horizon:gui/controller/example";
+        let animated = "horizon:gui/controller/animated";
+        let existing = format!("{name}@1x");
+        let cursor = crate::pad_cursor::SPRITE;
+        let images = vec![
+            image(name),
+            image(&existing),
+            image(animated),
+            image(cursor),
+        ];
+        let (_, names) = super::scale_one_images(&images, &[animated.to_owned()]);
+        assert!(!names.contains_key(&existing));
+        assert!(
+            names
+                .iter()
+                .any(|(copy, base)| copy != &existing && base == name)
+        );
+        assert!(!names.values().any(|base| base == animated));
+        assert!(!names.values().any(|base| base == cursor));
+    }
     use super::*;
 
     fn atlas() -> HudAtlas {
@@ -601,6 +748,74 @@ mod tests {
             20.0,
         );
         assert_eq!(quads(&batch), vec![[7.0, 16.0, 31.0, 32.0]]);
+    }
+
+    /// The art's texture is twice the size it shows: at GUI scale 2 that is texel for texel,
+    /// and at scale 1 the atlas's filtered copy keeps the pack art's thin strokes.
+    #[test]
+    fn the_glyph_drawn_below_its_texture_size_uses_the_filtered_copy() {
+        use crate::hud::{GuiScale, Rect};
+
+        let mut atlas = atlas();
+        let name = sprite(Button::South, GlyphStyle::Xbox).unwrap();
+        let full = atlas.sprites[name];
+        let small = Rect {
+            u0: 0.0,
+            v0: 0.0,
+            u1: 0.25,
+            v1: 0.25,
+            w: 16,
+            h: 16,
+        };
+        atlas.at_scale_one.insert(name.to_owned(), small);
+        let mut one = HudBatch::new(
+            [320, 240],
+            GuiScale {
+                requested: 1,
+                unicode: false,
+            },
+        );
+        assert_eq!(one.scale, 1.0);
+        draw(
+            &mut one,
+            &atlas,
+            g(Button::South, GlyphStyle::Xbox),
+            10.0,
+            20.0,
+        );
+        assert_eq!(one.vertices[0].uv, [small.u0, small.v0]);
+        assert_eq!(one.vertices[2].uv, [small.u1, small.v1]);
+        // At scale 2 the quad shows all 32 texels: the art itself, unfiltered.
+        let mut two = HudBatch::scratch([640, 480]);
+        assert_eq!(two.scale, 2.0);
+        draw(
+            &mut two,
+            &atlas,
+            g(Button::South, GlyphStyle::Xbox),
+            10.0,
+            20.0,
+        );
+        assert_eq!(two.vertices[0].uv, [full.u0, full.v0]);
+        assert_eq!(two.vertices[2].uv, [full.u1, full.v1]);
+        // A 64-texel resource-pack replacement must not enlarge the 16-texel copy at scale 2.
+        let large = Rect {
+            u0: 0.5,
+            v0: 0.5,
+            u1: 0.5 + 64.0 / atlas.width as f32,
+            v1: 0.5 + 64.0 / atlas.height as f32,
+            w: 64,
+            h: 64,
+        };
+        atlas.sprites.insert(name.to_owned(), large);
+        let mut two_large = HudBatch::scratch([640, 480]);
+        draw(
+            &mut two_large,
+            &atlas,
+            g(Button::South, GlyphStyle::Xbox),
+            10.0,
+            20.0,
+        );
+        assert_eq!(two_large.vertices[0].uv, [large.u0, large.v0]);
     }
 
     #[test]

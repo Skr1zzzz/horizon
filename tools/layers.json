@@ -31,6 +31,7 @@
     "horizon-client-render": "engine",
     "horizon-command": "engine",
     "horizon-core": "engine",
+    "horizon-simd": "engine",
     "horizon-gameplay": "engine",
     "horizon-items": "engine",
     "horizon-narrator": "engine",
@@ -45,7 +46,11 @@
     "horizon-world": "engine",
     "cargo-horizon-mod": "tool",
     "horizon-anticheat": "platform",
+    "horizon-antidupe": "platform",
     "horizon-chat-filter": "platform",
+    "horizon-chunk-codec": "platform",
+    "horizon-chunk-native": "platform",
+    "horizon-chunk-store": "platform",
     "horizon-dualsense": "platform",
     "horizon-hdr": "platform",
     "horizon-mcp": "platform",
@@ -62,6 +67,8 @@
     "horizon-addresses": "horizon",
     "horizon-cosmetics": "horizon",
     "horizon-discord": "horizon",
+    "horizon-name-tag": "horizon",
+    "horizon-pregen": "horizon",
     "horizon-friends": "horizon",
     "horizon-heartbeat": "horizon",
     "horizon-launcher": "horizon",
@@ -81,8 +88,6 @@
     "horizon-internals": "platform",
     "horizon-mod-api": "platform",
     "horizon-mod-api-macros": "engine",
-    "horizon-mod-point-emit": "platform",
-    "horizon-mod-point-shape": "engine",
     "horizon-mod-surface": "engine",
     "horizon-mod-source": "engine",
     "horizon-mod-points": "platform",
@@ -109,11 +114,11 @@
       "horizon-client-core",
       "horizon-command",
       "horizon-core",
+      "horizon-simd",
       "horizon-items",
       "horizon-protocol",
       "horizon-world",
       "horizon-mod-package",
-      "horizon-mod-point-shape",
       "horizon-mod-surface",
       "horizon-mod-source",
       "horizon-mod-runtime",
@@ -145,6 +150,15 @@
       "reason": "The optional `index` feature validates shader packages in the registry index; the portable crates take horizon-mod-package without it."
     }
   ],
+  "independent": [
+    {
+      "crates": [
+        "horizon-gameplay",
+        "horizon-client-gameplay"
+      ],
+      "reason": "Shared logical gameplay and client-only gameplay stay mutually independent (docs/architecture.md)."
+    }
+  ],
   "allowed": [
     "horizon-client -> horizon-anticheat",
     "horizon-client -> horizon-chat-filter",
@@ -154,7 +168,6 @@
     "horizon-client -> horizon-optifine",
     "horizon-client -> horizon-shader-api",
     "horizon-client -> horizon-shaders",
-    "horizon-client -> horizon-theme",
     "horizon-client-lib -> horizon-anticheat",
     "horizon-client-lib -> horizon-hdr",
     "horizon-client-lib -> horizon-mcp",

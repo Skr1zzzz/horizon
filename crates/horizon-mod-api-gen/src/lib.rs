@@ -3,7 +3,6 @@ mod catalog;
 mod dispatch_fixtures;
 mod exports;
 mod game_modules;
-mod incremental;
 #[cfg(test)]
 mod interface_cache_tests;
 #[cfg(test)]
@@ -473,7 +472,7 @@ const PART_DOCS: &str = "/// A block's part: code attached through [`Registrar`]
 
 /// The doc of [`EntityPart`], the goal- and behavior-registering part trait (arismoko/horizon#1077, arismoko/horizon#824),
 /// which the general entity tick moment (arismoko/horizon#792) also scopes hooks to.
-const ENTITY_PART_DOCS: &str = "/// An entity type's part (arismoko/horizon#1077): code attached through\n/// `RegistrationContext::entity_part` to one entity type, a mod's own or vanilla's\n/// (`minecraft:zombie`). Its `register_goals` runs at every `Mob` construction of that\n/// type, spawned or loaded, right after the species' own goals — vanilla's `registerGoals`\n/// moment — and the goals it adds join the mob's two selectors beside vanilla's, same\n/// priorities and interruption. Its `register_behaviors` runs wherever a brain-driven\n/// species' brain is built (#824). Its `spawn_cluster_size` answers how large a spawn group of the\n/// type may grow. Its `general_entity_tick` runs for one general entity row's authoritative\n/// tick (#792). Annotate each part trait implementation with\n/// [`horizon_part`] to derive its subscriptions; the goal, behavior and spawn-size methods\n/// are not hooks, so they subscribe nothing whatever they override.\n";
+const ENTITY_PART_DOCS: &str = "/// An entity type's part (arismoko/horizon#1077): code attached through\n/// `RegistrationContext::entity_part` to one entity type, a mod's own or vanilla's\n/// (`minecraft:zombie`). Its `register_goals` runs at every `Mob` construction of that\n/// type, spawned or loaded, right after the species' own goals — vanilla's `registerGoals`\n/// moment — and the goals it adds join the mob's two selectors beside vanilla's, same\n/// priorities and interruption. Its `register_behaviors` runs wherever a brain-driven\n/// species' brain is built (#824). Its `spawn_cluster_size` answers how large a spawn group of the\n/// type may grow. Its `general_entity_tick` runs for one general entity row's authoritative\n/// tick (#792), and for a mob of a type copied from a vanilla template right after its\n/// template's tick (#20596). Annotate each part trait implementation with\n/// [`horizon_part`] to derive its subscriptions; the goal, behavior and spawn-size methods\n/// are not hooks, so they subscribe nothing whatever they override.\n";
 
 /// The crate whose generated sources are being built.
 #[derive(Clone, Copy)]
@@ -574,7 +573,7 @@ fn sources(root: &Path, fill: FillMode) -> Result<Sources, String> {
         ));
     }
     for code in [&code, &host, &areas, &goal_view] {
-        incremental::parses(code)?;
+        syn::parse_file(code).map_err(|e| format!("generated Rust: {e}"))?;
     }
     if matches!(fill, FillMode::Fill) {
         let mut outputs = Vec::new();
@@ -635,7 +634,7 @@ thread_local! {
 
 /// Tracks the stager's stamp, `.horizon-source-staged`, only in a staged copy. Cargo reruns a build
 /// script on every build while a tracked path is missing, so tracking an absent stamp rebuilt
-/// horizon-mod-points, horizon-client and every crate above them on each `cargo` invocation of an
+/// horizon-client and every crate above it on each `cargo` invocation of an
 /// ordinary checkout. A stamp never appears in a tree that was already built: staging writes it
 /// first, into a fresh copy, and refuses a tree that already has one.
 pub(crate) fn rerun_if_staged(root: &std::path::Path) {
@@ -664,14 +663,11 @@ pub mod internals_view;
 pub mod loops;
 pub mod notes;
 pub mod patch;
-pub mod points;
 pub mod replace;
 pub(crate) mod source;
 pub mod staging;
 pub mod surface;
-pub use build::{
-    generate, generate_engine_points, generate_points, generate_render, write_if_changed,
-};
+pub use build::{generate, generate_api_snapshot, generate_render, write_if_changed};
 pub use notes::generate as generate_hook_notes;
 mod staged;
 pub use staged::{MODS_STAGE, mob_turn, staged_mods};
@@ -792,9 +788,8 @@ mod tests {
             param("LevelSide", "super::mod_api_host::level_side(self)")
         );
         for (mutable, ticks) in [(Some(true), false), (Some(false), true)] {
-            assert_eq!(
-                super::host_param::validate(&level_both, "test", true, mutable, ticks).unwrap_err(),
-                "test: a both-side level hook takes the read kind until a client level seam exists"
+            assert!(
+                super::host_param::validate(&level_both, "test", true, mutable, ticks).is_err()
             );
         }
         assert_eq!(
@@ -852,7 +847,8 @@ mod tests {
             param("&mut dyn LevelRandomHost", "self")
         );
         super::host_param::validate(&hit, "test", true, Some(true), false).unwrap();
-        // On both sides a hit's level reads, and its host says which side it is.
+        // A both-side hit can read through `LevelSide`, or stage writes with a
+        // random host that limits access on the client.
         let hit_both = Hook {
             side: Side::Both,
             ..hit.clone()
@@ -862,19 +858,17 @@ mod tests {
             host_param(&hit_both, Some(false), false),
             param("LevelSide", "super::mod_api_host::level_side(self)")
         );
+        super::host_param::validate(&hit_both, "test", true, Some(true), false).unwrap();
+        assert_eq!(
+            host_param(&hit_both, Some(true), false),
+            param("&mut dyn LevelRandomHost", "self")
+        );
         assert_eq!(
             super::host_param::validate(&hit_both, "test", true, Some(false), true).unwrap_err(),
             "test: this entry takes no host marker"
         );
         for (hook, mutable) in [
             (hit.clone(), Some(false)),
-            (
-                Hook {
-                    side: Side::Both,
-                    ..hit.clone()
-                },
-                Some(true),
-            ),
             (
                 Hook {
                     host: Some(HostAccess::Level),
