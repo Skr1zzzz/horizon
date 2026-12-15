@@ -56,6 +56,19 @@ pub(super) enum ThunderHit {
     Item,
 }
 
+/// A blast push added to a velocity, guarded against non-finite results:
+/// a push with any non-finite component, or a sum with any non-finite
+/// component (finite + finite overflowing to infinity included), is
+/// rejected whole and the existing velocity stands. `None` for a rejected
+/// push, so callers apply (and report) only a push that was accepted.
+pub(in crate::game) fn finite_velocity_add(current: Vec3, push: Vec3) -> Option<Vec3> {
+    if !push.is_finite() {
+        return None;
+    }
+    let summed = current.add_vector(push);
+    summed.is_finite().then_some(summed)
+}
+
 /// What a blast knows about itself, for the entities in its reach to answer.
 #[derive(Clone, Copy)]
 pub(super) struct Blast {
@@ -76,6 +89,9 @@ pub(super) trait Entity: EntityRules {
     fn id(&self) -> u32;
     fn position(&self) -> Vec3;
     fn position_mut(&mut self) -> &mut Vec3;
+    fn set_position(&mut self, position: Vec3) {
+        *self.position_mut() = position;
+    }
     /// Where it stood when the last tick began (`Entity.lastKnownPosition`'s
     /// reading): `position - previous_position` is `computeSpeed`.
     fn previous_position(&self) -> Vec3;
@@ -96,6 +112,10 @@ pub(super) trait Entity: EntityRules {
     fn selector_target(&self) -> Option<Target>;
     /// The entity type id a native mod's join hook names (`minecraft:oak_boat`).
     fn native_type(&self) -> Cow<'static, str>;
+    /// Whether this live entity is eligible to be serialized into its chunk's entity file.
+    fn saves_in_chunk(&self) -> bool {
+        !self.is_removed()
+    }
     /// Saves entity `index` of this kind into its chunk's entity list: the
     /// chunk and the NBT when it lies in `keys` and is saved with its chunk.
     /// Required, so a new kind states how it saves.
@@ -174,6 +194,14 @@ pub(super) trait Entity: EntityRules {
     fn pushed_by_explosion(&self) -> bool {
         true
     }
+    /// `ServerExplosion.hurtEntities`: the share of the push a `LivingEntity`
+    /// resists (`EXPLOSION_KNOCKBACK_RESISTANCE`); nothing for the rest.
+    fn explosion_knockback_resistance(
+        &self,
+        _cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        0.0
+    }
     /// The box the blast casts its rays at: `getSeenPercent`.
     fn explosion_box(&self) -> Aabb {
         self.bounds()
@@ -190,10 +218,17 @@ pub(super) trait Entity: EntityRules {
     fn ticks_after_projectiles(&self) -> bool {
         false
     }
+    /// Whether one that joined since the last spawn packets ticks in the late
+    /// ordered pass, after them (primed TNT and falling blocks; orbs do not).
+    fn waits_for_spawn_packet(&self) -> bool {
+        false
+    }
     /// `Entity.push` with the explosion's knockback.
     fn push_from_explosion(&mut self, push: Vec3) {
         let v = self.velocity_mut();
-        *v = Vec3::new(v.x + push.x, v.y + push.y, v.z + push.z);
+        if let Some(summed) = finite_velocity_add(*v, push) {
+            *v = summed;
+        }
     }
     /// `Entity.isSupportedBy`.
     fn is_supported_by(&self, _pos: BlockPos) -> bool {
@@ -270,6 +305,21 @@ pub(super) trait Entity: EntityRules {
     /// vanilla).
     fn portal_size(&self) -> Option<(f32, f32)> {
         None
+    }
+    /// The box a portal sweep follows at `position` (`Entity.getBoundingBox`).
+    /// The default is the box [`Self::portal_size`] describes; a kind whose
+    /// real box differs from its dimensions (an open shulker) overrides it.
+    fn portal_bounds(&self, position: Vec3) -> Option<Aabb> {
+        let (width, height) = self.portal_size()?;
+        let half = f64::from(width) / 2.0;
+        Some(Aabb::new(
+            Vec3::new(position.x - half, position.y, position.z - half),
+            Vec3::new(
+                position.x + half,
+                position.y + f64::from(height),
+                position.z + half,
+            ),
+        ))
     }
     /// Whether [`Self::portal_size`] is Some, without working the size out (a
     /// mob's depends on its age, scale and pose).
@@ -383,8 +433,10 @@ impl RenderEntityBounds for Mob {
         )
     }
 
-    fn render_glowing(&self, _game: &Game<'_>) -> bool {
-        self.is_currently_glowing()
+    /// `Minecraft.shouldEntityAppearGlowing`: a glowing mob, or a player a spectator
+    /// highlights, draws behind walls.
+    fn render_glowing(&self, game: &Game<'_>) -> bool {
+        self.is_currently_glowing() || game.spectator_highlights(&self.kind.id)
     }
 }
 
@@ -400,7 +452,7 @@ impl RenderEntityBounds for ArmorStand {
         // 0.5 x 1.975 collision box (especially raised arms and head banners).
         // This axis-aligned envelope contains every vanilla pose while staying
         // independent of the stand's yaw and partial-tick rotation.
-        let scale = if self.small { 0.5 } else { 1.0 };
+        let scale = if self.small { 0.5 } else { 1.0 } * f64::from(self.scale);
         let equipped = self.equipment.iter().any(Option::is_some);
         let horizontal = if equipped { 2.0 } else { 1.5 * scale };
         let lower = if equipped { -1.0 } else { -0.5 * scale };
@@ -524,6 +576,17 @@ impl RenderEntityBounds for Cushion {
     }
 }
 
+impl RenderEntityBounds for GeneralRow {
+    fn render_id(&self) -> u32 {
+        self.id
+    }
+
+    fn render_bounds(&self, alpha: f64) -> Aabb {
+        let at = self.previous.lerp(self.position, alpha);
+        self.render_cull_bounds(at)
+    }
+}
+
 /// Whether this projectile still lives its list's tick: an arrow's state was
 /// not removed. A thrown projectile leaves its list through the batch's own
 /// keep flags, not a field of its own.
@@ -567,12 +630,21 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> horizon_client::block_contact::InsideShape {
-        // `getEntityInsideCollisionShape` is the whole block for every block
-        // an item meets, as the item's own sweep always treated it.
-        horizon_client::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the item: the whole block but
+        // for powder snow falling fast, the filled cauldrons, tripwires and
+        // end portals.
+        match self.game.pack.assets.registry.state(state) {
+            Some(definition) => horizon_client::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.item.fall_distance,
+                at,
+            ),
+            None => horizon_client::block_contact::InsideShape::Full,
+        }
     }
     fn entity_inside(
         &mut self,
@@ -582,9 +654,28 @@ impl horizon_client::block_contact::InsideWalk for ItemInside<'_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) -> std::result::Result<(), ()> {
-        let id = self.item.id;
-        self.game
-            .fire_batch_inside(id as i32, "minecraft:item", state, at, precise, effects);
+        let item = &*self.item;
+        self.game.fire_batch_inside(
+            horizon_client::block_contact::Contact {
+                entity: item.id as i32,
+                kind: "minecraft:item",
+                state,
+                position: at,
+            },
+            precise,
+            effects,
+            || {
+                mod_api::SweptEntity::new(
+                    item.position,
+                    item.previous,
+                    item.velocity,
+                    false,
+                    false,
+                    item.fall_distance,
+                    false,
+                )
+            },
+        );
         Ok(())
     }
 }
@@ -621,10 +712,21 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
     }
     fn inside_shape(
         &mut self,
-        _state: horizon_world::registry::BlockStateId,
-        _at: horizon_core::position::BlockPos,
+        state: horizon_world::registry::BlockStateId,
+        at: horizon_core::position::BlockPos,
     ) -> horizon_client::block_contact::InsideShape {
-        horizon_client::block_contact::InsideShape::Full
+        // `getEntityInsideCollisionShape` for the projectile: the whole
+        // block but for powder snow falling fast, the filled cauldrons,
+        // tripwires and end portals.
+        match self.game.pack.assets.registry.state(state) {
+            Some(definition) => horizon_client::block_contact::entity_inside_shape(
+                &definition.name,
+                &definition.properties,
+                self.shot.fall_distance,
+                at,
+            ),
+            None => horizon_client::block_contact::InsideShape::Full,
+        }
     }
     fn entity_inside(
         &mut self,
@@ -634,9 +736,28 @@ impl horizon_client::block_contact::InsideWalk for ProjectileInside<'_, '_> {
         precise: bool,
         effects: &mut mod_api::InsideEffects,
     ) -> std::result::Result<(), ()> {
-        let (id, kind) = (self.shot.id, self.shot.entity_type());
-        self.game
-            .fire_batch_inside(id as i32, kind, state, at, precise, effects);
+        let shot = &*self.shot;
+        self.game.fire_batch_inside(
+            horizon_client::block_contact::Contact {
+                entity: shot.id as i32,
+                kind: shot.entity_type(),
+                state,
+                position: at,
+            },
+            precise,
+            effects,
+            || {
+                mod_api::SweptEntity::new(
+                    shot.position,
+                    shot.previous,
+                    shot.velocity,
+                    false,
+                    false,
+                    shot.fall_distance,
+                    false,
+                )
+            },
+        );
         Ok(())
     }
 }
@@ -650,12 +771,14 @@ mod render_bounds_tests {
         stand.show_arms = true;
         stand.pose[2] = [180.0, 0.0, 45.0];
         stand.equipment[0] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:iron_sword".into(),
             count: 1,
             damage: 0,
             extra: None,
         });
         stand.equipment[5] = Some(horizon_client::items::ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: "minecraft:banner".into(),
             count: 1,
             damage: 0,
@@ -701,6 +824,7 @@ mod render_bounds_tests {
             random: horizon_core::random::EntityRandom::own(
                 horizon_core::random::LegacyRandom::new(0),
             ),
+            size_answer: None,
         };
         let bounds = frame.render_bounds(1.0);
         assert!(bounds.min_position().x <= -0.71875);
@@ -892,19 +1016,17 @@ impl Game<'_> {
     /// discipline).
     pub(in crate::game) fn fire_batch_inside(
         &mut self,
-        entity: i32,
-        kind: &'static str,
-        state: horizon_world::registry::BlockStateId,
-        at: horizon_core::position::BlockPos,
+        contact: horizon_client::block_contact::Contact<'_>,
         precise: bool,
         effects: &mut mod_api::InsideEffects,
+        swept: impl FnOnce() -> mod_api::SweptEntity,
     ) {
         let Some(dimension) = horizon_client::block_contact::current_level() else {
             return;
         };
         if !horizon_client::block_contact::HOOKS
             .get()
-            .is_some_and(|hooks| (hooks.inside_listens)(state))
+            .is_some_and(|hooks| (hooks.inside_listens)(contact.state))
         {
             return;
         }
@@ -923,18 +1045,16 @@ impl Game<'_> {
             (hooks.inside_fire)(
                 &mut level,
                 dimension,
-                entity,
-                kind,
-                state,
-                at,
+                contact,
                 precise,
+                &swept(),
                 &mut staged,
                 &mut writes,
             );
         }
         lent.give_back(&mut self.world);
         effects.absorb_step(staged);
-        horizon_client::block_contact::inside_written(state, at, writes);
+        horizon_client::block_contact::inside_written(contact.state, contact.position, writes);
     }
 
     pub(super) fn tick_item_with_block_contacts(
@@ -944,7 +1064,7 @@ impl Game<'_> {
         entity_boxes: &[Aabb],
         client: bool,
         splash: &mut impl FnMut(horizon_client::entities::ItemSplash),
-    ) -> (bool, bool, super::ahead::Landed) {
+    ) -> (bool, bool, super::ahead::Landed, Option<Vec3>) {
         let no_physics = escape_speed.is_some();
         let (step, landed) = self
             .item_tables()
@@ -984,13 +1104,13 @@ impl Game<'_> {
                 }
             }
             if discarded || item.stack.count == 0 {
-                return (false, true, landed);
+                return (false, true, landed, step.original_movement());
             }
         }
         let alive = self
             .item_tables()
             .settle_item(item, no_physics, step, splash);
-        (alive, false, landed)
+        (alive, false, landed, step.original_movement())
     }
 }
 
@@ -1282,6 +1402,26 @@ pub(super) use with_entity;
 mod list_borrows;
 pub(super) use list_borrows::entity_lists_of;
 pub(crate) use list_borrows::{borrow_level_list, borrow_lists};
+/// Borrow the acting player's live body (disjoint from `mobs`, `dragon`, and `world`).
+macro_rules! acting_player_body_of {
+    ($game:ident) => {
+        $game.player.as_ref().map(|p| {
+            horizon_client::health::LivingBody::Player(horizon_client::health::PlayerBody {
+                entity_id: p.entity_id,
+                uuid: $game.lan_acting_uuid,
+                health: p.health.health(),
+                absorption: p.health.absorption(),
+                attributes: Some(&p.attributes),
+                effects: Some(&$game.potions.effects),
+                main_hand: $game.inventory.get($game.selected).and_then(|s| s.as_ref()),
+                off_hand: $game.offhand.as_ref(),
+                attachments: Some(&$game.player_state.attachments),
+            })
+        })
+    };
+}
+pub(super) use acting_player_body_of;
+
 /// The level `$game` ticks, lent to a hit's damage hooks with its block registry and merged
 /// tag tables, so a mob or the player beside them can take the hit. With `$attack` (an
 /// [`Attack`](horizon_client::health::Attack) the site took first), the level of that attack.
@@ -1295,6 +1435,9 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .with_attributes(&$game.motion.attributes)
+        .with_epoch($game.native_lifecycle.epoch())
+        .with_entity_attachments(&$game.entity_attachments)
         .attacked_by($game.combat.attack())
     };
     ($game:ident, $attack:expr) => {
@@ -1305,6 +1448,9 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .with_attributes(&$game.motion.attributes)
+        .with_epoch($game.native_lifecycle.epoch())
+        .with_entity_attachments(&$game.entity_attachments)
         .attacked_by($attack)
     };
     ($game:ident) => {
@@ -1315,6 +1461,9 @@ macro_rules! damage_level_of {
             Some(&$game.pack.block_registries),
             &$game.damage_hooks,
         )
+        .with_attributes(&$game.motion.attributes)
+        .with_epoch($game.native_lifecycle.epoch())
+        .with_entity_attachments(&$game.entity_attachments)
     };
 }
 pub(super) use damage_level_of;
@@ -1446,6 +1595,44 @@ fn loads_as_tnt(kind: &str) -> bool {
     kind == "minecraft:tnt"
 }
 
+/// One live entity snapshot used for save conservation and terminal unheld-chunk inclusion.
+pub(super) struct SaveEntityEntry {
+    pub id: u32,
+    pub kind: Cow<'static, str>,
+    pub pos: [f64; 3],
+    pub chunk: (i32, i32),
+    pub saveable: bool,
+}
+
+/// Exact reconciliation of live entities in this game against the entity ids written by a save.
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct EntitySaveAudit {
+    /// Saveable entities this game was responsible for writing in this save.
+    pub expected: usize,
+    /// How many of `expected` were actually encoded into the save batch.
+    pub written: usize,
+    /// Saveable entities this game was responsible for that were NOT written (total or partial).
+    pub missing: usize,
+    /// Entities still in `crossing.held` for this dimension.
+    pub held_parcels: usize,
+    /// Entities still in `crossing.waiting` for this dimension.
+    pub waiting_parcels: usize,
+    /// Saveable entities whose chunk is not held in `world.chunks` (and not lent).
+    pub unheld_chunk: usize,
+    /// Saveable entities standing in chunks owned by another resident region.
+    pub lent_chunk: usize,
+    /// Live entities whose kind or flags are intentionally not saved to chunk files.
+    pub non_saveable: usize,
+    /// Bounded diagnostic sample (up to 8 entries) with reason, kind, id, position, and chunk.
+    pub sample: Vec<String>,
+}
+
+impl EntitySaveAudit {
+    pub(super) fn has_loss(&self, terminal: bool) -> bool {
+        self.missing > 0 || (terminal && (self.held_parcels > 0 || self.waiting_parcels > 0))
+    }
+}
+
 impl Game<'_> {
     /// The type ids the mob kind loads.
     fn loads_as_mob(&self, kind: &str) -> bool {
@@ -1535,6 +1722,277 @@ impl Game<'_> {
         });
         alive
     }
+    /// Bounded diagnostics for a region with live entities but no entity records.
+    #[allow(dead_code)]
+    pub(super) fn empty_entity_save_details(&self) -> Vec<String> {
+        let mut details = Vec::new();
+        for_each_entity!(entity_lists_of!(self), entity => {
+            if !entity.is_removed() && details.len() < 8 {
+                let pos = entity.position();
+                let key = ((pos.x.floor() as i32) >> 4, (pos.z.floor() as i32) >> 4);
+                let kind = std::any::type_name_of_val(entity).rsplit("::").next().unwrap_or("?");
+                let held = self.world.chunks.contains_key(&key);
+                let lent = self.streaming.lent.as_ref().is_some_and(|set| set.contains(&key));
+                details.push(format!("{kind} #{} held={held} lent={lent}", entity.id()));
+            }
+        });
+        details
+    }
+
+    /// Live entity entry for save conservation and terminal limbo-chunk inclusion (B2/B3).
+    pub(super) fn collect_save_entity_inventory(&self) -> Vec<SaveEntityEntry> {
+        let mut out = Vec::new();
+        let chunk_of_pos = |x: f64, z: f64| ((x.floor() as i32) >> 4, (z.floor() as i32) >> 4);
+        let is_unsaved = |id: u32| self.persist.unsaved.contains(&id);
+
+        for_each_entity!(entity_lists_of!(self), entity => {
+            let id = entity.id();
+            let pos = entity.position();
+            let kind = entity.native_type();
+            let saveable = entity.saves_in_chunk()
+                && !is_unsaved(id)
+                && crate::game::spawner::entity_type_saves(&kind);
+            out.push(SaveEntityEntry {
+                id,
+                kind,
+                pos: [pos.x, pos.y, pos.z],
+                chunk: chunk_of_pos(pos.x, pos.z),
+                saveable,
+            });
+        });
+
+        // Off-walk entity lists (all lists encoded outside `entity_lists!` plus non-saveable kinds).
+        if let Some(d) = self.dragon.as_ref() {
+            out.push(SaveEntityEntry {
+                id: d.id,
+                kind: Cow::Borrowed("minecraft:ender_dragon"),
+                pos: [d.position.x, d.position.y, d.position.z],
+                chunk: chunk_of_pos(d.position.x, d.position.z),
+                saveable: !is_unsaved(d.id),
+            });
+        }
+        for c in &self.crystals {
+            out.push(SaveEntityEntry {
+                id: c.id,
+                kind: Cow::Borrowed("minecraft:end_crystal"),
+                pos: [c.position.x, c.position.y, c.position.z],
+                chunk: chunk_of_pos(c.position.x, c.position.z),
+                saveable: !is_unsaved(c.id),
+            });
+        }
+        for s in &self.ominous_spawners {
+            out.push(SaveEntityEntry {
+                id: s.id,
+                kind: Cow::Borrowed("minecraft:ominous_item_spawner"),
+                pos: s.position,
+                chunk: chunk_of_pos(s.position[0], s.position[2]),
+                saveable: !is_unsaved(s.id),
+            });
+        }
+        for f in &self.item_frames {
+            let (lo, hi) = f.bounds();
+            let pos = [
+                (lo[0] + hi[0]) / 2.0,
+                (lo[1] + hi[1]) / 2.0,
+                (lo[2] + hi[2]) / 2.0,
+            ];
+            out.push(SaveEntityEntry {
+                id: f.id,
+                kind: Cow::Borrowed(if f.glow {
+                    "minecraft:glow_item_frame"
+                } else {
+                    "minecraft:item_frame"
+                }),
+                pos,
+                chunk: chunk_of_pos(pos[0], pos[2]),
+                saveable: !is_unsaved(f.id),
+            });
+        }
+        for c in &self.cushions {
+            out.push(SaveEntityEntry {
+                id: c.id,
+                kind: Cow::Borrowed("cushion"),
+                pos: [c.position.x, c.position.y, c.position.z],
+                chunk: chunk_of_pos(c.position.x, c.position.z),
+                saveable: !is_unsaved(c.id),
+            });
+        }
+        for p in &self.paintings {
+            let (lo, hi) = p.bounds();
+            let pos = [
+                (lo[0] + hi[0]) / 2.0,
+                (lo[1] + hi[1]) / 2.0,
+                (lo[2] + hi[2]) / 2.0,
+            ];
+            out.push(SaveEntityEntry {
+                id: p.id,
+                kind: Cow::Borrowed("minecraft:painting"),
+                pos,
+                chunk: chunk_of_pos(pos[0], pos[2]),
+                saveable: !is_unsaved(p.id),
+            });
+        }
+        for f in &self.fangs.list {
+            out.push(SaveEntityEntry {
+                id: f.id,
+                kind: Cow::Borrowed("minecraft:evoker_fangs"),
+                pos: f.pos,
+                chunk: chunk_of_pos(f.pos[0], f.pos[2]),
+                saveable: !is_unsaved(f.id),
+            });
+        }
+        for c in &self.breath_clouds {
+            out.push(SaveEntityEntry {
+                id: c.id,
+                kind: Cow::Borrowed("minecraft:area_effect_cloud"),
+                pos: c.at,
+                chunk: chunk_of_pos(c.at[0], c.at[2]),
+                saveable: c.potion.is_some() && !is_unsaved(c.id),
+            });
+        }
+        for o in &self.others {
+            let saveable = o.kind.as_str() != "minecraft:leash_knot"
+                && crate::game::spawner::entity_type_saves(&o.kind)
+                && !is_unsaved(o.id);
+            out.push(SaveEntityEntry {
+                id: o.id,
+                kind: Cow::Owned(o.kind.clone()),
+                pos: [o.position.x, o.position.y, o.position.z],
+                chunk: chunk_of_pos(o.position.x, o.position.z),
+                saveable,
+            });
+        }
+        for k in &self.resident_entities.knots {
+            let pos = [
+                f64::from(k.fence[0]) + 0.5,
+                f64::from(k.fence[1]) + 0.5,
+                f64::from(k.fence[2]) + 0.5,
+            ];
+            out.push(SaveEntityEntry {
+                id: k.id,
+                kind: Cow::Borrowed("minecraft:leash_knot"),
+                pos,
+                chunk: chunk_of_pos(pos[0], pos[2]),
+                saveable: false,
+            });
+        }
+        for (hook, _) in self.fishing_hooks_here() {
+            out.push(SaveEntityEntry {
+                id: hook.id,
+                kind: Cow::Borrowed("minecraft:fishing_bobber"),
+                pos: [hook.position.x, hook.position.y, hook.position.z],
+                chunk: chunk_of_pos(hook.position.x, hook.position.z),
+                saveable: false,
+            });
+        }
+
+        // Riders save inside their root vehicle's chunk (or not at all if the root is retained
+        // off-level or marked unsaved).
+        let pos_by_id: horizon_client::fast_hash::FxHashMap<u32, [f64; 3]> =
+            out.iter().map(|e| (e.id, e.pos)).collect();
+        for entry in &mut out {
+            if !entry.saveable {
+                continue;
+            }
+            let mut root = entry.id;
+            let mut steps = 0;
+            while steps < 16 {
+                let Some(parent) = self.save_vehicle_of(root) else {
+                    break;
+                };
+                if parent == root {
+                    break;
+                }
+                root = parent;
+                steps += 1;
+            }
+            if root != entry.id {
+                if self.persist.unsaved.contains(&root)
+                    || self.persist.off_level.contains_key(&root)
+                {
+                    entry.saveable = false;
+                } else if let Some(&rp) = pos_by_id.get(&root) {
+                    entry.chunk = chunk_of_pos(rp[0], rp[2]);
+                }
+            }
+        }
+        out
+    }
+
+    /// How many live entities this game alone is responsible for writing in a save (`terminal`:
+    /// includes owned-but-unheld limbo chunks). Never counts lent chunks or resident regions.
+    #[cfg(test)]
+    pub(super) fn expected_saveable_entity_count(&self, terminal: bool) -> usize {
+        self.collect_save_entity_inventory()
+            .into_iter()
+            .filter(|e| {
+                e.saveable
+                    && !self.chunk_owned_by_other_region(e.chunk)
+                    && (terminal || self.world.chunks.contains_key(&e.chunk))
+            })
+            .count()
+    }
+
+    /// Reconciles the live entity inventory against the exact set of entity ids written to disk,
+    /// detecting both total and partial losses and labelling every unexplained or notable gap.
+    pub(super) fn reconcile_entity_save(
+        &self,
+        inventory: &[SaveEntityEntry],
+        held_keys: &HashSet<(i32, i32)>,
+        written_ids: &horizon_client::fast_hash::FxHashMap<u32, (i32, i32)>,
+        terminal: bool,
+    ) -> EntitySaveAudit {
+        const SAMPLE_LIMIT: usize = 8;
+        let mut audit = EntitySaveAudit {
+            held_parcels: self.regions.crossing.held_entities_in_dim(self.dim),
+            waiting_parcels: self.regions.crossing.waiting_entities_in_dim(self.dim),
+            ..EntitySaveAudit::default()
+        };
+        let mut push_sample = |label: &str, e: &SaveEntityEntry| {
+            if audit.sample.len() < SAMPLE_LIMIT {
+                audit.sample.push(format!(
+                    "{label}:{} #{} at ({:.1},{:.1},{:.1}) chunk=({},{})",
+                    e.kind, e.id, e.pos[0], e.pos[1], e.pos[2], e.chunk.0, e.chunk.1
+                ));
+            }
+        };
+        for e in inventory {
+            if !e.saveable {
+                audit.non_saveable += 1;
+                continue;
+            }
+            if self.chunk_owned_by_other_region(e.chunk) {
+                audit.lent_chunk += 1;
+                continue;
+            }
+            let held = held_keys.contains(&e.chunk);
+            if !held {
+                audit.unheld_chunk += 1;
+                if !terminal {
+                    continue;
+                }
+            }
+            audit.expected += 1;
+            if written_ids.contains_key(&e.id) {
+                audit.written += 1;
+            } else {
+                audit.missing += 1;
+                let reason = if held {
+                    "missing-from-held-chunk"
+                } else {
+                    "unheld-chunk"
+                };
+                push_sample(reason, e);
+            }
+        }
+        if terminal && (audit.held_parcels > 0 || audit.waiting_parcels > 0) {
+            self.regions
+                .crossing
+                .parcel_samples_in_dim(self.dim, &mut audit.sample, SAMPLE_LIMIT);
+        }
+        audit
+    }
+
     /// Saves every entity of every kind that lies in `keys` into `out`, by chunk.
     pub(super) fn save_every_entity(
         &mut self,
@@ -1616,6 +2074,9 @@ impl Entity for Mob {
     fn portal_size(&self) -> Option<(f32, f32)> {
         Some((self.width(), self.height()))
     }
+    fn portal_bounds(&self, position: Vec3) -> Option<Aabb> {
+        Some(self.bounds_at(position))
+    }
     fn sweeps_portals(&self) -> bool {
         true
     }
@@ -1626,7 +2087,7 @@ impl Entity for Mob {
     /// section enumeration immediately, before the entity list is swept; and
     /// `EntitySelectorParser`'s `Entity::isAlive` drops a dying mob at once.
     fn selector_target(&self) -> Option<Target> {
-        (!self.removed && self.alive()).then_some(Target::Mob(self.id))
+        (!self.removed).then_some(Target::Mob(self.id))
     }
     fn bounds(&self) -> Aabb {
         Mob::bounds(self)
@@ -1634,6 +2095,8 @@ impl Entity for Mob {
     fn on_ground(&self) -> bool {
         self.on_ground
     }
+    /// The type's default: the piston push reads [`Mob::max_up_step`], with
+    /// the mob's attribute map.
     fn get_step_height(&self) -> f32 {
         self.kind.step_height as f32
     }
@@ -1657,6 +2120,12 @@ impl Entity for Mob {
             || (self.species() == Species::Warden
                 && horizon_client::mobs::warden::digging_or_emerging(self))
     }
+    fn explosion_knockback_resistance(
+        &self,
+        cx: &super::living_attributes::AttributeReads<'_>,
+    ) -> f64 {
+        super::living_attributes::explosion_knockback_resistance(cx, self)
+    }
     /// `getEyeHeight` of the mob as it stands: a baby's, a slime's or a
     /// phantom's own scaled eye height, not the adult kind's. The blast's box
     /// is its real `bounds`, so it needs no override.
@@ -1665,12 +2134,10 @@ impl Entity for Mob {
     }
     /// `Entity.push` sets `needsSync`.
     fn push_from_explosion(&mut self, push: Vec3) {
-        self.velocity = Vec3::new(
-            self.velocity.x + push.x,
-            self.velocity.y + push.y,
-            self.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+        if let Some(summed) = finite_velocity_add(self.velocity, push) {
+            self.velocity = summed;
+            self.needs_sync = true;
+        }
     }
     fn is_supported_by(&self, pos: BlockPos) -> bool {
         self.supporting == Some([pos.x, pos.y, pos.z])
@@ -1693,6 +2160,10 @@ impl Entity for Mob {
 }
 
 impl Entity for ItemEntity {
+    fn set_position(&mut self, position: Vec3) {
+        ItemEntity::set_position(self, position);
+    }
+
     fn reset_fall_distance(&mut self) {
         self.fall_distance = 0.0;
     }
@@ -1700,8 +2171,7 @@ impl Entity for ItemEntity {
         if gate.skipped() {
             return;
         }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
+        ItemEntity::set_position(self, self.position.add_vector(movement));
     }
 
     fn set_on_ground(&mut self, on_ground: bool) {
@@ -1752,7 +2222,8 @@ impl Entity for ItemEntity {
     }
     stored_motion!();
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((0.25, 0.25))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Item(self.id))
@@ -1764,7 +2235,7 @@ impl Entity for ItemEntity {
         blast.items_ignore
     }
     fn explosion_eye_height(&self) -> f64 {
-        0.2125
+        ItemEntity::EYE_HEIGHT
     }
     fn bounds(&self) -> Aabb {
         ItemEntity::bounds(self)
@@ -1781,6 +2252,10 @@ impl Entity for ItemEntity {
 }
 
 impl Entity for ExperienceOrb {
+    fn set_position(&mut self, position: Vec3) {
+        ExperienceOrb::set_position(self, position);
+    }
+
     fn reset_fall_distance(&mut self) {
         // An orb keeps no fall distance here.
     }
@@ -1788,8 +2263,7 @@ impl Entity for ExperienceOrb {
         if gate.skipped() {
             return;
         }
-        let position = self.position_mut();
-        *position = position.add_vector(movement);
+        self.set_position(self.position.add_vector(movement));
     }
 
     fn set_on_ground(&mut self, on_ground: bool) {
@@ -1833,7 +2307,8 @@ impl Entity for ExperienceOrb {
     }
     stored_motion!();
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((0.5, 0.5))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Orb(self.id))
@@ -1885,7 +2360,9 @@ impl Entity for Boat {
         let yaw = if yaw.is_finite() { yaw } else { previous[0] };
         let pitch = if pitch.is_nan() { previous[1] } else { pitch };
         self.yaw = yaw;
+        self.previous_yaw = yaw;
         self.pitch = pitch.clamp(-90.0, 90.0);
+        self.previous_pitch = self.pitch;
     }
     fn native_type(&self) -> Cow<'static, str> {
         self.entity_type().into()
@@ -1923,12 +2400,13 @@ impl Entity for Boat {
     fn is_vehicle(&self) -> bool {
         true
     }
-    /// `Boat.getEyeY`: the top of the 0.5625 box.
+    /// `Boat.getEyeY`: the top of the 0.5625 box, or the `entity_size` answer's eye height.
     fn fluid_eye_y(&self) -> f64 {
-        self.position.y + super::boats::HEIGHT
+        self.position.y + self.eye_height()
     }
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((super::boats::WIDTH as f32, super::boats::HEIGHT as f32))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.vehicle_can_use_portal(self.id)
@@ -2019,10 +2497,8 @@ impl Entity for Minecart {
         true
     }
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((
-            super::minecarts::WIDTH as f32,
-            super::minecarts::HEIGHT as f32,
-        ))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.vehicle_can_use_portal(self.id)
@@ -2084,6 +2560,7 @@ impl Entity for ArmorStand {
         self.yaw = yaw;
         self.previous_yaw = yaw;
         self.pitch = pitch.clamp(-90.0, 90.0);
+        self.previous_pitch = self.pitch;
     }
     fn fluid_eye_y(&self) -> f64 {
         ArmorStand::fluid_eye_y(self)
@@ -2235,6 +2712,9 @@ impl Entity for PrimedTnt {
     fn ticks_after_projectiles(&self) -> bool {
         true
     }
+    fn waits_for_spawn_packet(&self) -> bool {
+        true
+    }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:tnt".into()
     }
@@ -2267,7 +2747,8 @@ impl Entity for PrimedTnt {
     }
     /// `PrimedTnt` is 0.98 across.
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((0.98, 0.98))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn can_use_portal(&self, game: &Game<'_>) -> bool {
         game.tnt_can_use_portal(self.id)
@@ -2329,6 +2810,9 @@ impl Entity for FallingBlock {
     fn ticks_after_projectiles(&self) -> bool {
         true
     }
+    fn waits_for_spawn_packet(&self) -> bool {
+        true
+    }
     fn native_type(&self) -> Cow<'static, str> {
         "minecraft:falling_block".into()
     }
@@ -2365,12 +2849,13 @@ impl Entity for FallingBlock {
         Some(Target::Falling(self.id))
     }
     fn bounds(&self) -> Aabb {
-        horizon_client::falling_block::bounds(self.position)
+        FallingBlock::bounds(self)
     }
 }
 
 impl Entity for Projectile {
     fn reset_fall_distance(&mut self) {
+        self.fall_distance = 0.0;
         if let Some(arrow) = self.arrow.as_deref_mut() {
             arrow.fall_distance = 0.0;
         }
@@ -2406,6 +2891,9 @@ impl Entity for Projectile {
     }
     fn native_type(&self) -> Cow<'static, str> {
         self.entity_type().into()
+    }
+    fn saves_in_chunk(&self) -> bool {
+        !self.is_removed() && horizon_client::entity_nbt::saved_with_chunk(self)
     }
     fn save_nbt(
         game: &mut Game<'_>,
@@ -2507,15 +2995,13 @@ impl Entity for Projectile {
         !self.stuck && !self.kind.ignores_blast()
     }
     fn explosion_eye_height(&self) -> f64 {
-        self.kind.eye_height()
+        self.eye_height()
     }
     fn push_from_explosion(&mut self, push: Vec3) {
-        self.velocity = Vec3::new(
-            self.velocity.x + push.x,
-            self.velocity.y + push.y,
-            self.velocity.z + push.z,
-        );
-        self.needs_sync = true;
+        if let Some(summed) = finite_velocity_add(self.velocity, push) {
+            self.velocity = summed;
+            self.needs_sync = true;
+        }
     }
     fn bounds(&self) -> Aabb {
         Projectile::bounds(self)
@@ -2611,7 +3097,10 @@ impl Entity for Rocket {
     stored_motion!();
     /// A rocket that carries its owner stays.
     fn portal_size(&self) -> Option<(f32, f32)> {
-        (self.attached_to.is_none() && !self.attached).then_some((0.25, 0.25))
+        (self.attached_to.is_none() && !self.attached).then(|| {
+            let [w, h, _] = self.dims();
+            (w, h)
+        })
     }
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
@@ -2619,9 +3108,10 @@ impl Entity for Rocket {
     fn selector_target(&self) -> Option<Target> {
         Some(Target::Rocket(self.id))
     }
-    /// 0.25 wide, so 0.2125 to the eyes.
+    /// 0.25 tall with no declared eye height, so the default
+    /// `height * 0.85F` (in `f32`), widened to `f64` here.
     fn explosion_eye_height(&self) -> f64 {
-        0.2125
+        f64::from(0.25f32 * 0.85f32)
     }
     fn bounds(&self) -> Aabb {
         Rocket::bounds(self)
@@ -2692,7 +3182,8 @@ impl Entity for ThrownTrident {
     }
     stored_motion!();
     fn portal_size(&self) -> Option<(f32, f32)> {
-        Some((0.5, 0.5))
+        let [w, h, _] = self.dims();
+        Some((w, h))
     }
     fn portal_from(&self) -> Option<Vec3> {
         Some(self.previous)
@@ -2707,16 +3198,12 @@ impl Entity for ThrownTrident {
     fn pushed_by_explosion(&self) -> bool {
         !self.in_ground
     }
-    /// `EntityType.TRIDENT`: eyes at 0.13.
+    /// `EntityType.TRIDENT`: eyes at 0.13, or the `entity_size` answer's eye height.
     fn explosion_eye_height(&self) -> f64 {
-        f64::from(0.13_f32)
+        self.eye_height()
     }
     fn bounds(&self) -> Aabb {
-        let p = self.position;
-        Aabb::new(
-            Vec3::new(p.x - 0.25, p.y, p.z - 0.25),
-            Vec3::new(p.x + 0.25, p.y + 0.5, p.z + 0.25),
-        )
+        ThrownTrident::bounds(self)
     }
     /// `AbstractArrow.noPhysics`, set once a loyal trident turns back. Its own
     /// field is the write's store, so `stored` is None for a trident.
@@ -2755,6 +3242,35 @@ impl EntityRules for FallingBlock {
 }
 
 #[cfg(test)]
+mod dropped_item_eye_height_tests {
+    use super::Entity as _;
+    use horizon_client::entities::ItemEntity;
+    use horizon_client::items::ItemStack;
+    use horizon_core::geometry::Vec3;
+
+    /// `ServerExplosion` aims knockback `getEyeHeight` above the feet; for a
+    /// dropped item that is vanilla's `float` `0.2125F` widened to `f64`,
+    /// which differs bit-for-bit from the `f64` literal `0.2125`.
+    #[test]
+    fn a_dropped_item_explosion_eye_height_is_the_widened_float() {
+        let item = ItemEntity::new(
+            1,
+            ItemStack::new("minecraft:stone", 1),
+            Vec3::new(0.5, 64.0, 0.5),
+            Vec3::ZERO,
+            0.0,
+        );
+        let widened = f64::from(0.2125f32);
+        assert_eq!(item.explosion_eye_height().to_bits(), widened.to_bits());
+        assert_eq!(
+            item.explosion_eye_height().to_bits(),
+            ItemEntity::EYE_HEIGHT.to_bits()
+        );
+        assert_ne!(item.explosion_eye_height().to_bits(), 0.2125f64.to_bits());
+    }
+}
+
+#[cfg(test)]
 mod no_gravity_stand_tests {
     use super::Entity as _;
     use horizon_client::entities::ArmorStand;
@@ -2772,6 +3288,83 @@ mod no_gravity_stand_tests {
         stand.marker = true;
         assert!(!stand.sweeps_blocks_inside());
         assert!(!stand.triggers_blocks());
+    }
+}
+
+#[cfg(test)]
+mod portal_bounds_tests {
+    use super::Entity as _;
+    use crate::mobs::{Anim, Brain, Flags, Mob, MobType, Part, Species, shulker::PEEK};
+    use horizon_core::geometry::Vec3;
+    use std::sync::Arc;
+
+    /// A shulker's type, without the resource tables a `Game` fixture needs.
+    fn shulker_kind() -> Arc<MobType> {
+        Arc::new(MobType {
+            shadow: None,
+            id: "minecraft:shulker".into(),
+            species: Species::Shulker,
+            width: 1.0,
+            height: 1.0,
+            eye_height: 0.5,
+            category: "creature".into(),
+            max_health: 30.0,
+            speed: 0.0,
+            flying_speed: 0.0,
+            attack_damage: 0.0,
+            attack_knockback: 0.0,
+            follow_range: 16.0,
+            step_height: 0.5,
+            armor: 0.0,
+            armor_toughness: 0.0,
+            knockback_resistance: 0.0,
+            jump_strength: 0.42,
+            attributes: Arc::default(),
+            item_stack_limits: Default::default(),
+            attribute_bounds: Default::default(),
+            gravity: 0.08,
+            safe_fall_distance: 3.0,
+            fall_damage_multiplier: 1.0,
+            water_efficiency: 0.0,
+            water_slowdown: 0.8,
+            air_speed: 0.02,
+            baby_scale: 0.5,
+            head_rot_speed: 10.0,
+            max_head_x_rot: 40.0,
+            max_head_y_rot: 180.0,
+            ambient_interval: 120,
+            flags: Flags::default(),
+            model: Arc::new(Part {
+                name: "root".into(),
+                pose: [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0],
+                polygons: Vec::new(),
+                children: Vec::new(),
+            }),
+            layers: Default::default(),
+            texture: String::new(),
+            brain: Brain::Passive,
+            anim: Anim::Rabbit,
+            sounds: [""; 3],
+            sound_overrides: Default::default(),
+            food: Arc::default(),
+            tempt: Arc::default(),
+            passenger_attachments: Vec::new(),
+        })
+    }
+
+    /// F3+B and the portal sweep follow `Entity.getBoundingBox`: an open
+    /// shulker's lid box, not the fixed 1x1x1 its width and height describe.
+    #[test]
+    fn an_open_lid_is_in_the_debug_and_portal_box() {
+        for face in 0..6u8 {
+            let mut m = Mob::new(1, shulker_kind(), Vec3::new(0.5, 4.0, 0.5), 0.0);
+            m.extra.variant3 = face;
+            m.anim.v[PEEK] = 1.0;
+            let bounds = m.bounds();
+            let portal = m.portal_bounds(m.position).unwrap();
+            assert_eq!(portal.min_position(), bounds.min_position(), "face {face}");
+            assert_eq!(portal.max_position(), bounds.max_position(), "face {face}");
+        }
     }
 }
 
@@ -2989,6 +3582,7 @@ mod set_rotation_tests {
             attachment_lifetime: Default::default(),
             fall_distance: 0.0,
             join: Default::default(),
+            section_order: 0,
             no_gravity: false,
             id: 0,
             position: horizon_core::geometry::Vec3::ZERO,
@@ -3004,6 +3598,7 @@ mod set_rotation_tests {
             rotation: [0.0, 0.0],
             following: None,
             fire_ticks: 0,
+            size_answer: None,
         };
         orb.set_rotation([90.0, 10.0]);
         assert_eq!(orb.rotation(), [90.0, 10.0]);

@@ -136,7 +136,7 @@ pub(super) fn layout(w: f32, h: f32, lines: usize) -> Layout {
 }
 
 /// The wrapped lines of the title (`accessibility.onboarding.screen.title`).
-fn title_lines(atlas: &HudAtlas) -> Vec<String> {
+pub(super) fn title_lines(atlas: &HudAtlas) -> Vec<String> {
     let title = lang::get_or(
         "accessibility.onboarding.screen.title",
         "Welcome to Minecraft!\n\nWould you like to enable the Narrator or visit the Accessibility Settings?",
@@ -190,8 +190,10 @@ impl Title {
                 y,
                 w: 150.0,
                 label,
+                label_key: None,
                 enabled,
                 id,
+                agent_id: None,
                 icon: None,
                 trailing: icon,
                 action: None,

@@ -266,8 +266,20 @@ fn the_chat_delay_slider_steps_in_tenths() {
     assert_eq!(s.file.double("chatDelay"), 0.0);
     set_slider(Opt::ChatDelay, &mut s, 0.5);
     assert!((s.file.double("chatDelay") - 3.0).abs() < 1e-9);
+    // The typed field gameplay reads moves too, and the value survives a save:
+    // `to_file` used to overwrite the slider's value with the stale typed one.
+    assert!((s.chat_delay - 3.0).abs() < 1e-9);
+    assert!((Settings::parse(&s.serialize()).chat_delay - 3.0).abs() < 1e-9);
     set_slider(Opt::ChatDelay, &mut s, 1.0);
     assert!((s.file.double("chatDelay") - 6.0).abs() < 1e-9);
+    assert!((s.chat_delay - 6.0).abs() < 1e-9);
+    assert!((Settings::parse(&s.serialize()).chat_delay - 6.0).abs() < 1e-9);
+    // A fractional step: slider 0.15 is step 9, and 9/10 must not be computed
+    // in f32 (0.8999…, truncated to 0.8 by the file validator).
+    set_slider(Opt::ChatDelay, &mut s, 0.15);
+    assert!((s.chat_delay - 0.9).abs() < 1e-9, "typed {}", s.chat_delay);
+    assert!((s.file.double("chatDelay") - 0.9).abs() < 1e-9);
+    assert!((Settings::parse(&s.serialize()).chat_delay - 0.9).abs() < 1e-9);
 }
 
 /// `Options.chatDelay`'s message: None at zero, else the delay to one decimal.
@@ -367,6 +379,16 @@ fn a_tracing_pack_says_why_it_draws_without_ray_tracing() {
         let tag = matches!(rays, Restart).then(|| "Restart needed".to_owned());
         assert_eq!(noted.4, tag);
     }
+    // Off by the player's Ray Tracing setting: its note where no HORIZON_RAY_TRACING overrides
+    // it (`shader_ui`'s `off_note` covers both cases without the environment).
+    s.horizon.ray_tracing = crate::graphics::RayTracingMode::Off;
+    if std::env::var_os("HORIZON_RAY_TRACING").is_none() {
+        let setting_off = lang::get("Ray tracing is off: the Ray Tracing setting is Off.");
+        let noted = shown(&s, Some(Off), 0);
+        assert_eq!(noted.1.as_deref(), Some(setting_off.as_str()));
+        assert_eq!(noted.3.as_deref(), Some(setting_off.as_str()));
+    }
+    s.horizon.ray_tracing = crate::graphics::RayTracingMode::Auto;
     s.horizon.shader_pack = "horizon:plain".into();
     let plain = shown(&s, Some(Ready), 1);
     assert_eq!(shown(&s, Some(Restart), 1), plain);

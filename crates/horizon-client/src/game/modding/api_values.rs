@@ -8,6 +8,7 @@ use horizon_core::nbt::{JavaString, Tag};
 pub(crate) use horizon_gameplay::api_values::{
     BlockEntitySnapshotError, StackReadError, TryIntoApi, TryIntoEngine,
     TryIntoEnginePreservingCount, block_metadata_table, finish_block_entity_writeback, stack_value,
+    with_mod_held,
 };
 use horizon_items::items::{ItemStack as EngineStack, Items};
 use mod_api::item::item_stack::{ItemStack as ApiStack, StackWriteError};
@@ -325,6 +326,13 @@ impl super::Game<'_> {
     ) -> Result<Option<&str>, mod_api::BlockStateError> {
         mod_api::BlockMetadata::property(block_metadata_table()?, state, name)
     }
+    pub(in crate::game) fn block_metadata_visit_properties(
+        &self,
+        state: mod_api::BlockStateRecord,
+        visit: &mut dyn FnMut(&str, &str),
+    ) -> Result<(), mod_api::BlockStateError> {
+        mod_api::BlockMetadata::visit_properties(block_metadata_table()?, state, visit)
+    }
     pub(in crate::game) fn block_metadata_with(
         &self,
         state: mod_api::BlockStateRecord,
@@ -413,6 +421,18 @@ where
     call_write(call)?
         .try_into_api()
         .map_err(|error| error.into_write_error().into())
+}
+
+/// Convert a successful block-state write answer through its original error channel.
+pub(in crate::game) fn call_state_write<W>(
+    call: impl FnOnce() -> W,
+) -> Result<<W::Value as TryIntoApi>::Api, W::Error>
+where
+    W: IntoWriteResult,
+    W::Value: TryIntoApi<Error = mod_api::BlockStateError>,
+    W::Error: From<mod_api::BlockStateError>,
+{
+    call_write(call)?.try_into_api().map_err(Into::into)
 }
 
 impl TryIntoApi for super::spill::BlockItemDrop {
@@ -536,6 +556,20 @@ pub(crate) fn menu_still_valid(
     let reader = horizon_client_render::api_context::LoopReader(context);
     let context = reader.context();
     mod_api::dispatch_menu_still_valid(&context, player, menu, pos, eye, valid);
+}
+/// Adapt a player's blockless mod menu `stillValid` check; the game asks only for a menu
+/// whose type has a part answering it (`blockless_menu_still_valid_listens`, when it opened).
+pub(crate) fn blockless_menu_still_valid(
+    context: &horizon_world::native_load_context::LoopContext,
+    player: u128,
+    menu: &str,
+    pos: Option<[i32; 3]>,
+    eye: [f64; 3],
+    valid: &mut bool,
+) {
+    let reader = horizon_client_render::api_context::LoopReader(context);
+    let context = reader.context();
+    mod_api::dispatch_blockless_menu_still_valid(&context, player, menu, pos, eye, valid);
 }
 
 pub(crate) fn stacked_on_other(
@@ -869,6 +903,7 @@ mod attribute_boundary_tests {
                 "minecraft:armor_stand",
                 &equipment,
                 &items,
+                &horizon_items::enchant::Enchantments::default(),
                 Vec::new,
             )
             .unwrap();
@@ -957,6 +992,9 @@ pub(in crate::game) fn prepare_stack_boundary_tests() {
         "minecraft:netherite_chestplate",
         "minecraft:diamond_chestplate",
         "minecraft:potion",
+        "minecraft:bundle",
+        "minecraft:stone",
+        "minecraft:dirt",
     ])
     .unwrap();
 }
@@ -1008,6 +1046,69 @@ mod brewed_boundary_tests {
             *seen.lock().unwrap(),
             [(7, 41, "minecraft:potion".to_owned(), 1)]
         );
+    }
+}
+
+#[cfg(test)]
+mod anvil_craft_boundary_tests {
+    use super::*;
+    struct NoHost;
+    impl mod_api::Host for NoHost {}
+    mod_api::impl_host_areas!(NoHost);
+    impl mod_api::ServerHost for NoHost {}
+    mod_api::impl_server_host_areas!(NoHost);
+    struct Watch(std::sync::Arc<std::sync::Mutex<Vec<(&'static str, i32)>>>);
+    #[mod_api::__subscriptions]
+    impl mod_api::Hooks for Watch {
+        fn anvil_craft_pre(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPreEvent<'_>,
+        ) -> mod_api::Flow {
+            self.0.lock().unwrap().push(("pre", event.craft.xp_cost));
+            mod_api::Flow::Continue
+        }
+        fn anvil_craft_post(
+            &self,
+            _: &mut dyn mod_api::ServerHost,
+            event: &mut mod_api::AnvilCraftPostEvent<'_>,
+        ) {
+            self.0.lock().unwrap().push(("post", event.craft.xp_cost));
+        }
+    }
+    #[test]
+    fn anvil_craft_pre_and_post_receive_the_converted_xp_cost() {
+        prepare_stack_boundary_tests();
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        mod_platform::testing::with_mods(
+            vec![mod_api::ModEntry::new(
+                "watch",
+                Box::new(Watch(seen.clone())),
+            )]
+            .into(),
+            || {
+                let craft = crate::menu::AnvilCraft {
+                    left: Some(EngineStack::new("minecraft:iron_sword", 1)),
+                    right: Some(EngineStack::new("minecraft:stick", 1)),
+                    output: EngineStack::new("minecraft:iron_sword", 1),
+                    xp_cost: 7,
+                }
+                .try_into_api()
+                .unwrap();
+                let mut cancel = false;
+                mod_api::dispatch_anvil_craft_pre(
+                    &mut NoHost,
+                    9,
+                    "Steve",
+                    [1, 64, 2],
+                    &craft,
+                    &mut cancel,
+                );
+                assert!(!cancel);
+                mod_api::dispatch_anvil_craft_post(&mut NoHost, 9, "Steve", [1, 64, 2], &craft);
+            },
+        );
+        assert_eq!(*seen.lock().unwrap(), [("pre", 7), ("post", 7)]);
     }
 }
 
@@ -1457,8 +1558,7 @@ mod stack_limit_tests {
         removed.set_damage(0);
         assert!(removed.try_into_engine(&items).is_ok());
 
-        items
-            .items
+        std::sync::Arc::make_mut(&mut items.items)
             .get_mut("minecraft:diamond_sword")
             .unwrap()
             .max_damage = u32::MAX;
@@ -1903,6 +2003,40 @@ mod gui_draw_boundary_tests {
             },
             D::Push(vec![PoseOp::Translate(61., 62.), PoseOp::Scale(0.5, 1.5)]),
             D::Pop,
+            D::Texture {
+                id: mod_api::Identifier::parse("test:textures/gui/panel.png").unwrap(),
+                x: 71,
+                y: -72,
+                w: 73,
+                h: 74,
+                uv: [1.5, 2.5],
+                src: [75, -76],
+                tex: [128, 64],
+                color: 0xAABBCCDD,
+            },
+            D::PlayerFace {
+                uuid: 0x0123_4567_89ab_cdef_fedc_ba98_7654_3210,
+                x: 71,
+                y: -72,
+                size: 16,
+                hat: true,
+                flip: true,
+                color: 0x80FF_CCAA,
+            },
+            D::Triangles(vec![[
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [1.0, 2.0],
+                    argb: 0xFFFF_0000,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [3.0, 4.0],
+                    argb: 0x8000_FF00,
+                },
+                horizon_client::hud_layout::GuiVertex {
+                    pos: [5.0, 6.0],
+                    argb: 0x4000_00FF,
+                },
+            ]]),
         ];
         let api = commands.try_into_api().unwrap();
         let actual: Result<Vec<D>, mod_api::text::TextFormError> = api.try_into_engine(&());
@@ -2023,6 +2157,10 @@ pub(in crate::game) fn install_test_platform() {
             profiler_stop: mod_platform::__private::profiler::stop,
             profiler_summary: mod_platform::__private::profiler::summary,
             profiler_firefox_profile: mod_platform::__private::profiler::firefox_profile,
+            profiler_rotate: mod_platform::__private::profiler::rotate,
+            profiler_trace_set: mod_platform::__private::profiler::trace_set,
+            profiler_trace_take: mod_platform::__private::profiler::trace_take,
+            profiler_set_turn: mod_platform::__private::profiler::set_turn,
         });
         assert!(
             result.is_ok()

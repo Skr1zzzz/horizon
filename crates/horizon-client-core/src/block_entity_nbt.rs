@@ -14,6 +14,9 @@
 //! survive and only what the game changed is replaced.
 use horizon_core::nbt::{Compound, Tag};
 
+mod book_page;
+mod item_predicate;
+
 fn string(s: &str) -> Tag {
     Tag::String(s.into())
 }
@@ -217,6 +220,103 @@ pub fn component(tag: &Tag) -> Option<Tag> {
     }
 }
 
+/// The persistent `DataComponentMap` in a block entity's NBT. A failed
+/// entry leaves the other entries intact. The caller supplies the parser for
+/// the block and entity sources used by NBT text components in stored locks.
+pub fn stored_components(
+    tag: Option<&Tag>,
+    known_holder: &dyn Fn(&str, &str) -> bool,
+    component_types: &[String],
+    valid_nbt_source: &dyn Fn(&str, &str) -> bool,
+) -> Compound {
+    decode_component_entries(tag, |id, value| match id {
+        "minecraft:rarity" => matches!(
+            text(Some(value)).as_deref(),
+            Some("common" | "uncommon" | "rare" | "epic")
+        )
+        .then(|| value.clone()),
+        "minecraft:custom_name" | "minecraft:item_name" => component(value),
+        "minecraft:custom_data" => matches!(value, Tag::Compound(_)).then(|| value.clone()),
+        "minecraft:lock" => {
+            item_predicate::decode(value, known_holder, component_types, valid_nbt_source)
+        }
+        "minecraft:container" => stored_container(value, &|id| known_holder("minecraft:item", id)),
+        _ => Some(value.clone()),
+    })
+}
+
+fn decode_component_entries(
+    tag: Option<&Tag>,
+    mut decode: impl FnMut(&str, &Tag) -> Option<Tag>,
+) -> Compound {
+    let Some(Tag::Compound(entries)) = tag else {
+        return Compound::new();
+    };
+    let mut decoded = Compound::new();
+    for (key, value) in entries {
+        let raw = key.to_string_lossy();
+        let Some(id) = crate::identifier::normalize_id(&raw) else {
+            continue;
+        };
+        let Some(value) = decode(&id, value) else {
+            continue;
+        };
+        let key = id.as_str().into();
+        if raw == id {
+            decoded.insert(key, value);
+        } else {
+            decoded.entry(key).or_insert(value);
+        }
+    }
+    decoded
+}
+
+/// `ItemContainerContents.CODEC` reads slot/template records with partial
+/// list decoding and writes occupied slots in ascending order.
+fn stored_container(tag: &Tag, known_item: &dyn Fn(&str) -> bool) -> Option<Tag> {
+    let entries = match tag {
+        Tag::List(entries) => entries.as_slice(),
+        Tag::ByteArray(_) | Tag::IntArray(_) | Tag::LongArray(_) => &[],
+        _ => return None,
+    };
+    use horizon_world::datafix::dynamic::{Number, as_number};
+    let slots: std::collections::BTreeMap<_, _> = entries
+        .iter()
+        .filter_map(|entry| {
+            let slot = as_number(entry.get("slot")?)?.int_value();
+            if !(0..256).contains(&slot) {
+                return None;
+            }
+            let input = entry.get("item")?;
+            let Tag::Compound(mut item) = template(input)? else {
+                return None;
+            };
+            let id = crate::identifier::normalize_id(&text(item.get(&"id".into()))?)?;
+            if id == "minecraft:air" || !known_item(&id) {
+                return None;
+            }
+            item.insert("id".into(), string(&id));
+            item.remove(&"count".into());
+            if let Some(count) = input
+                .get("count")
+                .and_then(as_number)
+                .map(Number::int_value)
+                .filter(|count| (2..=99).contains(count))
+            {
+                item.insert("count".into(), Tag::Int(count));
+            }
+            Some((slot, Tag::Compound(item)))
+        })
+        .take(256)
+        .collect();
+    Some(Tag::List(
+        slots
+            .into_iter()
+            .map(|(slot, item)| Tag::compound([("slot", Tag::Int(slot)), ("item", item)]))
+            .collect(),
+    ))
+}
+
 /// `ItemStack.CODEC`: `id`, `count` (1..=99, default 1) and a non-empty `components`
 /// patch kept as loaded. None for the empty stack and for invalid stacks.
 pub fn stack(tag: &Tag) -> Option<Tag> {
@@ -233,6 +333,13 @@ pub fn stack(tag: &Tag) -> Option<Tag> {
         && !map.is_empty()
     {
         out.push(("components", c.clone()));
+    }
+    use horizon_core::provenance::{STACK_ID_NBT_KEY, in_disk_codec};
+    if in_disk_codec()
+        && let Some(id @ Tag::Long(raw)) = tag.get(STACK_ID_NBT_KEY)
+        && *raw != 0
+    {
+        out.push((STACK_ID_NBT_KEY, id.clone()));
     }
     Some(Tag::compound(out))
 }
@@ -316,6 +423,12 @@ pub fn sign_side(tag: Option<&Tag>) -> Tag {
     let Some(messages) = lines else {
         return empty_sign_side();
     };
+    // `Codec.BOOL` fails the whole side on a non-numeric glow, as above.
+    if let Some(glow) = tag.and_then(|t| t.get("has_glowing_text"))
+        && codec_flag(Some(glow)).is_none()
+    {
+        return empty_sign_side();
+    }
     let mut out = vec![
         ("messages", Tag::List(messages)),
         (
@@ -794,10 +907,13 @@ pub fn canonical(tag: &Tag) -> Option<Tag> {
     out.insert("keepPacked".into(), Tag::Byte(0));
     out.insert(
         "components".into(),
-        match tag.get("components") {
-            Some(c @ Tag::Compound(_)) => c.clone(),
-            _ => Tag::Compound(Compound::new()),
-        },
+        // Command and chunk readers validate source strings before this save pass.
+        Tag::Compound(stored_components(
+            tag.get("components"),
+            &|_, _| true,
+            &[],
+            &|_, _| true,
+        )),
     );
     Some(Tag::Compound(out))
 }
@@ -879,6 +995,43 @@ mod tests {
     use super::*;
     use horizon_core::nbt::parse_snbt;
 
+    #[test]
+    fn stored_block_entity_components_decode_entries_independently() {
+        let input = snbt(
+            r#"{id:"minecraft:beehive",x:0,y:64,z:0,components:{rarity:7,custom_data:{a:1b},custom_name:{text:"Nest"},container:[{slot:-1,item:{id:dirt}},{slot:-0.5f,item:{id:stone,count:100}},{slot:1,item:{id:air}}]}}"#,
+        );
+        let expected = snbt(
+            r#"{"minecraft:custom_data":{a:1b},"minecraft:custom_name":"Nest","minecraft:container":[{slot:0,item:{id:"minecraft:stone"}}]}"#,
+        );
+        let saved = canonical(&input).unwrap();
+        assert_eq!(saved.get("components"), Some(&expected));
+    }
+
+    #[test]
+    fn stored_lock_decodes_optional_item_predicate_fields() {
+        for (raw, expected) in [
+            (r#"{items:2}"#, r#"{}"#),
+            (
+                r#"{items:"stone",garbage:1}"#,
+                r#"{items:"minecraft:stone"}"#,
+            ),
+            (
+                r#"{items:["stone"],count:{min:2,max:2},components:{custom_name:{text:"Key"}},garbage:1}"#,
+                r#"{items:"minecraft:stone",count:2,components:{"minecraft:custom_name":"Key"}}"#,
+            ),
+        ] {
+            let saved = canon(&format!(
+                r#"{{id:"minecraft:beehive",x:0,y:64,z:0,components:{{lock:{raw},custom_data:{{a:1b}}}}}}"#
+            ));
+            assert_eq!(
+                saved.get("components"),
+                Some(&snbt(&format!(
+                    r#"{{"minecraft:lock":{expected},"minecraft:custom_data":{{a:1b}}}}"#
+                )))
+            );
+        }
+    }
+
     fn snbt(s: &str) -> Tag {
         parse_snbt(s).expect("snbt").0
     }
@@ -922,6 +1075,12 @@ mod tests {
         );
         let front = glowing.get("front_text").unwrap();
         assert_eq!(front.get("has_glowing_text"), Some(&Tag::Byte(1)));
+        // A non-numeric glow fails the whole side, like a bad messages list.
+        let dark = canon(
+            r#"{id:"minecraft:sign",x:1,y:2,z:3,front_text:{messages:["a","","",""],has_glowing_text:"yes"}}"#,
+        );
+        let front = dark.get("front_text").unwrap();
+        assert_eq!(front, &empty_sign_side());
         let piston = canon(r#"{id:"minecraft:piston",x:1,y:2,z:3,extending:256,source:513}"#);
         assert_eq!(piston.get("extending"), Some(&Tag::Byte(0)));
         assert_eq!(piston.get("source"), Some(&Tag::Byte(1)));

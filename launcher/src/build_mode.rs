@@ -6,6 +6,39 @@ use super::*;
 use crate::glass_ui as ui;
 use native_mods::{Profile, Route, Stage};
 use native_status::State;
+use std::rc::Rc;
+
+/// Build status for one fingerprint. The status and unbuilt ids arrive together.
+#[derive(Default)]
+pub(super) struct NativeStateMemo {
+    // Each cache miss allocates its own key, even when revisiting a fingerprint.
+    key: Rc<str>,
+    pub(super) state: Option<State>,
+    pub(super) unbuilt: Vec<String>,
+}
+
+impl NativeStateMemo {
+    pub(super) fn preview(state: State, unbuilt: Vec<String>) -> Self {
+        Self {
+            state: Some(state),
+            unbuilt,
+            ..Self::default()
+        }
+    }
+
+    fn mod_unbuilt(&self, id: &str) -> Option<bool> {
+        self.state.map(|_| self.unbuilt.iter().any(|u| u == id))
+    }
+
+    fn finish(&mut self, key: &Rc<str>, state: State, unbuilt: Vec<String>) -> bool {
+        if !Rc::ptr_eq(&self.key, key) {
+            return false;
+        }
+        self.state = Some(state);
+        self.unbuilt = unbuilt;
+        true
+    }
+}
 
 /// The running or finished native snapshot; serialize readers to avoid racing cache leases.
 pub(super) struct RouteMemo {
@@ -169,7 +202,7 @@ impl Launcher {
         let t = self.theme;
         let pal = Pal::of(&t);
         let instance = self.selected_instance()?;
-        let state = self.native_state_of(instance);
+        let state = self.native_state_of(instance, cx)?;
         let mine = self.native_for.as_deref() == Some(instance.id.as_str());
         let building = self.native_step.as_ref().filter(|_| mine);
         let error = self.native_error.as_ref().filter(|_| mine);
@@ -320,9 +353,13 @@ impl Launcher {
     }
 
     /// Where the instance's native mods stand, read again only when what it depends on changes.
-    pub(super) fn native_state_of(&self, instance: &instances::Instance) -> State {
+    pub(super) fn native_state_of(
+        &self,
+        instance: &instances::Instance,
+        cx: &mut Context<Self>,
+    ) -> Option<State> {
         if let Some(state) = self.mod_preview.state.filter(|_| self.mod_preview.active) {
-            return state;
+            return Some(state);
         }
         let version = self.version_of(instance).cloned();
         let home = self.mods.home();
@@ -332,37 +369,49 @@ impl Launcher {
             native_status::fingerprint(&home, version.as_deref())
         );
         let mut memo = self.mods.native_state.borrow_mut();
-        match memo.as_ref() {
-            Some((k, state, _)) if *k == key => *state,
-            _ => {
-                let built = version.as_deref().and_then(native_status::built);
-                let enabled = native_status::enabled(&home);
-                let state = native_status::in_mode(
-                    native_status::state(&enabled, built.as_deref()),
-                    version.as_deref().and_then(native_status::built_profile),
-                    profile,
-                );
-                // A build in another mode rebuilds every mod; otherwise only the changed ones.
-                let unbuilt = match state {
-                    native_status::State::NotBuilt => enabled.into_iter().map(|m| m.0).collect(),
-                    _ => native_status::unbuilt(&enabled, built.as_deref()),
-                };
-                *memo = Some((key, state, unbuilt));
-                state
-            }
+        if let Some(previous) = memo.as_ref().filter(|m| m.key.as_ref() == key) {
+            return previous.state;
         }
+        let key = Rc::<str>::from(key);
+        *memo = Some(NativeStateMemo {
+            key: key.clone(),
+            ..NativeStateMemo::default()
+        });
+        let work = cx.background_executor().spawn(async move {
+            let built = version.as_deref().and_then(native_status::built);
+            let enabled = native_status::enabled(&home);
+            let state = native_status::in_mode(
+                native_status::state(&enabled, built.as_deref()),
+                version.as_deref().and_then(native_status::built_profile),
+                profile,
+            );
+            // A build in another mode rebuilds every mod; otherwise only the changed ones.
+            let unbuilt = match state {
+                State::NotBuilt => enabled.into_iter().map(|m| m.0).collect(),
+                _ => native_status::unbuilt(&enabled, built.as_deref()),
+            };
+            (state, unbuilt)
+        });
+        cx.spawn(async move |this, cx| {
+            let (state, unbuilt) = work.await;
+            let _ = this.update(cx, |this, cx| {
+                let mut memo = this.mods.native_state.borrow_mut();
+                if memo
+                    .as_mut()
+                    .is_some_and(|m| m.finish(&key, state, unbuilt))
+                {
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        None
     }
 
-    /// Whether native mod `id` of the selected instance waits for a build ([`Self::native_state_of`]).
-    pub(super) fn native_mod_unbuilt(&self, id: &str) -> bool {
-        if let Some(instance) = self.selected_instance() {
-            self.native_state_of(instance);
-        }
-        self.mods
-            .native_state
-            .borrow()
-            .as_ref()
-            .is_some_and(|(_, _, unbuilt)| unbuilt.iter().any(|u| u == id))
+    /// Whether native mod `id` of the selected instance waits for a build.
+    pub(super) fn native_mod_unbuilt(&self, id: &str, cx: &mut Context<Self>) -> Option<bool> {
+        self.native_state_of(self.selected_instance()?, cx)?;
+        self.mods.native_state.borrow().as_ref()?.mod_unbuilt(id)
     }
 
     /// A bordered panel, as the build card and its warning sit on the page.
@@ -484,6 +533,7 @@ impl Launcher {
                 Some(_) => pal.warn,
                 None => pal.danger,
             };
+            let error_copy_text = e.clone();
             let mut message = self.panel().child(
                 div()
                     .flex()
@@ -510,7 +560,18 @@ impl Launcher {
                             )
                             .children(self.refusal_button(e, cx))
                             .child(
-                                button("native-show-log", tr("Show log"), Kind::Ghost, &t)
+                                button("native-copy-error", tr("Copy error"), Kind::Ghost, &t)
+                                    .on_click(move |_: &ClickEvent, _, cx| {
+                                        copy_to_clipboard(
+                                            cx,
+                                            gpui::ClipboardItem::new_string(
+                                                error_copy_text.clone(),
+                                            ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                button("native-show-log", tr("View build log"), Kind::Ghost, &t)
                                     .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
                                         this.native_log_open();
                                         cx.notify();
@@ -600,11 +661,29 @@ impl Launcher {
     /// The choice when the build would switch off mods that worlds were saved with (the error
     /// above names them): staying is the default and changes nothing; the other choice backs
     /// those worlds up, where it says, then builds without the mods.
+    /// The stay button's label: stay on the build the instance plays now
+    /// when that is a different build than the stopped one; otherwise just
+    /// don't build (#24311).
+    fn stay_choice_label(stay: &str, base: &str) -> String {
+        if !stay.is_empty() && stay != base {
+            native_mods::fit::stay(stay)
+        } else {
+            native_mods::fit::dont_build().to_string()
+        }
+    }
+
     fn worlds_choice(&self, stake: &native_mods::AtStake, pal: Pal, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
         // The same build again: on the base it stopped on, the worlds backed up first.
         let base = stake.base.clone();
-        let stay = native_mods::fit::dont_build().to_string();
+        // The label names the build played now, read at render: the stop
+        // captured `stake.stay` earlier, and the player may have changed
+        // version since (#24312 review on #24311).
+        let current = self
+            .selected_instance()
+            .map(native_mods::playing)
+            .unwrap_or_default();
+        let stay = Self::stay_choice_label(&current, &stake.base);
         div()
             .flex()
             .flex_col()
@@ -623,6 +702,9 @@ impl Launcher {
                             cx.listener(|this, _: &ClickEvent, _, cx| {
                                 this.native_worlds = None;
                                 this.native_error = None;
+                                // Staying declines the build, and with it any pending
+                                // launch after it (#24311).
+                                this.play_after_build = None;
                                 cx.notify();
                             }),
                         ),
@@ -632,8 +714,7 @@ impl Launcher {
                             "native-worlds-back-up",
                             native_mods::fit::back_up_and_build(
                                 stake.worlds.len(),
-                                stake.mods.len(),
-                                stake.unbuilt.len(),
+                                self.play_after_build.is_some(),
                             ),
                             Kind::Secondary,
                             &t,
@@ -697,14 +778,19 @@ impl Launcher {
                     cx.notify();
                 })),
             )
-            .child(
-                ui::icon_button("native-build-cancel", "stop", 32., 16., radius, false, &t)
-                    .tooltip(ui::tip(tr("Stop the build")))
-                    .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                        this.stop_native_build();
-                        cx.notify();
-                    })),
-            );
+            .child({
+                let stop =
+                    ui::icon_button("native-build-cancel", "stop", 32., 16., radius, false, &t);
+                match self.native_stopping {
+                    true => stop.opacity(0.4).cursor_default(),
+                    false => stop
+                        .tooltip(ui::tip(tr("Stop the build")))
+                        .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
+                            this.stop_native_build();
+                            cx.notify();
+                        })),
+                }
+            });
         let bar = div()
             .h(px(6.))
             .w_full()
@@ -734,7 +820,7 @@ impl Launcher {
                             .items_center()
                             .gap(px(12.))
                             .child(
-                                text_in(34., pal.ink)
+                                ui::tabular(text_in(34., pal.ink))
                                     .line_height(px(36.))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .child(format!("{percent}%")),
@@ -803,7 +889,7 @@ impl Launcher {
     pub(super) fn route_facts(&self, mod_id: &str, cx: &mut Context<Self>) -> Option<RouteFacts> {
         let pal = Pal::of(&self.theme);
         let instance = self.selected_instance()?;
-        let state = self.native_state_of(instance);
+        let state = self.native_state_of(instance, cx)?;
         let busy = self.native_step.is_some();
         let building = busy && self.native_for.as_deref() == Some(instance.id.as_str());
         let routes = self.native_routes(cx);
@@ -868,12 +954,13 @@ impl Launcher {
                     headline,
                     line,
                     actions,
+                    pending_actions,
                 } => (
                     "information-circle",
                     pal.warn,
                     headline.clone().into(),
                     match stop.filter(|stake| stake.mods.iter().any(|id| id == mod_id)) {
-                        Some(_) => format!("{line}\n{}", native_mods::fit::actions_pending(mod_id)),
+                        Some(_) => format!("{line}\n{pending_actions}"),
                         None => format!("{line}\n{actions}"),
                     },
                 ),
@@ -948,7 +1035,8 @@ impl Launcher {
         let instance = self.selected_instance().map(|i| i.id.clone());
         let state = self
             .selected_instance()
-            .map_or(State::NoMods, |i| self.native_state_of(i));
+            .and_then(|i| self.native_state_of(i, cx))
+            .unwrap_or(State::NoMods);
         let busy = self.native_step.is_some();
         let mine = self.native_for.is_some() && self.native_for == instance;
         let stop = self.worlds_stop(mine);
@@ -1026,7 +1114,7 @@ impl Launcher {
         // Native mods run as real code: until the player allows them, the menu offers the
         // trust notice (the glass rows have no button of their own for it).
         let allow = (t.glass && self.settings.native_mods_allowed_at.is_none()).then(|| {
-            let id = id.clone();
+            let named = self.native_mod_named(mod_id, None);
             ui::menu_item(
                 "route-allow",
                 tr("Allow native mods").into(),
@@ -1036,7 +1124,7 @@ impl Launcher {
             )
             .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
                 this.mods.route_open = None;
-                this.pending_consent = Some(PendingConsent::Local(id.clone()));
+                this.pending_consent = Some(PendingConsent::Local(named.clone()));
                 cx.notify();
             }))
         });
@@ -1169,4 +1257,64 @@ fn text_in(size: f32, color: Hsla) -> Div {
         .text_size(px(size))
         .line_height(px((size * 1.4).round()))
         .text_color(color)
+}
+
+#[cfg(test)]
+mod native_state_tests {
+    use super::*;
+
+    #[test]
+    fn a_late_build_status_cannot_replace_the_selected_instances_status() {
+        let current = Rc::<str>::from("second");
+        let mut memo = NativeStateMemo {
+            key: current.clone(),
+            ..Default::default()
+        };
+        assert!(!memo.finish(&"first".into(), State::NotBuilt, vec!["old-mod".into()]));
+        assert_eq!(memo.state, None);
+        assert!(memo.unbuilt.is_empty());
+        assert!(memo.finish(&current, State::UpToDate, vec![]));
+        assert_eq!(memo.state, Some(State::UpToDate));
+    }
+
+    #[test]
+    fn a_late_scan_cannot_replace_a_new_scan_of_the_same_fingerprint() {
+        let old = Rc::<str>::from("same");
+        let current = Rc::<str>::from("same");
+        let mut memo = NativeStateMemo {
+            key: current.clone(),
+            ..Default::default()
+        };
+        assert!(memo.finish(&current, State::NotBuilt, vec!["mod".into()]));
+        assert!(!memo.finish(&old, State::UpToDate, vec![]));
+        assert_eq!(memo.state, Some(State::NotBuilt));
+        assert_eq!(memo.mod_unbuilt("mod"), Some(true));
+    }
+
+    #[test]
+    fn the_stay_choice_names_the_playing_build_only_when_it_differs() {
+        // #24311: staying keeps the build the instance plays now, said by
+        // name; when that is the stopped build itself (or unknown), the
+        // plain don't-build choice remains.
+        let label = crate::Launcher::stay_choice_label("nightly-2026.12.6", "nightly-2026.12.13");
+        assert!(label.starts_with("Stay on "), "{label}");
+        assert_eq!(
+            crate::Launcher::stay_choice_label("nightly-2026.12.13", "nightly-2026.12.13"),
+            native_mods::fit::dont_build()
+        );
+        assert_eq!(
+            crate::Launcher::stay_choice_label("", "nightly-2026.12.13"),
+            native_mods::fit::dont_build()
+        );
+    }
+
+    #[test]
+    fn a_mod_status_is_pending_until_the_scan_finishes() {
+        let mut memo = NativeStateMemo::default();
+        let key = memo.key.clone();
+        assert_eq!(memo.mod_unbuilt("ready"), None);
+        assert!(memo.finish(&key, State::NotBuilt, vec!["unbuilt".into()]));
+        assert_eq!(memo.mod_unbuilt("ready"), Some(false));
+        assert_eq!(memo.mod_unbuilt("unbuilt"), Some(true));
+    }
 }

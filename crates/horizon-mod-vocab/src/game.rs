@@ -81,6 +81,30 @@ pub struct Clock {
     /// it modulo 24000 for the hour; `/time set` can make it negative.
     pub day_time: i64,
 }
+/// The client's tick rate state as the server last synchronised it
+/// (`ClientLevel.tickRateManager`, read via [`crate::prelude::ClientViewClientHost::tick_rate`]).
+/// Mods receive this snapshot from the game; they do not construct it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ClientTickRate {
+    /// Target ticks per second (`TickRateManager.tickrate`).
+    pub tick_rate: f32,
+    /// Whether world ticking is frozen (`TickRateManager.isFrozen`).
+    pub frozen: bool,
+    /// Remaining frozen steps to run (`TickRateManager.frozenTicksToRun`).
+    pub frozen_ticks_to_run: i32,
+}
+impl ClientTickRate {
+    /// The tick rate state as the game last read it from the client's tick rate manager.
+    pub fn new(tick_rate: f32, frozen: bool, frozen_ticks_to_run: i32) -> Self {
+        Self {
+            tick_rate,
+            frozen,
+            frozen_ticks_to_run,
+        }
+    }
+}
 /// What `read_columns` read: the blocks round each column's height (`bases`, none where it isn't loaded),
 /// as indexes into `palette`, a column after another, and three biome tints a column (grass, foliage, water).
 #[derive(Clone, Debug, PartialEq, Default)]
@@ -93,8 +117,25 @@ pub struct ColumnBlocks {
     pub blocks: Vec<u16>,
     pub tints: Vec<u32>,
 }
+/// The surface of a loaded client column as selected by a [`Heightmap`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct SurfaceColumn {
+    /// The first free Y according to the heightmap, as in `client_surface_heights`.
+    pub height: i32,
+    /// The complete state at `height - 1`, or air if that Y is outside the build height.
+    pub block: BlockState,
+    /// The stored, unblended biome at `height - 1`, clamped to the build height.
+    pub biome: String,
+    /// Stored sky light (0–15) at the same position as `biome`.
+    pub sky_light: u8,
+    /// Stored block light (0–15) at the same position as `biome`.
+    pub block_light: u8,
+}
 /// What `terrain_surface` found at one column of terrain nobody has loaded: the level's generator before its
-/// features (trees, ores, lava pools, cacti) are placed.
+/// features (trees, ores, lava pools, cacti) are placed. `client_far_surface` gives the same fields for a
+/// client's far terrain, the surface its finest far tile holds there.
 /// Mods receive this snapshot from the game; they do not construct it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -111,6 +152,36 @@ pub struct TerrainColumn {
     /// The biome, such as `minecraft:plains`.
     pub biome: String,
 }
+
+/// The topmost material footprint in one retained LOD cell. It can be a
+/// solid, a fluid, or a reduced footprint covering many world columns.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct LodColumnFootprint {
+    /// The lowest Y in this material run, inclusive.
+    pub min_y: i16,
+    /// The top face of the run (its upper Y, exclusive).
+    pub top_y: i16,
+    /// The retained material as a state ID in the current game's registry.
+    pub state: BlockStateId,
+    /// The biome used to tint this run.
+    pub biome: String,
+    /// Retained sky light (0–15).
+    pub sky_light: u8,
+    /// Retained block light, including material emission (0–15).
+    pub block_light: u8,
+}
+
+/// An exact retained far-terrain tile read by `ClientHost::client_lod_columns`.
+#[derive(Clone, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct LodTileFootprint {
+    /// The width of a cell in world blocks (`1 << level`).
+    pub cell_width: i32,
+    /// The tile's 256 cells in order `z * 16 + x`; `None` is an empty cell.
+    pub columns: Vec<Option<LodColumnFootprint>>,
+}
+
 /// Why `upgrade_block_entity_nbt` or `upgrade_entity_nbt` gave no upgraded value. Depth is counted as the data is
 /// encoded (the root compound at 0): the compound the NBT writer puts around an element of a mixed list is a level
 /// of its own. There is no size refusal.
@@ -130,6 +201,38 @@ pub enum NbtUpgradeError {
     /// included, could take it back. Nothing is returned.
     UpgradedTooDeep,
 }
+/// The saved data kinds `data_fix` upgrades: the same three the upgrade methods take.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataKind {
+    /// A block state, `{Name, Properties}`, as `upgrade_block_state_nbt` takes it.
+    BlockState,
+    /// A block entity, as `upgrade_block_entity_nbt` takes it.
+    BlockEntity,
+    /// An entity, its passengers included, as `upgrade_entity_nbt` takes it.
+    Entity,
+}
+/// Why `data_fix` gave no upgraded value: the target version, or the refusal the upgrade gave.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataFixError {
+    /// The target version is not the game's DataVersion. This build upgrades only up to it. Refused
+    /// before any fix runs.
+    TargetNotCurrent(i32),
+    /// The upgrade itself was refused, by name.
+    Upgrade(NbtUpgradeError),
+}
+impl std::fmt::Display for DataFixError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::TargetNotCurrent(v) => write!(f, "target data version {v} is not the game's"),
+            Self::Upgrade(e) => e.fmt(f),
+        }
+    }
+}
+impl std::error::Error for DataFixError {}
 impl std::fmt::Display for NbtUpgradeError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
@@ -207,9 +310,77 @@ pub struct ConfigFile {
     pub file: String,
     pub text: String,
 }
+/// How layered data map files merge values for the same entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataMapMerger {
+    /// A newer value replaces the older value (default).
+    #[default]
+    Replace,
+    /// Append elements when both old and new values are JSON arrays; otherwise replace.
+    ListAppend,
+    /// Append elements not already present when both old and new values are JSON arrays; otherwise replace.
+    ListUnique,
+    /// Shallow-merge keys when both old and new values are JSON objects; otherwise replace.
+    ObjectMerge,
+    /// Recursively merge nested JSON objects when both old and new values are JSON objects; otherwise replace.
+    ObjectDeepMerge,
+    /// Add numeric values (exact `i64` when both fit without overflow, otherwise `f64`); otherwise replace.
+    Sum,
+    /// Keep the smaller numeric value; otherwise replace.
+    Min,
+    /// Keep the larger numeric value; otherwise replace.
+    Max,
+}
+/// How a data map file's `remove` list removes values for an entry.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataMapRemover {
+    /// Every removal drops the whole entry (default).
+    #[default]
+    WholeEntry,
+    /// A removal with a `"remover"` array or single value drops matching items from a JSON array
+    /// entry (dropping the entry if it becomes empty); a removal without `"remover"` drops the whole entry.
+    ListItems,
+    /// A removal with a `"remover"` array of key strings or single key string drops those keys
+    /// from a JSON object entry (dropping the entry if it becomes empty); a removal without `"remover"`
+    /// drops the whole entry.
+    ObjectKeys,
+}
+/// How entry keys in a data map's JSON files are resolved.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataMapEntryKey {
+    /// Registry entry ids (defaulting missing namespace to `minecraft:`) and `#tags`, filtered
+    /// against the registry's known ids (default).
+    #[default]
+    RegistryId,
+    /// Normalized ids (`minecraft:` default namespace) and `#tags`, without rejecting ids absent
+    /// from the registry's enumerated id list.
+    UncheckedId,
+    /// Exact string keys as written in JSON, without `#tag` expansion, `minecraft:` prefixing,
+    /// or registry membership filtering.
+    Literal,
+}
+/// Whether and how the server syncs a data map to joining and reloading clients.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DataMapSync {
+    /// Server side only; never sent to clients (default).
+    #[default]
+    ServerOnly,
+    /// Synced to Horizon clients on join and `/reload`; clients without Horizon sync may still join.
+    Optional,
+    /// Synced to Horizon clients on join and `/reload`; clients without Horizon sync are refused.
+    Required,
+}
 /// A data map type a mod registers (`RegisterDataMapTypesEvent`).
 #[derive(Clone, Debug, PartialEq, Eq)]
-// exhaustive: the game builds it with a literal; mods only read it
+#[non_exhaustive]
 #[derive(horizon_mod_api_macros::Wire)]
 pub struct DataMapType {
     /// `mod_id:name`: not in the `minecraft` namespace. Its files are
@@ -219,6 +390,47 @@ pub struct DataMapType {
     pub id: String,
     /// The registry it is for: any the game names (`minecraft:item`, `minecraft:entity_type`...).
     pub registry: String,
+    /// How layered files merge values for the same entry.
+    pub merger: DataMapMerger,
+    /// How a file's `remove` list removes values for an entry.
+    pub remover: DataMapRemover,
+    /// How entry keys in the map's JSON files are resolved.
+    pub entry_key: DataMapEntryKey,
+    /// Whether and how the server syncs this map to clients.
+    pub sync: DataMapSync,
+}
+impl DataMapType {
+    /// A server-only data map type with replace-on-conflict, whole-entry removal, and registry-id keys.
+    pub fn new(id: impl Into<String>, registry: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            registry: registry.into(),
+            merger: DataMapMerger::Replace,
+            remover: DataMapRemover::WholeEntry,
+            entry_key: DataMapEntryKey::RegistryId,
+            sync: DataMapSync::ServerOnly,
+        }
+    }
+    /// Set how layered files merge values for the same entry.
+    pub fn merger(mut self, merger: DataMapMerger) -> Self {
+        self.merger = merger;
+        self
+    }
+    /// Set how a file's `remove` list removes values for an entry.
+    pub fn remover(mut self, remover: DataMapRemover) -> Self {
+        self.remover = remover;
+        self
+    }
+    /// Set how entry keys in the map's JSON files are resolved.
+    pub fn entry_key(mut self, entry_key: DataMapEntryKey) -> Self {
+        self.entry_key = entry_key;
+        self
+    }
+    /// Set whether and how the server syncs this map to clients.
+    pub fn sync(mut self, sync: DataMapSync) -> Self {
+        self.sync = sync;
+        self
+    }
 }
 /// A mod the world was saved with that differs from the loaded mods
 /// (`ModMismatchEvent`'s `MismatchedVersionInfo`).
@@ -345,6 +557,9 @@ pub struct MapDecoration {
     /// Whether it shows in an item frame and on the cartography screen
     /// (`MapDecorationType.showOnItemFrame`); a held map shows all.
     pub shown_on_frame: bool,
+    /// Optional label drawn below the decoration (`MapDecoration.name`, as
+    /// banner markers draw their custom name).
+    pub name: Option<Text>,
 }
 // no wire: borrowed call-scoped view; transport uses owned snapshots rather than serializing references.
 /// One mob's frame, as `EntityRenderer.extractRenderState` fills a

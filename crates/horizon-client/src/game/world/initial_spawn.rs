@@ -7,15 +7,15 @@ use horizon_client::{
     Result,
     assets::Properties,
     collisions::{SceneCollisions, no_collision_or_liquid},
-    random_source,
     world::World,
     world_spawn::{
         PlayerSpawnFinder, SpawnCandidate, SpawnLevel, level_respawn_pos, spawn_pos_in_chunk,
     },
 };
 use horizon_core::{
-    geometry::{Aabb, Direction, ShapeOp, Vec3, VoxelShape},
-    position::BlockPos,
+    geometry::{Aabb, Vec3},
+    nbt::Tag,
+    position::{BlockPos, ChunkPos},
     random::RandomSource,
 };
 use horizon_world::{
@@ -64,11 +64,7 @@ impl SpawnLevel for Columns<'_, '_> {
         ) else {
             return false;
         };
-        shape.face_shape(Direction::Up).is_ok_and(|face| {
-            VoxelShape::block()
-                .join_is_not_empty(&face, ShapeOp::XOR)
-                .is_ok_and(|differs| !differs)
-        })
+        horizon_gameplay::initial_spawn::full_support(&shape)
     }
     fn has_ceiling(&self) -> bool {
         self.has_ceiling
@@ -76,6 +72,49 @@ impl SpawnLevel for Columns<'_, '_> {
     fn spawn_height(&self) -> i32 {
         self.spawn_height
     }
+}
+
+/// A preset can move the first chunk of the search, never the final player
+/// position. The preset id and its edited stem come from the same saved world.
+fn preset_spawn_chunk(
+    settings: &Tag,
+    seed: i64,
+    border: &horizon_client::worldborder::WorldBorder,
+) -> Option<ChunkPos> {
+    let Tag::String(preset) = settings.get("horizon:world_preset")? else {
+        return None;
+    };
+    let provider = mod_api::__private::preset_spawn_center(&preset.to_string().ok()?)?;
+    let Tag::Compound(stem) = settings.get("dimensions")?.get("minecraft:overworld")? else {
+        return None;
+    };
+    let [x, z] = provider.center(seed, stem)?;
+    border
+        .contains(f64::from(x) + 0.5, f64::from(z) + 0.5)
+        .then(|| BlockPos::new(x, 0, z).chunk())
+}
+
+/// The Horizon-only initial spawn search center of `horizon-extras` builds:
+/// its chunk, when the saved center is inside the world border. Without the
+/// feature there is no center, so a plain build keeps the vanilla origin.
+#[cfg(feature = "horizon-extras")]
+fn extras_spawn_chunk(
+    settings: &Tag,
+    border: &horizon_client::worldborder::WorldBorder,
+) -> Option<ChunkPos> {
+    let [x, z] = horizon_client::save::initial_spawn_search_center_in(settings)?;
+    border
+        .contains(f64::from(x) + 0.5, f64::from(z) + 0.5)
+        .then(|| BlockPos::new(x, 0, z).chunk())
+}
+
+/// The plain-build counterpart of `extras_spawn_chunk`: never a center.
+#[cfg(not(feature = "horizon-extras"))]
+fn extras_spawn_chunk(
+    _settings: &Tag,
+    _border: &horizon_client::worldborder::WorldBorder,
+) -> Option<ChunkPos> {
+    None
 }
 
 impl Game<'_> {
@@ -92,24 +131,45 @@ impl Game<'_> {
     }
     /// ChunkGenerator.getOrigin and getSpawnHeight of the overworld.
     fn spawn_origin(&self) -> Result<((i32, i32), i32)> {
-        if let Some(flat) =
-            horizon_client::save::world_gen_settings(&self.world_root).and_then(|s| {
-                horizon_client::flatgen::FlatTerrain::from_settings(
-                    &s,
-                    self.pack.assets.registry,
-                    world_biomes!(self),
-                    self.level_shapes.overworld,
-                )
-            })
+        let settings = self
+            .level
+            .world_gen_settings
+            .clone()
+            .or_else(|| horizon_client::save::world_gen_settings(&self.world_root));
+        let flat = settings.as_ref().and_then(|s| {
+            horizon_client::flatgen::FlatTerrain::from_settings(
+                s,
+                self.pack.assets.registry,
+                world_biomes!(self),
+                self.level_shapes.overworld,
+            )
+        });
+        // The Horizon-only center (behind `horizon-extras`) moves only the
+        // origin chunk; it takes precedence over the flat and preset
+        // origins, but a flat world's spawn height is preserved. Without
+        // the feature the key is ignored, exactly as absent.
+        if let Some(chunk) = settings
+            .as_ref()
+            .and_then(|s| extras_spawn_chunk(s, &self.border))
         {
+            let height = flat.as_ref().map_or(64, |flat| flat.spawn_height());
+            return Ok(((chunk.x, chunk.z), height));
+        }
+        if let Some(flat) = flat {
             return Ok(((0, 0), flat.spawn_height()));
         }
         if self.options.test_terrain {
             return Ok(((0, 0), 64));
         }
-        let origin = match self.end.locator() {
-            Some(terrain) => terrain.origin()?,
-            None => horizon_core::position::ChunkPos::new(0, 0),
+        let origin = match settings
+            .as_ref()
+            .and_then(|s| preset_spawn_chunk(s, self.level.seed, &self.border))
+        {
+            Some(chunk) => chunk,
+            None => match self.end.locator() {
+                Some(terrain) => terrain.origin()?,
+                None => ChunkPos::new(0, 0),
+            },
         };
         Ok(((origin.x, origin.z), 64))
     }
@@ -141,8 +201,8 @@ impl Game<'_> {
                     // getChunk(FULL) of the tested chunk alone: its 3x3 is decorated.
                     if !self.world.chunks.contains_key(&(cx, cz)) {
                         let area = [((cx, cz), -1)];
-                        if self.streaming.extra != area {
-                            self.streaming.extra = area.to_vec();
+                        if !self.streaming.extra.contains(&area[0]) {
+                            self.streaming.extra.push(area[0]);
                             self.streaming.rank_full_task(cx, cz);
                         }
                         return Ok(None);
@@ -159,11 +219,44 @@ impl Game<'_> {
         }
         Ok(Some([ox * 16 + 8, height, oz * 16 + 8]))
     }
+    /// The chunk `find_world_spawn` waits for while a reset's spawn search runs, as an area to keep loading: the
+    /// search walks outward from the origin and the players' own chunks do not reach it.
+    pub(super) fn world_spawn_search_area(&self) -> Option<((i32, i32), i32)> {
+        if !self.world_spawn_pending || self.dim != super::Dim::Overworld {
+            return None;
+        }
+        let ((ox, oz), _) = self.spawn_origin?;
+        let (dx, dz) = self.spawn_spiral.current()?;
+        Some(((ox + dx, oz + dz), -1))
+    }
+    /// The world spawn a reset of the vanilla levels cleared, found again once the Overworld's chunks around the
+    /// search origin are there: the Overworld's turn in the server tick calls this until it has the spawn.
+    pub(super) fn find_pending_world_spawn(&mut self) -> Result<()> {
+        if !self.world_spawn_pending {
+            return Ok(());
+        }
+        let Some([x, y, z]) = self.find_world_spawn()? else {
+            return Ok(());
+        };
+        self.level.spawn = Some([f64::from(x), f64::from(y), f64::from(z)]);
+        self.level.world_spawn = Some([x, y, z]);
+        self.spawn = Some(horizon_core::geometry::Vec3::new(
+            f64::from(x) + 0.5,
+            f64::from(y),
+            f64::from(z) + 0.5,
+        ));
+        self.streaming.extra.clear();
+        self.world_spawn_pending = false;
+        // Players already placed hold the spawn from before the reset.
+        self.lan_broadcast_world_spawn();
+        Ok(())
+    }
     /// MinecraftServer.setInitialSpawn's bonus chest: BonusChestFeature.place
     /// in the spawn chunk, a chest with the spawn bonus loot and a torch on
     /// each side that can hold one, on the first free column of a shuffled
-    /// walk over the chunk. Skipped while the chunk is not loaded.
-    pub(super) fn place_bonus_chest(&mut self, origin: [i32; 3]) -> Result<()> {
+    /// walk over the chunk. Skipped while the chunk is not loaded (on a
+    /// dedicated server: not resident, its light may still be coming).
+    pub(in crate::game) fn place_bonus_chest(&mut self, origin: [i32; 3]) -> Result<()> {
         use horizon_client::containers::BlockEntity;
         let (cx, cz) = (origin[0] >> 4, origin[2] >> 4);
         let registry = &self.pack.assets.registry;
@@ -173,7 +266,12 @@ impl Game<'_> {
         ) else {
             return Ok(());
         };
-        if !self.streaming.is_lit(cx, cz) {
+        let loaded = if self.is_dedicated_server() {
+            self.world.chunks.contains_key(&(cx, cz))
+        } else {
+            self.streaming.is_lit(cx, cz)
+        };
+        if !loaded {
             return Ok(());
         }
         // `level.getRandom()`. Util.toShuffledList of the chunk's x and z.
@@ -256,7 +354,7 @@ impl Game<'_> {
     /// which the caller must have loaded (the finder tries at most 1024
     /// columns).
     pub(super) fn search_spawn(
-        &self,
+        &mut self,
         suggestion: [i32; 3],
         state: &mut Option<PlayerSpawnFinder>,
     ) -> std::result::Result<Vec3, (i32, i32)> {
@@ -303,8 +401,10 @@ impl Game<'_> {
         }
     }
     /// A new PlayerSpawnFinder around `suggestion`: the respawn radius, cut
-    /// by the world border; the suggestion itself in adventure mode.
-    fn spawn_finder(&self, suggestion: [i32; 3]) -> PlayerSpawnFinder {
+    /// by the world border; the suggestion itself in adventure mode. Vanilla
+    /// draws the walk's start offset from `Level.random`, so two searches in
+    /// one world walk the same columns.
+    fn spawn_finder(&mut self, suggestion: [i32; 3]) -> PlayerSpawnFinder {
         if self.level.game_mode == 2 {
             let mut finder = PlayerSpawnFinder::new(suggestion, 0, |_| 0);
             finder.next_candidate();
@@ -326,7 +426,7 @@ impl Game<'_> {
             radius = 1;
         }
         PlayerSpawnFinder::new(suggestion, radius, |n| {
-            random_source::entity().next_int_bound(n).unwrap_or(0)
+            self.world.random.next_int_bound(n).unwrap_or(0)
         })
     }
     /// ServerPlayer.adjustSpawnLocation for a server's new player: where
@@ -335,7 +435,7 @@ impl Game<'_> {
     /// stand in one spot. Vanilla waits for each candidate's chunk; a server
     /// tick can't, so a candidate in a chunk not loaded yet is passed over,
     /// and `spawn` stays when the search never reaches a loaded column.
-    pub(super) fn server_player_spawn(&self, spawn: [f64; 3]) -> [f64; 3] {
+    pub(super) fn server_player_spawn(&mut self, spawn: [f64; 3]) -> [f64; 3] {
         let suggestion = spawn.map(|v| v.floor() as i32);
         let mut finder = self.spawn_finder(suggestion);
         while let Some(candidate) = finder.next_candidate() {
@@ -376,15 +476,12 @@ impl Game<'_> {
     /// PlayerSpawnFinder.fixupSpawnHeight: up out of anything solid, then
     /// down onto the ground.
     fn fixup_spawn_height(&self, pos: [i32; 3]) -> Vec3 {
-        let [x, mut y, z] = pos;
-        while !self.player_fits([x, y, z]) && y < self.world.top_y() - 1 {
-            y += 1;
-        }
-        y -= 1;
-        while self.player_fits([x, y, z]) && y > self.world.bottom_y() {
-            y -= 1;
-        }
-        bottom_center([x, y + 1, z])
+        bottom_center(horizon_gameplay::initial_spawn::fixup_height(
+            pos,
+            self.world.bottom_y(),
+            self.world.top_y(),
+            |at| self.player_fits(at),
+        ))
     }
 }
 
@@ -395,4 +492,133 @@ fn bottom_center(pos: [i32; 3]) -> Vec3 {
         f64::from(pos[1]),
         f64::from(pos[2]) + 0.5,
     )
+}
+
+#[cfg(test)]
+mod preset_spawn_tests {
+    use super::*;
+    use crate::game::api_values::install_parts;
+    use mod_api::{
+        CreateSpawnPositionEvent, Flow, Hooks, ModEntry, PresetSpawnCenter, Registrar,
+        RegistrationContext, ServerHost,
+    };
+
+    struct Islands;
+    impl PresetSpawnCenter for Islands {
+        fn center(&self, seed: i64, stem: &mod_api::Compound) -> Option<[i32; 2]> {
+            let Tag::Int(x) = stem.get(&"generator".into())?.get("island_x")? else {
+                return None;
+            };
+            Some([*x, i32::try_from(seed).ok()?])
+        }
+    }
+
+    struct Registers(&'static [&'static str]);
+    #[mod_api::__subscriptions]
+    impl Hooks for Registers {
+        fn register(&self, r: &mut dyn Registrar, _: &RegistrationContext) {
+            for name in self.0 {
+                r.register_preset_spawn_center(name, Islands);
+            }
+        }
+    }
+
+    struct FinalSpawn;
+    #[mod_api::__subscriptions]
+    impl Hooks for FinalSpawn {
+        fn create_spawn_position(
+            &self,
+            _: &mut dyn ServerHost,
+            event: &mut CreateSpawnPositionEvent<'_>,
+        ) -> Flow {
+            *event.position = [217, 90, -47];
+            *event.rotation = [19.0, -12.0];
+            Flow::Cancel
+        }
+    }
+
+    fn settings(preset: &str, x: i32) -> Tag {
+        let generator = Tag::compound([("island_x", Tag::Int(x))]);
+        let stem = Tag::compound([("generator", generator)]);
+        Tag::compound([
+            ("horizon:world_preset", Tag::String(preset.into())),
+            ("dimensions", Tag::compound([("minecraft:overworld", stem)])),
+        ])
+    }
+
+    #[test]
+    fn only_the_matching_preset_moves_the_search_and_each_world_supplies_its_stem() {
+        install_parts(&[ModEntry::new("test", Box::new(Registers(&["islands"])))]).unwrap();
+        let mut border = horizon_client::worldborder::WorldBorder::default();
+        let first = settings("test:islands", -17);
+        let second = settings("test:islands", 4104);
+        assert_eq!(
+            preset_spawn_chunk(&first, -1, &border),
+            Some(ChunkPos::new(-2, -1))
+        );
+        assert_eq!(
+            preset_spawn_chunk(&second, -1, &border),
+            Some(ChunkPos::new(256, -1))
+        );
+        assert_eq!(
+            preset_spawn_chunk(&first, 16, &border),
+            Some(ChunkPos::new(-2, 1))
+        );
+        assert_eq!(preset_spawn_chunk(&first, i64::MAX, &border), None);
+        assert_eq!(
+            preset_spawn_chunk(&settings("test:other", 12), -1, &border),
+            None
+        );
+        assert_eq!(
+            preset_spawn_chunk(&settings("minecraft:normal", 12), -1, &border),
+            None
+        );
+        assert_eq!(preset_spawn_chunk(&Tag::End, -1, &border), None);
+        border.set_size(96.0);
+        assert_eq!(preset_spawn_chunk(&second, -1, &border), None);
+        assert_eq!(
+            preset_spawn_chunk(&first, -1, &border),
+            Some(ChunkPos::new(-2, -1))
+        );
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn a_cancelled_spawn_takes_precedence_over_a_saved_search_center() {
+        let mods: mod_api::Mods = vec![
+            ModEntry::new("test", Box::new(Registers(&["islands"]))),
+            ModEntry::new("final_spawn", Box::new(FinalSpawn)),
+        ]
+        .into();
+        mod_platform::testing::with_mods(mods.clone(), || {
+            install_parts(&mods).unwrap();
+            crate::game::native_entity_refs::tests::with_game(|game| {
+                let scratch = tempfile::tempdir().unwrap();
+                game.world_root = scratch.path().into();
+                game.level.seed = -1;
+                let data = scratch.path().join("data/minecraft");
+                std::fs::create_dir_all(&data).unwrap();
+                horizon_client::save::write_dat(
+                    &data.join("world_gen_settings.dat"),
+                    Tag::compound([("data", settings("test:islands", -17))]),
+                )
+                .unwrap();
+                assert_eq!(game.spawn_origin().unwrap(), ((-2, -1), 64));
+                assert_eq!(game.find_world_spawn().unwrap(), Some([217, 90, -47]));
+                assert_eq!(game.level.world_spawn_angle, [19.0, -12.0]);
+            });
+        });
+    }
+
+    #[test]
+    fn duplicate_and_unowned_spawn_centers_are_refused() {
+        for names in [
+            &["islands", "test:islands"][..],
+            &["other:islands"],
+            &["minecraft:normal"],
+            &["../islands"],
+        ] {
+            assert!(install_parts(&[ModEntry::new("test", Box::new(Registers(names)))]).is_err());
+        }
+    }
 }

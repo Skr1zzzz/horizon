@@ -7,7 +7,7 @@ use super::*;
 use crate::glass_ui::{self as ui, white};
 use horizon_launcher::instances::{self, Channel, Icon, Instance};
 use horizon_launcher::loaders::Kind as Loader;
-use horizon_launcher::nightly::{stable_builds, StableBuild};
+use horizon_launcher::nightly::{latest_for, stable_builds, StableBuild};
 use horizon_theme::glass::{fill, ink, radius};
 use new_instance::{NewKind, VersionList};
 use servers_page::Field;
@@ -272,23 +272,27 @@ impl Launcher {
         d.pin.clone().or_else(|| self.followed_version(d.channel))
     }
 
-    /// The version an instance that keeps none plays: on Stable the newest stable build (Create
-    /// installs it), on Nightly the launcher's, or with none installed yet, the newest Nightly.
-    fn followed_version(&self, channel: Channel) -> Option<String> {
-        let nightly = || {
-            self.launcher_version()
-                .cloned()
-                .or_else(|| self.horizon_choices().into_iter().next())
-        };
-        match channel {
-            Channel::Stable => self
-                .stable_builds()
-                .into_iter()
-                .next()
-                .map(|b| b.tag)
-                .or_else(nightly),
-            Channel::Nightly => nightly(),
+    /// The installed version an unpinned draft plays today.
+    pub(super) fn followed_version(&self, channel: Channel) -> Option<String> {
+        latest_for(channel, &self.installed, self.settings.selected.as_deref())
+    }
+
+    /// A saved pin may need a download. Saving on Stable can also fetch the offered build,
+    /// or when nothing is installed, saving on either channel can fetch its first build.
+    pub(super) fn draft_download(&self) -> Option<Release> {
+        let draft = self.instances.dialog.as_ref()?;
+        let tag = match (&draft.pin, draft.channel) {
+            (Some(tag), _) => Some(tag.clone()),
+            (None, Channel::Stable) => self.stable_builds().into_iter().next().map(|b| b.tag),
+            (None, Channel::Nightly) => None,
         }
+        .or_else(|| {
+            self.installed
+                .is_empty()
+                .then(|| self.horizon_choices().into_iter().next())
+                .flatten()
+        })?;
+        self.release_to_install(&tag)
     }
 
     /// The Stable channel's builds, newest first (none until the release list is here).
@@ -302,11 +306,10 @@ impl Launcher {
     /// Whether Home's Stable update has to wait: another download runs or is queued, and the
     /// update never replaces it.
     pub(super) fn stable_update_waits(&self) -> bool {
-        self.installing.is_some() || self.install_next.is_some()
+        self.installing.is_some() || !self.install_queue.is_empty()
     }
 
-    /// Home's Stable update: installed for the instance, so the version picked on Versions, which
-    /// Nightly instances follow, stays; never while another download runs or is queued.
+    /// Home's Stable update is installed for the instance when no other download is pending.
     pub(super) fn install_stable_update(&mut self, release: Release) {
         if !self.stable_update_waits() {
             self.stable_install = Some(release.clone());
@@ -571,7 +574,7 @@ impl Launcher {
                     "New instance"
                 })),
             )
-            .child(
+            .child(keyboard(
                 div()
                     .id("aside-instance-icon")
                     .mt(px(24.))
@@ -581,7 +584,8 @@ impl Launcher {
                         this.choose_instance_picture(cx);
                     }))
                     .child(icon),
-            )
+                &self.theme,
+            ))
             .child(
                 div()
                     .mt(px(20.))
@@ -788,12 +792,6 @@ fn native_base(tag: &str) -> Option<String> {
             .or_insert_with(|| native_mods::about(tag).map(|about| about.base))
             .clone()
     })
-}
-
-/// A build's commit, for the details under its name: `4baa571` of `nightly-2026-10-29-4baa571`.
-fn version_commit(tag: &str) -> Option<&str> {
-    horizon_launcher::nightly::date_of(tag)?;
-    tag.get(17..).filter(|c| !c.is_empty())
 }
 
 impl Launcher {
@@ -1033,196 +1031,6 @@ impl Launcher {
             .child(buttons.flex_none())
     }
 
-    /// Horizon's version: the channel (Stable or Nightly), then a dropdown of its builds, newest
-    /// first, under "Latest" (which follows each new one). Any other pick is kept, and installed
-    /// on Create when it isn't yet.
-    pub(super) fn horizon_versions(&mut self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        let soft = self.look.accent_soft;
-        let Some(d) = self.instances.dialog.as_ref() else {
-            return div();
-        };
-        let (channel, pin) = (d.channel, d.pin.clone());
-        let open = self.version_menu;
-        let stable = self.stable_builds();
-        let all = self.horizon_choices();
-        let nightly = |tag: &String| horizon_launcher::nightly::date_of(tag).is_some();
-        let builds: Vec<String> = match channel {
-            Channel::Stable => stable.iter().map(|b| b.tag.clone()).collect(),
-            Channel::Nightly => all.iter().filter(|t| nightly(t)).cloned().collect(),
-        };
-        // Developer and imported builds, and a kept one this channel doesn't list.
-        let mut others: Vec<String> = all
-            .into_iter()
-            .filter(|t| !nightly(t) && !builds.contains(t))
-            .collect();
-        if let Some(p) = pin
-            .as_ref()
-            .filter(|p| !builds.contains(p) && !others.contains(p))
-        {
-            others.push(p.clone());
-        }
-        let name = |tag: &str| match stable
-            .iter()
-            .find(|b| b.tag == tag && channel == Channel::Stable)
-            .and_then(|b| b.week.as_deref())
-        {
-            Some(week) => trf(
-                "Week of {date}",
-                &[("date", &glass_versions::published(week, ""))],
-            ),
-            None => self.version_label(tag),
-        };
-        let this = cx.entity().downgrade();
-        let segs = ui::segments(
-            "instance-channel",
-            &[(Channel::Stable, "Stable"), (Channel::Nightly, "Nightly")],
-            channel,
-            &t,
-            move |pick, _, cx| {
-                let _ = this.update(cx, |this, cx| {
-                    if let Some(d) = this.instances.dialog.as_mut().filter(|d| d.channel != pick) {
-                        // A kept build of the other channel would be odd: follow its latest.
-                        d.channel = pick;
-                        d.pin = None;
-                    }
-                    this.version_menu = false;
-                    cx.notify();
-                });
-            },
-        );
-        // Latest on Nightly plays the version picked on Versions: an older one Use picked is
-        // named, never called the latest.
-        let held = self
-            .held_version()
-            .filter(|_| channel == Channel::Nightly)
-            .map(|tag| self.version_name(tag));
-        // The way back through Versions is only for an instance following Latest, not one that
-        // keeps its own build.
-        let note =
-            ui::text(13., FontWeight::NORMAL, ink::QUIET)
-                .child(match (channel, held.as_ref().filter(|_| pin.is_none())) {
-                (Channel::Stable, _) => tr("One build a week, fewer surprises").to_string(),
-                (Channel::Nightly, None) => tr("Every day's build: newest, may break").to_string(),
-                (Channel::Nightly, Some(_)) => tr(
-                    "Every day's build. Another version was picked on Versions: press Use on the \
-                     newest there to follow new ones again.",
-                )
-                .to_string(),
-            });
-        let current = match (&pin, &held) {
-            (None, Some(held)) => trf("{version} (picked on Versions)", &[("version", held)]),
-            (None, None) => tr("Latest").to_string(),
-            (Some(p), _) => name(p),
-        };
-        let button = keyboard(
-            div()
-                .id("horizon-version-menu")
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(12.))
-                .h(px(44.))
-                .px(px(14.))
-                .rounded(px(radius::CONTROL))
-                .border_1()
-                .border_color(white(ui::edge::REST))
-                .bg(white(if open { fill::ACTIVE } else { 0.06 }))
-                .cursor_pointer()
-                .relative()
-                .when(!open, |d| {
-                    d.child(ui::back_edge(radius::CONTROL, 0.06, true))
-                })
-                .child(
-                    ui::text(14., FontWeight::MEDIUM, ink::FULL)
-                        .min_w_0()
-                        .truncate()
-                        .child(trf("Game version: {label}", &[("label", &current)])),
-                )
-                .child(ui::icon("arrow-down-01", 16., white(ink::NOTE)))
-                .on_click(cx.listener(|this, _: &ClickEvent, _, cx| {
-                    this.version_menu = !this.version_menu;
-                    cx.notify();
-                })),
-            &t,
-        );
-        let row = |id: String, on: bool, title: String, note: String, pick: Option<String>| {
-            list_choice(id, on, &t)
-                .py(px(10.))
-                .child(choice_text(title, note).flex_1())
-                .child(tick(on, soft))
-                .on_click(cx.listener(move |this, _: &ClickEvent, _, cx| {
-                    if let Some(d) = &mut this.instances.dialog {
-                        d.pin = pick.clone();
-                    }
-                    this.version_menu = false;
-                    cx.notify();
-                }))
-        };
-        let mut rows = vec![row(
-            "horizon-version-latest".into(),
-            pin.is_none(),
-            tr("Latest").into(),
-            match &held {
-                Some(held) => trf(
-                    "Playing {version}, picked on Versions",
-                    &[("version", held)],
-                ),
-                None => tr("Moves to each new one").into(),
-            },
-            None,
-        )];
-        for tag in &builds {
-            rows.push(row(
-                format!("horizon-version-{tag}"),
-                pin.as_ref() == Some(tag),
-                name(tag),
-                version_commit(tag).unwrap_or_default().to_string(),
-                Some(tag.clone()),
-            ));
-        }
-        let mut list = list_box("horizon-versions", 260.).children(rows);
-        if !others.is_empty() {
-            list = list.child(
-                ui::text(12., FontWeight::MEDIUM, ink::QUIET)
-                    .px(px(16.))
-                    .pt(px(10.))
-                    .pb(px(4.))
-                    .child(tr("Other builds")),
-            );
-            for tag in &others {
-                list = list.child(row(
-                    format!("horizon-version-{tag}"),
-                    pin.as_ref() == Some(tag),
-                    self.version_label(tag),
-                    String::new(),
-                    Some(tag.clone()),
-                ));
-            }
-        }
-        if builds.is_empty() && others.is_empty() {
-            let empty = match &self.releases {
-                Load::Loading => tr("Loading releases…"),
-                _ => tr("No version installed"),
-            };
-            list = list.child(
-                ui::text(13., FontWeight::NORMAL, ink::QUIET)
-                    .px(px(16.))
-                    .py(px(10.))
-                    .child(empty),
-            );
-        }
-        let body = div()
-            .flex()
-            .flex_col()
-            .gap(px(8.))
-            .child(div().flex().child(segs))
-            .child(note)
-            .child(div().mt(px(6.)).child(button))
-            .children(open.then_some(list));
-        section(tr("Version").into(), None, body)
-    }
-
     /// Empty, or a copy of the selected instance.
     fn start_from(&mut self, copy: bool, cx: &mut Context<Self>) -> Div {
         let t = self.theme;
@@ -1455,6 +1263,7 @@ mod tests {
             asset: asset.then(|| ("horizon.tar.gz".into(), 1)),
             prerelease: false,
             nightly: nightly.then(|| "nightly".into()),
+            minecraft: None,
         }
     }
 

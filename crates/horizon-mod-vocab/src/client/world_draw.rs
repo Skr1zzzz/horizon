@@ -64,6 +64,220 @@ impl WorldQuad {
     }
 }
 
+/// A beacon's beam (`BeaconRenderer.submitBeaconBeam`): its rotating core and translucent glow,
+/// scrolling as a beacon's do, `height` blocks up from `base`, the centre of its foot.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct WorldBeam {
+    /// The centre of the beam's foot in blocks, before camera subtraction.
+    pub base: [f64; 3],
+    /// Blocks up from `base`, at most 2048 as a beacon's last section.
+    pub height: u32,
+    /// Packed 0xAARRGGBB color: the alpha scales the beacon's own, an opaque core and a faint glow.
+    pub color: u32,
+    /// Occlusion behavior.
+    pub depth: WorldDepth,
+}
+impl WorldBeam {
+    /// Describe a beam; the draw context validates it when submitting it.
+    pub fn new(base: [f64; 3], height: u32, color: u32, depth: WorldDepth) -> Self {
+        Self {
+            base,
+            height,
+            color,
+            depth,
+        }
+    }
+}
+
+/// One line of text in the game's font, facing the camera and centred on `at`, as a name tag.
+#[derive(Clone, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct WorldText {
+    /// The text's centre in blocks, before camera subtraction.
+    pub at: [f64; 3],
+    /// The line drawn, unstyled.
+    pub text: String,
+    /// Packed 0xAARRGGBB color, including alpha.
+    pub color: u32,
+    /// A name tag's size times this, above zero.
+    pub scale: f32,
+    /// Grows with the distance from the camera, keeping the size on screen it has 8 blocks away.
+    pub scale_with_distance: bool,
+    /// A name tag's translucent black behind the text.
+    pub background: bool,
+    /// Occlusion behavior.
+    pub depth: WorldDepth,
+}
+impl WorldText {
+    /// Text of a name tag's size, without a background; the draw context validates it when
+    /// submitting it.
+    pub fn new(at: [f64; 3], text: impl Into<String>, color: u32, depth: WorldDepth) -> Self {
+        Self {
+            at,
+            text: text.into(),
+            color,
+            scale: 1.0,
+            scale_with_distance: false,
+            background: false,
+            depth,
+        }
+    }
+    /// A name tag's size times `scale`.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+    /// Keep its size on screen as it moves away ([`Self::scale_with_distance`]).
+    pub fn scale_with_distance(mut self) -> Self {
+        self.scale_with_distance = true;
+        self
+    }
+    /// On a name tag's background ([`Self::background`]).
+    pub fn background(mut self) -> Self {
+        self.background = true;
+        self
+    }
+    /// Extract the per-draw placement fields for drawing a [`PreparedWorldTextRef`].
+    pub fn placement(&self) -> WorldTextPlacement {
+        WorldTextPlacement {
+            at: self.at,
+            scale: self.scale,
+            scale_with_distance: self.scale_with_distance,
+            depth: self.depth,
+        }
+    }
+}
+
+/// Where and how to draw a [`PreparedWorldTextRef`] in a world view.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct WorldTextPlacement {
+    /// The text's centre in blocks, before camera subtraction.
+    pub at: [f64; 3],
+    /// A name tag's size times this, above zero.
+    pub scale: f32,
+    /// Grows with the distance from the camera, keeping the size on screen it has 8 blocks away.
+    pub scale_with_distance: bool,
+    /// Occlusion behavior.
+    pub depth: WorldDepth,
+}
+impl WorldTextPlacement {
+    /// Placement at name tag size (`scale = 1.0`, fixed world size).
+    pub fn new(at: [f64; 3], depth: WorldDepth) -> Self {
+        Self {
+            at,
+            scale: 1.0,
+            scale_with_distance: false,
+            depth,
+        }
+    }
+    /// A name tag's size times `scale`.
+    pub fn scale(mut self, scale: f32) -> Self {
+        self.scale = scale;
+        self
+    }
+    /// Keep its size on screen as it moves away ([`Self::scale_with_distance`]).
+    pub fn scale_with_distance(mut self) -> Self {
+        self.scale_with_distance = true;
+        self
+    }
+}
+
+/// Laid-out dimensions and quad count of a [`PreparedWorldTextRef`] in font pixels.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct PreparedWorldTextBounds {
+    /// Total advance width of the line in font pixels.
+    pub width: f32,
+    /// Line height in font pixels.
+    pub height: f32,
+    /// Minimum `[x, y]` corner of the laid-out quads in font pixels, relative to the line's anchor.
+    pub min: [f32; 2],
+    /// Maximum `[x, y]` corner of the laid-out quads in font pixels, relative to the line's anchor.
+    pub max: [f32; 2],
+    /// Number of world quads emitted per draw (glyph quads plus the background quad when enabled).
+    pub quads: u32,
+}
+impl PreparedWorldTextBounds {
+    /// Describe laid-out dimensions and quad count.
+    pub fn new(width: f32, height: f32, min: [f32; 2], max: [f32; 2], quads: u32) -> Self {
+        Self {
+            width,
+            height,
+            min,
+            max,
+            quads,
+        }
+    }
+}
+
+/// Why a prepared world text operation was refused. Errors leave storage and view unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum PreparedWorldTextError {
+    /// The handle belongs to another mod, was destroyed, its owner was disabled,
+    /// or resources, fonts, or language reloaded since it was prepared.
+    /// Re-enabling or slot reuse cannot revive it.
+    Stale,
+    /// The calling mod's prepared world text capacity would be exceeded.
+    CapacityExceeded,
+    /// Submitting the prepared text to the view was refused.
+    Draw(DrawError),
+}
+impl From<DrawError> for PreparedWorldTextError {
+    fn from(error: DrawError) -> Self {
+        Self::Draw(error)
+    }
+}
+
+/// A retained, laid-out line of world text owned by the calling mod.
+///
+/// Created with [`crate::ClientHost::prepare_world_text`] and drawn repeatedly through
+/// [`crate::WorldDrawContext::prepared_text`] without re-running font layout, bidi shaping,
+/// or glyph lookup on each frame. Valid until [`destroy`](Self::destroy), owner mod disable,
+/// world close, or a resource, font, or language change invalidates the cached atlas state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, horizon_mod_api_macros::Wire)]
+// exhaustive: only the engine creates handles
+pub struct PreparedWorldTextRef(pub(crate) u64, pub(crate) u32);
+
+impl PreparedWorldTextRef {
+    pub(crate) fn from_parts(generation: u64, slot: u32) -> Result<Self, &'static str> {
+        if generation == 0 {
+            return Err("unpublished prepared world text generation");
+        }
+        Ok(Self(generation, slot))
+    }
+    /// Query the laid-out font-pixel bounds and quad count of this prepared line.
+    pub fn bounds(
+        self,
+        host: &dyn crate::ClientHost,
+    ) -> Result<PreparedWorldTextBounds, PreparedWorldTextError> {
+        host.prepared_world_text_bounds(self)
+    }
+    /// Retire this handle and release its cached glyph quads immediately.
+    /// Already submitted quads remain in the current view. Later operations, including another
+    /// destroy, return [`PreparedWorldTextError::Stale`]; a new line cannot revive this handle.
+    pub fn destroy(self, host: &dyn crate::ClientHost) -> Result<(), PreparedWorldTextError> {
+        host.destroy_prepared_world_text(self)
+    }
+}
+
+impl crate::__private::game::Fields for PreparedWorldTextRef {
+    type Fields<'a> = crate::__private::game::ModelRefFields;
+    fn fields(&self) -> Self::Fields<'_> {
+        crate::__private::game::ModelRefFields {
+            generation: self.0,
+            slot: self.1,
+        }
+    }
+}
+
 /// Why a whole geometry batch was refused; nothing from that batch was appended.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
@@ -71,7 +285,7 @@ impl WorldQuad {
 pub enum DrawError {
     /// A coordinate or width is not finite, or a camera-relative coordinate overflows f32.
     NonFinite,
-    /// A finite line width is zero or negative.
+    /// A finite line width or text scale is zero or negative.
     InvalidWidth,
     /// The batch would exceed this view's setup-time capacity.
     CapacityExceeded,

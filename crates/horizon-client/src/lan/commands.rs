@@ -67,6 +67,38 @@ pub(super) fn with_session_tools(extra: &Value) -> Value {
     root
 }
 
+/// Advertise forensic tools only when the server has a provenance sink.
+pub(super) fn with_provenance_tools(extra: &mut Value, level: u8, quarantine: bool) {
+    extra["children"]["antidupe"] = serde_json::json!({
+        "type": "literal",
+        "permissions": {"permission": {"level": level}},
+        "children": {
+            "status": {"type": "literal", "executable": true},
+            "trace": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "quarantine": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "release": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "brigadier:string",
+                       "properties": {"type": "word"}, "executable": true}
+            }},
+            "alerts": {"type": "literal", "executable": true, "children": {
+                "limit": {"type": "argument", "parser": "brigadier:integer",
+                          "properties": {"min": 1}, "executable": true}
+            }}
+        }
+    });
+    if !quarantine && let Some(children) = extra["children"]["antidupe"]["children"].as_object_mut()
+    {
+        children.remove("quarantine");
+        children.remove("release");
+    }
+}
+
 /// A node of the filtered tree.
 struct Node {
     name: String,
@@ -81,7 +113,11 @@ struct Node {
 
 /// PermissionLevel names in the report's requirements.
 fn required_level(node: &Value) -> u8 {
-    match node["permissions"]["permission"]["level"].as_str() {
+    let permission = &node["permissions"]["permission"]["level"];
+    if let Some(level) = permission.as_u64() {
+        return u8::try_from(level).unwrap_or(u8::MAX);
+    }
+    match permission.as_str() {
         Some("moderators") => 1,
         Some("gamemasters") => 2,
         Some("admins") => 3,
@@ -193,7 +229,15 @@ impl CommandTree {
             root.get_mut("children").and_then(Value::as_object_mut),
             extra.get("children").and_then(Value::as_object),
         ) {
-            children.retain(|name, _| !mods.contains_key(name));
+            // A vanilla root of a mod's name is the mod's now, and so are vanilla's aliases of it
+            // (`tp` for `teleport`): the server's dispatcher drops both (`remove_roots`).
+            children.retain(|name, node| {
+                let alias_of = node
+                    .get("redirect")
+                    .and_then(|path| path.get(0))
+                    .and_then(Value::as_str);
+                !mods.contains_key(name) && !alias_of.is_some_and(|root| mods.contains_key(root))
+            });
         }
         for root in [&root, extra, &horizon] {
             fill(
@@ -510,6 +554,33 @@ mod tests {
         assert!(stop.executable, "without a mod's root vanilla's is sent");
     }
 
+    /// A vanilla alias of a root a mod took over goes with it: the client is sent the mod's
+    /// `teleport` and no `tp`, which the server's dispatcher no longer has either.
+    #[test]
+    fn a_taken_roots_vanilla_alias_is_not_sent() {
+        let report: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "teleport":{"type":"literal","executable":true},
+                "tp":{"type":"literal","redirect":["teleport"]},
+                "tell":{"type":"literal","redirect":["me"]},
+                "me":{"type":"literal","executable":true}}}"#,
+        )
+        .unwrap();
+        let mods: Value = serde_json::from_str(
+            r#"{"type":"root","children":{
+                "teleport":{"type":"literal","children":{"far":{"type":"literal","executable":true}}}}}"#,
+        )
+        .unwrap();
+        let tree = CommandTree { root: report };
+        let packet = tree.packet_with(4, true, &Builtin::default(), &mods);
+        let names: Vec<_> = packet.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert!(!names.contains(&"tp"), "{names:?}");
+        assert!(
+            names.contains(&"far") && names.contains(&"tell"),
+            "{names:?}"
+        );
+    }
+
     #[test]
     fn levels_filter_and_redirects_resolve() {
         let report: Value = serde_json::from_str(
@@ -620,6 +691,31 @@ mod tests {
         assert!(
             dispatcher
                 .parse("machine use press", &registries)
+                .executable()
+                .is_ok()
+        );
+
+        let id_mods = serde_json::json!({"type": "root", "children": {
+            "modifier": {"type": "literal", "children": {
+                "id": {"type": "argument", "parser": "minecraft:resource_location",
+                    "custom_argument": "test:modifier",
+                    "suggestions": "minecraft:ask_server", "executable": true}
+            }}
+        }});
+        let id_packet = tree.packet_with(0, true, &builtin, &id_mods);
+        let id_node = id_packet.nodes.iter().find(|n| n.name == "id").unwrap();
+        assert_eq!(id_node.suggestions.as_deref(), Some("minecraft:ask_server"));
+        let (parser_id, parser_properties) = id_node.parser.as_ref().unwrap();
+        assert_eq!(
+            horizon_protocol::packets::play::ARGUMENT_TYPES[*parser_id as usize],
+            "minecraft:resource_location"
+        );
+        assert!(parser_properties.is_empty());
+        let id_dispatcher =
+            crate::command::network::from_packet(&id_packet, &crate::command::Dispatcher::new());
+        assert!(
+            id_dispatcher
+                .parse("modifier tconstruct:haste", &registries)
                 .executable()
                 .is_ok()
         );

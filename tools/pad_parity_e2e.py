@@ -145,6 +145,9 @@ def gameplay_drop(args, device):
         if device == 'keyboard':
             game.ctl('key', 'ctrl', 'down')
             game.ctl('key', 'q', 'tap')
+            # In play a key press waits for its tick (`handleKeybinds`), which reads Control then:
+            # let go before it and Q throws one item, not the stack.
+            game.ctl('wait', 5)
             game.ctl('key', 'ctrl', 'up')
         else:
             # Held past the stack threshold: Ctrl+Q has no button of its own.
@@ -185,7 +188,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument('--game', type=Path, default=lab.cargo_target() / f'fast/horizon-client{EXE}')
     parser.add_argument('--ctl', type=Path, default=lab.cargo_target() / f'fast/horizon-ctl{EXE}')
-    parser.add_argument('--resources', type=Path, default=ROOT / '.local/horizon-client/26.3')
+    parser.add_argument('--resources', type=Path, default=lab.RESOURCES)
     parser.add_argument('--only', nargs='*', choices=sorted(CASES), help='run only these cases')
     args = parser.parse_args()
     args.game, args.ctl, args.resources = args.game.resolve(), args.ctl.resolve(), args.resources.resolve()

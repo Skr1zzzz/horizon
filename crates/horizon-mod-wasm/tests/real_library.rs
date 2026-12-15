@@ -2,8 +2,6 @@
 //! Its own test binary: the game's points registry is process-global and sealed once.
 // Generated fixtures exercise every shape; TODO(arismoko/horizon#2273): make the generator emit clippy-clean code.
 #![allow(clippy::all, unused_comparisons, unreachable_patterns, dead_code)]
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
 use horizon_mod_package::manifest::Package;
 use horizon_mod_wasm::{WasmPackage, load};
 
@@ -58,12 +56,6 @@ fn real_library_dependency() {
         replaced[0].manifest.wasm = Some(serde_json::from_value(manifest).unwrap());
         let refused = load(&std::fs::read(&std).unwrap(), replaced);
         assert!(refused.refused.iter().any(|(_, r)| matches!(r, horizon_mod_wasm::Refusal::LinkedAgainst { dependency } if dependency == "wasm_test_library")));
-        if !mod_points::STAGED {
-            // Fresh no-points variants retain the same library links, statics and Parts.
-            for package in &mut packages {
-                package.manifest.inject.clear();
-            }
-        }
         let loaded = load(&std::fs::read(std).unwrap(), packages);
         assert!(loaded.refused.is_empty(), "{:?}", loaded.refused);
         assert_eq!(loaded.mods.len(), 3);
@@ -105,17 +97,6 @@ fn real_library_dependency() {
                 "one static, including its address"
             );
         });
-        if !mod_points::STAGED {
-            return;
-        }
-        mod_points::__private::seal();
-        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
-        let mut args = mod_points::TickArgs::__new();
-        horizon_engine_slots::dispatch::tick(mod_api::HostSide::Server(&mut Quiet), &mut args);
-        assert!(
-            args.cancel,
-            "only the dependent package owns the tick registration"
-        );
     })
 }
 

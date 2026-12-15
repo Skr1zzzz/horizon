@@ -13,30 +13,24 @@ const POSTPROCESS_FLAGS: i32 = 276;
 
 impl Game<'_> {
     pub(super) fn postprocess_chunks(&mut self) -> Result<()> {
-        let ready: Vec<(i32, i32)> = self
-            .world
-            .chunks
-            .iter()
-            .filter(|(_, c)| c.lit && !c.postprocess.is_empty())
-            .map(|(k, _)| *k)
-            .filter(|&(x, z)| {
-                (-1..=1)
-                    .all(|dz| (-1..=1).all(|dx| self.world.chunks.contains_key(&(x + dx, z + dz))))
-            })
-            .collect();
+        // The lit chunks with marks left whose 3×3 columns are resident, kept
+        // between ticks instead of scanned (#11755); `ready` comes back sorted.
+        let mut ready = self.postprocess_ready.ready(&self.world.chunks);
         if ready.is_empty() {
             return Ok(());
         }
+        ready.sort_unstable();
         // The ticks the marks schedule go to the chunks' containers, which a
         // chunk that arrived since the last tick doesn't have yet
         // (`LevelChunk.registerTickContainerInLevel` comes before
         // `postProcessGeneration`).
         self.sync_tick_chunks();
         for key in ready {
-            let Some(chunk) = self.world.chunks.get_mut(&key) else {
+            let Some(marks) = self.world.chunks.mutate_chunk(key, |chunk| {
+                std::mem::take(&mut Arc::make_mut(chunk).postprocess)
+            }) else {
                 continue;
             };
-            let marks = std::mem::take(&mut Arc::make_mut(chunk).postprocess);
             self.with_level(|b, level, ticks| {
                 for [x, y, z] in marks {
                     let pos = BlockPos::new(x, y, z);

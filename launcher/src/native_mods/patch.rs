@@ -157,12 +157,13 @@ pub(super) fn build(
     game: &Path,
     out: &Path,
     projects: &[api::Project<'_>],
-    rlibs: &HashMap<&str, PathBuf>,
+    rlibs: &HashMap<&str, super::prebuilt::Compiled>,
     crates: &HashMap<&str, String>,
     sdk: &Identity,
     rustc: impl Fn(&str) -> std::process::Command,
+    verbose: bool,
 ) -> Result<Option<Patch>, String> {
-    let Some(prepared) = prepare(rust, game, out, projects, sdk)? else {
+    let Some(prepared) = prepare(rust, game, out, projects, sdk, verbose)? else {
         return Ok(None);
     };
     // The patched crates, against the prebuilt game and the mods.
@@ -177,7 +178,7 @@ pub(super) fn build(
                 super::source_digest(bundle)
                     .ok_or(crate::i18n::tr("Could not hash patch inputs"))?,
             );
-            hash.update(fs::read(&rlibs[bundle.manifest.id.as_str()]).map_err(|e| e.to_string())?);
+            rlibs[bundle.manifest.id.as_str()].hash_link(&mut hash);
         }
         let fingerprint = format!("{:x}", hash.finalize());
         let saved = rlib.with_extension("fingerprint");
@@ -208,7 +209,11 @@ pub(super) fn build(
         }
         for bundle in &prepared.bundles {
             let id = bundle.manifest.id.as_str();
-            externs.push(format!("--extern\n{}={}", crates[id], rlibs[id].display()));
+            externs.push(format!(
+                "--extern\n{}={}",
+                crates[id],
+                rlibs[id].path.display()
+            ));
         }
         let argfile = out.join(format!("{name}.externs"));
         fs::write(&argfile, externs.join("\n"))
@@ -216,7 +221,7 @@ pub(super) fn build(
         let mut arg = std::ffi::OsString::from("@");
         arg.push(&argfile);
         cmd.arg(arg);
-        super::run(cmd, "Compiling the patched functions", |_| {})?;
+        super::run_verbose(cmd, "Compiling the patched functions", verbose, |_| {})?;
         fs::write(saved, fingerprint).map_err(|e| e.to_string())?;
         compiled.push((name.clone(), rlib));
     }
@@ -254,8 +259,16 @@ impl Prepared<'_> {
                 ("count", &self.count.to_string()),
                 ("rows", &self.rows.to_string()),
                 ("copy", &self.copied.as_millis().to_string()),
-                ("tool", &(self.applied - self.copied).as_millis().to_string()),
-                ("compile", &(self.started.elapsed() - self.applied).as_millis().to_string()),
+                (
+                    "tool",
+                    &(self.applied - self.copied).as_millis().to_string(),
+                ),
+                (
+                    "compile",
+                    &(self.started.elapsed() - self.applied)
+                        .as_millis()
+                        .to_string(),
+                ),
                 ("total", &self.started.elapsed().as_millis().to_string()),
             ],
         ))
@@ -399,6 +412,54 @@ fn function_index(game: &Path, commit: &str) -> Result<api_gen::functions::Funct
     index.checked().map_err(|e| format!("E_MIXIN_INDEX: {e}"))
 }
 
+/// Refuses any `OVERWRITE` mixin row whose target function fingerprint is missing or does not
+/// match the current function span's SHA-256 in `index`, printing the current fingerprint so the
+/// mod author can re-verify the overwritten body after a game update.
+fn check_overwrite_fingerprints(
+    bundles: &[&Bundle],
+    index: &api_gen::functions::FunctionIndex,
+) -> Result<(), String> {
+    use horizon_platform::mod_package::manifest::mixin::Kind;
+    let mut refusals = Vec::new();
+    for bundle in bundles {
+        for mixin in &bundle.native().mixin {
+            if mixin.kind != Kind::Overwrite {
+                continue;
+            }
+            let key = api_gen::functions::key(&mixin.target);
+            let Some(function) = index.functions.get(&key) else {
+                continue;
+            };
+            let owner = format!("{}:{}", bundle.manifest.id, mixin.id);
+            match mixin.fingerprint.as_deref() {
+                Some(pinned) if pinned == function.sha256 => {}
+                Some(pinned) => refusals.push(trf(
+                    "E_MIXIN_OVERWRITE_FINGERPRINT: {owner}: {target}: pinned fingerprint `{pinned}` does not match current `{current}`",
+                    &[
+                        ("owner", &owner),
+                        ("target", &mixin.target),
+                        ("pinned", pinned),
+                        ("current", &function.sha256),
+                    ],
+                )),
+                None => refusals.push(trf(
+                    "E_MIXIN_OVERWRITE_FINGERPRINT: {owner}: {target}: OVERWRITE mixin must pin fingerprint = \"{current}\"",
+                    &[
+                        ("owner", &owner),
+                        ("target", &mixin.target),
+                        ("current", &function.sha256),
+                    ],
+                )),
+            }
+        }
+    }
+    if refusals.is_empty() {
+        Ok(())
+    } else {
+        Err(refusals.join("\n"))
+    }
+}
+
 /// Copies, generates and transforms the patch crates for `projects` into `out`, without
 /// compiling them; `None` when no mod has a mixin, module, bridge or loop.
 pub(super) fn prepare<'a>(
@@ -407,6 +468,7 @@ pub(super) fn prepare<'a>(
     out: &Path,
     projects: &[api::Project<'a>],
     sdk: &Identity,
+    verbose: bool,
 ) -> Result<Option<Prepared<'a>>, String> {
     let bundles: Vec<&Bundle> = projects
         .iter()
@@ -445,11 +507,12 @@ pub(super) fn prepare<'a>(
     let tool = if rows.is_empty() {
         None
     } else {
-        Some(super::mixins_patch::tool(rust, &|_| {})?)
+        Some(super::mixins_patch::tool(rust, &|_| {}, verbose)?)
     };
-    let source = super::source(sdk.commit())?;
+    let source = super::source_until(sdk.commit(), &super::check_cancelled)?;
     let started = std::time::Instant::now();
     let index = function_index(game, sdk.commit())?;
+    check_overwrite_fingerprints(&bundles, &index)?;
     // A filled loop's entry, or one whose loop function has rows, is copied like a mixin's target,
     // with the loop's body.
     let targets: Vec<String> = rows
@@ -518,7 +581,9 @@ pub(super) fn prepare<'a>(
         fs::create_dir_all(package.join("src")).map_err(|e| e.to_string())?;
         write(
             package.join("Cargo.toml"),
-            &format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"),
+            &format!(
+                "[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2024\"\n\n[lib]\npath = \"src/lib.rs\"\n"
+            ),
         )?;
         write(package.join("src/lib.rs"), lib)?;
     }
@@ -534,6 +599,8 @@ pub(super) fn prepare<'a>(
         let mut rows = bundle.native().mixin.clone();
         for row in &mut rows {
             row.target = ids[row.target.as_str()].to_owned();
+            // Launcher-checked pin; horizon-mixins does not accept a `fingerprint` key.
+            row.fingerprint = None;
         }
         let mut manifest = toml::Table::new();
         manifest.insert(
@@ -566,9 +633,10 @@ pub(super) fn prepare<'a>(
     clear_output_dir(&patched)?;
     // With no rows (only modules or bridges), the crate compiles as generated.
     let patched = if let Some(tool) = &tool {
-        super::run(
+        super::run_verbose(
             super::apply(rust, tool, &workspace, &mods, &patched),
             "Applying the mixins to their functions",
+            verbose,
             |_| {},
         )?;
         patched
@@ -722,6 +790,64 @@ mod refusal_tests {
         assert_eq!(
             super::target_refusal(&refused, &requests),
             "E_MIXIN_NOT_REPLACEABLE: first:before, second:after: game::tick: no slot"
+        );
+    }
+
+    #[test]
+    fn overwrite_fingerprint_pin_matches_or_prints_current_fingerprint() {
+        use horizon_platform::mod_package::manifest::{mixin, Manifest};
+        let current = "b".repeat(64);
+        let stale = "a".repeat(64);
+        let mut index = super::api_gen::functions::FunctionIndex::default();
+        index.functions.insert(
+            "horizon_client::game::Game::tick".into(),
+            super::api_gen::functions::Function {
+                module: "horizon_client::game".into(),
+                file: "crates/horizon-client/src/game.rs".into(),
+                span: [0, 10],
+                signature_hash: "sig".into(),
+                sha256: current.clone(),
+            },
+        );
+        let bundle_with = |fingerprint: Option<String>| {
+            let text = format!(
+                "id='sample'\nname='Sample'\nversion='1.0.0'\napi='0.2'\ncapabilities=['registries']\n[native]\ngame='26.3'\nhorizon='{0}'\nmixins='{0}'\n",
+                "c".repeat(40)
+            );
+            let mut manifest = Manifest::parse(&text).unwrap();
+            manifest.native.as_mut().unwrap().mixin.push(mixin::Mixin {
+                id: "replace_tick".into(),
+                target: "horizon_client::game::Game::tick".into(),
+                kind: mixin::Kind::Overwrite,
+                helper: "src/tick.rs".into(),
+                fingerprint,
+                options: toml::Table::new(),
+            });
+            super::Bundle {
+                dir: std::path::PathBuf::new(),
+                manifest,
+            }
+        };
+
+        let matched = bundle_with(Some(current.clone()));
+        super::check_overwrite_fingerprints(&[&matched], &index).unwrap();
+
+        let unpinned = bundle_with(None);
+        let err = super::check_overwrite_fingerprints(&[&unpinned], &index).unwrap_err();
+        assert!(
+            err.contains("E_MIXIN_OVERWRITE_FINGERPRINT")
+                && err.contains("sample:replace_tick")
+                && err.contains(&current),
+            "{err}"
+        );
+
+        let mismatched = bundle_with(Some(stale.clone()));
+        let err = super::check_overwrite_fingerprints(&[&mismatched], &index).unwrap_err();
+        assert!(
+            err.contains("E_MIXIN_OVERWRITE_FINGERPRINT")
+                && err.contains(&stale)
+                && err.contains(&current),
+            "{err}"
         );
     }
 }

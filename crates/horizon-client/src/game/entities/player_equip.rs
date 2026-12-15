@@ -81,7 +81,8 @@ impl Game<'_> {
                 horizon_client::item_sync::equip_sound(stack, self.items()),
             ))
         });
-        if let Some((true, sound)) = &equippable {
+        if let (Some(stack), Some((true, own))) = (new, &equippable) {
+            let sound = self.mod_equip_sound(stack, slot, own.clone());
             let sound = sound
                 .as_deref()
                 .unwrap_or("minecraft:item.armor.equip_generic");
@@ -181,7 +182,7 @@ mod tests {
     #[ignore = "daily"]
     fn a_swap_and_a_jab_in_one_tick_charge_on_the_last_item() {
         let mut resources = None;
-        let mut game = game(&mut resources);
+        let (mut game, _rx) = game(&mut resources);
         game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
             guest.inventory[1] = Some(ItemStack::new("minecraft:iron_spear", 1))
         });
@@ -193,16 +194,12 @@ mod tests {
             game.as_guest(2, |g| {
                 (
                     g.main_hand_attack_speed(),
-                    !g.cannot_attack_with_item(g.attack_ticks as i32, 5),
+                    !g.cannot_attack_with_item(g.attack_ticks, 5),
                 )
             })
             .unwrap()
         };
-        assert_eq!(
-            charge(&mut game),
-            (4.0, true),
-            "the hand's charge"
-        );
+        assert_eq!(charge(&mut game), (4.0, true), "the hand's charge");
         // Its tick sees the spear (and starts its charge again): the spear's own speed counts.
         game.tick_guests();
         let (speed, _) = charge(&mut game);
@@ -262,16 +259,22 @@ mod tests {
         };
         for (held, worn, swaps, attribute, before, after) in cases {
             let mut resources = None;
-            let mut game = game(&mut resources);
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.inventory[1] = held
-            });
+            let (mut game, _rx) = game(&mut resources);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.inventory[1] = held);
             // It has played a tick with its empty hand and nothing on.
             game.tick_guests();
             // the chest (head, chest, legs, feet)
-            game.lan.as_mut().unwrap().hub.guests.update(0, |guest| {
-                guest.armor[1] = worn
-            });
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.armor[1] = worn);
             if swaps {
                 let swap = S::SetCarriedItem(play::SetCarriedItem { slot: 1 });
                 game.lan_guest_packet(2, swap);

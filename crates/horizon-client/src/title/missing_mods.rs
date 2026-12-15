@@ -64,7 +64,8 @@ impl Title {
     /// Create World's buttons don't take the step.
     pub fn step_scroll(&mut self, delta: f32, cursor: (f32, f32), size: (f32, f32)) {
         let open_rules = self.rules.get_mut().is_some();
-        if matches!(self.mode, Mode::Create { .. }) && !open_rules {
+        let open_experiments = self.experiments.get_mut().is_some();
+        if matches!(self.mode, Mode::Create { .. }) && !open_rules && !open_experiments {
             return;
         }
         self.scroll_worlds(delta, cursor, size);
@@ -330,10 +331,10 @@ impl Title {
                 // `makeBackupAndShowToast(..).thenAcceptAsync(..)` in attemptRestore: the restore
                 // runs, backup failed or not.
                 self.attempt_restore(world.clone());
-            } else if let Some(erase_cache) = self.optimize_after_backup.take() {
+            } else if let Some((erase_cache, lock)) = self.optimize_after_backup.take() {
                 // `conditionallyMakeBackupAndShowToast(..).thenAcceptAsync(..)`: the toast shows
                 // and OptimizeWorldScreen opens, backup failed or not.
-                self.begin_optimize(world.clone(), erase_cache);
+                self.start_locked_optimize(world.clone(), erase_cache, lock);
             } else {
                 self.return_to_list(Some(&folder));
             }

@@ -22,6 +22,45 @@ fn holding(item: &str, inside: &[(&str, u32)]) -> ItemStack {
 }
 
 #[test]
+fn a_saved_bundle_releases_stacks_against_the_world_prototypes() {
+    let ore = "minecraft:iron_ore";
+    let mut items = Items::empty();
+    std::sync::Arc::make_mut(&mut items.items).insert(
+        "minecraft:bundle".into(),
+        crate::items::ItemInfo {
+            bundle: true,
+            max_stack: 1,
+            ..Default::default()
+        },
+    );
+    std::sync::Arc::make_mut(&mut items.items).insert(
+        ore.into(),
+        crate::items::ItemInfo {
+            max_stack: 64,
+            components: vec!["minecraft:max_stack_size".into()],
+            ..Default::default()
+        },
+    );
+    items.component_defaults = std::sync::Arc::new(std::collections::HashMap::from([(
+        ore.to_owned(),
+        [("minecraft:max_stack_size".into(), Tag::Int(64))]
+            .into_iter()
+            .collect(),
+    )]));
+    let bundle = crate::item_data::parse_stack(
+        r#"{id:"minecraft:bundle",components:{"minecraft:bundle_contents":[{id:"minecraft:iron_ore",count:3,components:{"minecraft:max_stack_size":64}},{id:"minecraft:iron_ore",components:{"minecraft:max_stack_size":16}}]}}"#,
+    )
+    .unwrap()
+    .unwrap();
+
+    let mut contents = Contents::of(&items, &bundle).unwrap();
+    let removed = contents.remove_one(&items).unwrap();
+    assert!(removed.matches(&ItemStack::new(ore, 3)));
+    let overridden = contents.remove_one(&items).unwrap();
+    assert_eq!(overridden.max_stack_size(&items), 16);
+}
+
+#[test]
 fn only_a_bundle_with_the_component_acts_as_one() {
     let Some(items) = crate::items::prepared_items() else {
         return;
@@ -49,13 +88,13 @@ fn a_bundle_without_the_component_weighs_as_a_plain_item() {
         return;
     };
     // getWeight: no component, no bees, so 1 / getMaxStackSize (1): full.
-    let inside = Contents::from_items(&items, vec![removed("minecraft:bundle")]);
+    let inside = Contents::from_items(&items, vec![removed("minecraft:bundle")]).unwrap();
     assert_eq!(inside.weight_fraction(), 1.0);
     // An empty bundle still weighs 1/16, and the component on another item
     // weighs what it holds plus 1/16: 32 stone (1/64 each) is 1/2.
-    let inside = Contents::from_items(&items, vec![ItemStack::new("minecraft:bundle", 1)]);
+    let inside = Contents::from_items(&items, vec![ItemStack::new("minecraft:bundle", 1)]).unwrap();
     assert_eq!(inside.weight_fraction(), 1.0 / 16.0);
     let chest = holding("minecraft:chest", &[("minecraft:stone", 32)]);
-    let inside = Contents::from_items(&items, vec![chest]);
+    let inside = Contents::from_items(&items, vec![chest]).unwrap();
     assert_eq!(inside.weight_fraction(), 0.5 + 1.0 / 16.0);
 }

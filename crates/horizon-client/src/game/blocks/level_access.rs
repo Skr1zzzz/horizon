@@ -1,9 +1,24 @@
 //! The world behaviour adapter, kept beside the block operations it serves.
 use super::*;
 
+fn scheduled_tick_in_range(
+    tickets: &horizon_client::ticket_levels::Levels,
+    command_harness_scheduled_tick_range: bool,
+    chunk: horizon_core::position::ChunkPos,
+) -> bool {
+    if command_harness_scheduled_tick_range {
+        tickets.entity_ticking(chunk.x, chunk.z)
+    } else {
+        tickets.block_ticking(chunk.x, chunk.z)
+    }
+}
+
 impl LevelAccess for GameLevel<'_> {
     fn infiniburn(&self) -> Option<&horizon_world::level::data::BlockSet> {
         self.world.infiniburn.as_deref()
+    }
+    fn golem_heads(&self) -> Option<&horizon_world::level::data::BlockSet> {
+        self.world.golem_heads.as_deref()
     }
     fn cake_can_eat(&self, vanilla: bool) -> bool {
         if self.cake_probe {
@@ -20,6 +35,12 @@ impl LevelAccess for GameLevel<'_> {
     }
     fn redstone_experiments(&self) -> bool {
         self.redstone_experiments
+    }
+    fn allow_rail_duplication(&self) -> bool {
+        self.exploits.allow_rail_duplication
+    }
+    fn allow_carpet_duplication(&self) -> bool {
+        self.exploits.allow_carpet_duplication
     }
     fn place_sound_type(
         &self,
@@ -53,6 +74,9 @@ impl LevelAccess for GameLevel<'_> {
     fn observe_block_changed(&self, pos: BlockPos, old: BlockStateId, new: BlockStateId) {
         if self.native_authoritative {
             self.native_block_changed(self.dimension, pos, old, new);
+            if super::block_change_cause::heard() {
+                self.block_changed_by(pos, old, new);
+            }
         }
     }
     fn observes_block_state_change(&self, old: BlockStateId, new: BlockStateId) -> bool {
@@ -194,6 +218,12 @@ impl LevelAccess for GameLevel<'_> {
         let mut cancel = false;
         self.native_block_grow_feature(self.dimension, pos, &mut feature, &mut cancel);
         feature.filter(|_| !cancel).map(std::borrow::Cow::Owned)
+    }
+    fn structure_grow(&self, source: BlockPos, placed: &[[i32; 3]]) {
+        if self.native_authoritative && mod_api::__private::listened(mod_api::HookId::StructureGrow)
+        {
+            self.native_structure_grow(self.dimension, source, placed);
+        }
     }
     fn crop_grow_pre(&mut self, pos: BlockPos, state: BlockStateId, vanilla: bool) -> bool {
         if !self.native_authoritative || !mod_api::__private::listened(mod_api::HookId::CropGrowPre)
@@ -570,6 +600,36 @@ impl LevelAccess for GameLevel<'_> {
             }
         }
     }
+    fn before_on_place(
+        &mut self,
+        ticks: &mut Ticks,
+        pos: BlockPos,
+        state: &mut BlockStateId,
+        old: BlockStateId,
+        moved: bool,
+        handled: &mut bool,
+    ) {
+        if self.native_authoritative
+            && api_values::block_state::block_listens(mod_api::HookId::OnPlace, *state)
+        {
+            // Any block the hook writes moves the world's revision on.
+            let revision = self.world.revision;
+            self.native_on_place(
+                ticks,
+                native_hooks::OnPlaceCall {
+                    dimension: self.dimension,
+                    pos,
+                    state: *state,
+                    old,
+                    moved,
+                    handled,
+                },
+            );
+            if !*handled && self.world.revision != revision {
+                *state = self.block_state(pos);
+            }
+        }
+    }
     fn before_tick_block(
         &mut self,
         ticks: &mut Ticks,
@@ -619,16 +679,16 @@ impl LevelAccess for GameLevel<'_> {
         fluid: FluidState,
         answer: &mut Option<Option<BlockStateId>>,
     ) {
-        if self.native_authoritative
-            && let Some(fluid) = native_world_read::api_fluid_state(fluid)
-        {
+        // Asked on both sides, as vanilla asks `Block.getStateForPlacement`: a
+        // remote client predicts placement with any local mod part for the block.
+        if let Some(fluid) = native_world_read::api_fluid_state(fluid) {
             self.native_state_for_placement(self.dimension, state, context, fluid, answer);
         }
     }
     fn before_can_survive(&self, pos: BlockPos, state: BlockStateId, survives: &mut Option<bool>) {
-        if self.native_authoritative {
-            self.native_can_survive(self.dimension, pos, state, survives);
-        }
+        // Asked on both sides, as vanilla asks `BlockBehaviour.canSurvive`: a
+        // remote client predicts placement survival with any local mod part.
+        self.native_can_survive(self.dimension, pos, state, survives);
     }
     fn before_can_sustain_plant(
         &self,
@@ -867,6 +927,9 @@ impl LevelAccess for GameLevel<'_> {
     fn block_state(&self, pos: BlockPos) -> BlockStateId {
         self.world.block(pos.x, pos.y, pos.z)
     }
+    fn cardinal_blocks(&self, pos: BlockPos) -> [BlockStateId; 6] {
+        self.world.cardinal_blocks(pos.x, pos.y, pos.z)
+    }
     fn set_raw(&mut self, pos: BlockPos, state: BlockStateId) -> Option<BlockStateId> {
         // `Level.setBlock`: a server level of the Debug preset never changes.
         if self.debug && !self.client_side {
@@ -882,16 +945,25 @@ impl LevelAccess for GameLevel<'_> {
         self.world
             .set_with_notification(pos.x, pos.y, pos.z, state, false)
             .ok()?;
+        if self.client_side
+            && previous != state
+            && mod_api::__private::listened(mod_api::HookId::ClientBlockChanged)
+        {
+            self.client_block_changes.push((pos, previous, state));
+        }
         Some(previous)
     }
     fn send_block_updated(&mut self, pos: BlockPos) {
-        if (self.client_side || self.tickets.block_ticking(pos.x >> 4, pos.z >> 4))
+        // `ChunkHolder.blockChanged` reads `getTickingChunk`: the chunk's full status, not the
+        // simulation distance. A chunk a player sees past the simulation distance is told its
+        // changes too; it is never sent again while it stays in view, so a change kept from it
+        // stays missing there.
+        if (self.client_side || self.tickets.loaded_ticking(pos.x >> 4, pos.z >> 4))
             && let Some(log) = &mut self.world.block_log
         {
             log.push((pos.x, pos.y, pos.z));
         }
-        // Vanilla's full chunk status, not the stricter simulation-ticket gate
-        // used by the existing network log above. Independent of log presence.
+        // Vanilla's full chunk status, as the network log above. Independent of log presence.
         if !self.client_side && self.tickets.loaded_ticking(pos.x >> 4, pos.z >> 4) {
             self.world.path_type_block_updated(pos);
         }
@@ -907,7 +979,7 @@ impl LevelAccess for GameLevel<'_> {
         self.world.shape.max_y()
     }
     fn random(&mut self) -> &mut horizon_core::random::LegacyRandom {
-        &mut self.world.random
+        self.native_level_random()
     }
     fn game_time(&self) -> i64 {
         self.world.game_time
@@ -928,6 +1000,45 @@ impl LevelAccess for GameLevel<'_> {
                 ..Default::default()
             })
             .sun_angle
+    }
+    /// `Level.environmentAttributes().getValue(EYEBLOSSOM_OPEN, pos)`: the
+    /// level's full stack (dimension, biome, its timelines on their clocks)
+    /// at `pos`, the one biome there (no interpolator). `TriState.DEFAULT`
+    /// (no layer answers) leaves the flower as it is.
+    fn eyeblossom_open(&self, pos: BlockPos) -> Option<bool> {
+        use horizon_world::environment_attributes::Value;
+        let noise = self
+            .world
+            .chunks
+            .get(&(pos.x >> 4, pos.z >> 4))
+            .map(|chunk| {
+                let info = self.biomes.get(chunk.biome(pos.x, pos.y, pos.z));
+                self.environment
+                    .biome(&info.name)
+                    .unwrap_or(&info.attributes)
+            });
+        let clock = |name: &str| {
+            self.clock_times
+                .iter()
+                .find(|(n, _)| *n == name)
+                .map(|&(_, total)| total)
+                .unwrap_or(0)
+        };
+        let weather = if self.world.shape.sky_light
+            && !self.world.shape.has_ceiling
+            && self.dimension != LevelDimension::End
+        {
+            self.world.weather.levels(1.0)
+        } else {
+            (0.0, 0.0)
+        };
+        match self
+            .environment
+            .value_at("gameplay/eyeblossom_open", &clock, weather, noise, noise)
+        {
+            Some(Value::TriState(state)) => state.as_bool(),
+            _ => None,
+        }
     }
     fn is_raining(&self) -> bool {
         self.raining
@@ -998,7 +1109,12 @@ impl LevelAccess for GameLevel<'_> {
     /// `ServerLevel.isPositionTickingWithEntitiesLoaded`: block ticking, a
     /// ticking chunk, and its entities loaded.
     fn is_ticking_chunk(&self, chunk: horizon_core::position::ChunkPos) -> bool {
-        self.tickets.block_ticking(chunk.x, chunk.z)
+        let in_range = scheduled_tick_in_range(
+            &self.tickets,
+            self.command_harness_scheduled_tick_range,
+            chunk,
+        );
+        in_range
             && ticking_chunk(self.world, chunk.x, chunk.z)
             && !self.world.entities_pending.contains(&(chunk.x, chunk.z))
     }
@@ -1114,11 +1230,28 @@ impl LevelAccess for GameLevel<'_> {
             .get(&[pos.x, pos.y, pos.z])
             .map(|s| s.status == horizon_client::block_entity_anim::ShulkerStatus::Closed)
     }
+    fn shulker_lid_progress(&self, pos: BlockPos) -> Option<f32> {
+        self.world
+            .shulkers
+            .get(&[pos.x, pos.y, pos.z])
+            .map(|s| s.progress)
+    }
     fn remove_block_entity(&mut self, pos: BlockPos, old: BlockStateId, side_effects: bool) -> u8 {
         if let Some(change) = &mut self.command_block_transition
             && change.preserve(self.world, pos, old)
         {
             // Returning 0 skips remove_entity's side effects once; command blocks have no contents or drops.
+            return 0;
+        }
+        use horizon_client::block_entity_types::{WATER_CAULDRON, type_for};
+        // A cauldron action may already have put the incoming holder in storage
+        // so the mod could fill it within the savepoint. It is not the old holder.
+        let key = (pos.x, pos.y, pos.z);
+        if self.facts.get(old).name.as_ref() == "minecraft:cauldron"
+            && self.facts.get(self.block_state(pos)).name.as_ref() == WATER_CAULDRON
+            && matches!(self.world.block_entities.get(&key), Some(BlockEntity::Mod(entity))
+                if Some(entity.id()) == type_for(WATER_CAULDRON))
+        {
             return 0;
         }
         self.remove_entity(pos, old, side_effects)
@@ -1134,8 +1267,10 @@ impl LevelAccess for GameLevel<'_> {
         };
         let name = &block.name;
         let tag = Tag::Compound(nbt);
-        if let Some((key, entity)) = horizon_client::save::decode_block_entity_for_block(&tag, name)
+        if let Some((key, mut entity)) =
+            horizon_client::save::decode_block_entity_for_block(&tag, name)
         {
+            entity.clean_stacks(&self.items.component_defaults);
             self.world.block_entities.insert(key, entity);
             if tag.get("LootTable").is_some() {
                 self.emit(LevelEvent::ContainerLootTable { pos, tag });
@@ -1168,5 +1303,38 @@ impl LevelAccess for GameLevel<'_> {
         {
             sulfur.waiting_countdown = -1;
         }
+    }
+}
+
+#[cfg(test)]
+mod command_harness_tick_range_tests {
+    use super::scheduled_tick_in_range;
+    use horizon_client::ticket_levels::{ChunkTickets, Sources};
+    use horizon_core::position::ChunkPos;
+
+    #[test]
+    fn command_harness_bounds_scheduled_ticks_without_changing_random_ticks() {
+        let mut manager = ChunkTickets::default();
+        manager.update(Some(Sources {
+            players: vec![(0, 0)],
+            view_distance: 8,
+            simulation_distance: 2,
+            ..Sources::default()
+        }));
+        let tickets = manager.levels();
+
+        assert!(scheduled_tick_in_range(&tickets, true, ChunkPos::new(2, 0)));
+        assert!(!scheduled_tick_in_range(
+            &tickets,
+            true,
+            ChunkPos::new(3, 0)
+        ));
+        assert!(scheduled_tick_in_range(
+            &tickets,
+            false,
+            ChunkPos::new(3, 0)
+        ));
+        assert!(tickets.random_ticking(2, 0));
+        assert!(!tickets.random_ticking(3, 0));
     }
 }

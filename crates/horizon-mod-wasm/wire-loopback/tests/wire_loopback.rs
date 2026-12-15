@@ -119,6 +119,8 @@ impl WasmMod {
         encode: impl FnOnce(&mut Writer),
         decode: impl FnOnce(&mut Reader<'_>) -> Result<R, WireError>,
     ) -> Option<R> {
+        static INSTALL_HOOKS: std::sync::Once = std::sync::Once::new();
+        INSTALL_HOOKS.call_once(|| guest::set_test_hooks(&Mod));
         // Each mock Cx models a fresh store; real stores own their guest string table.
         guest::reset_static_strings();
         let mut cx = Box::new(boundary::Cx::default());
@@ -205,10 +207,6 @@ impl LoopContext for Context {
     fn mod_recipe_property_contains(&self, _: &str, _: mod_api::ItemKey) -> bool {
         false
     }
-}
-#[unsafe(no_mangle)]
-fn __horizon_mod_hooks() -> Box<dyn Hooks> {
-    Box::new(Mod)
 }
 #[derive(Debug)]
 struct Piece;
@@ -1495,6 +1493,9 @@ fn wire_loopback_provider_queries_return_owned_options_and_atomic_cursor_writeba
         fn block_container(&self, _: &str) -> Option<ModContainer> {
             None
         }
+        fn block_container_keeps_contents(&self, _: &str) -> bool {
+            false
+        }
         fn block_fluids(&self, _: &str) -> Option<ModFluidTanks> {
             None
         }
@@ -2222,6 +2223,61 @@ fn world_phase_messages_round_trip_returns_filter_decision() {
         Reader::decode::<Option<bool>>(out.bytes()).unwrap(),
         Some(false)
     );
+}
+
+#[test]
+fn world_phase_profiles_round_trip_a_resolved_profile() {
+    mod_api::__private::initialize().unwrap();
+    struct World;
+    impl mod_api::Host for World {}
+    mod_api::impl_host_areas!(World);
+    impl mod_api::ServerHost for World {}
+    mod_api::impl_server_host_areas!(World, except(services));
+    impl mod_api::prelude::ServicesServerHost for World {
+        fn profiles(&mut self) -> &mut dyn mod_api::Profiles {
+            self
+        }
+    }
+    impl mod_api::Profiles for World {
+        fn resolve_name(&mut self, name: &str) -> mod_api::ProfileResolution {
+            assert_eq!(name, "Notch");
+            mod_api::ProfileResolution::Done(Some(mod_api::GameProfile::new(
+                0x069a_79f4_44e9_4726_a5be_fca9_0e38_aaf5,
+                "Notch".into(),
+                vec![mod_api::ProfileProperty::new(
+                    "textures".into(),
+                    "value".into(),
+                    Some("signature".into()),
+                )],
+            )))
+        }
+    }
+    let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+    let mut world = World;
+    let mut frame = boundary::Frame::default();
+    frame.set_server_host_mut(&mut world);
+    let mut cx = boundary::Cx::default();
+    cx.frames.push(frame);
+    let id = boundary::import_id("Profiles", "resolve_name").unwrap();
+    let mut input = Writer::new();
+    input.put("Notch");
+    let mut out = Writer::new();
+    unsafe { boundary::serve(id, &mut cx, input.bytes(), &mut out) }.unwrap();
+    match Reader::decode::<mod_api::ProfileResolution>(out.bytes()).unwrap() {
+        mod_api::ProfileResolution::Done(Some(profile)) => {
+            assert_eq!(profile.uuid, 0x069a_79f4_44e9_4726_a5be_fca9_0e38_aaf5);
+            assert_eq!(profile.name, "Notch");
+            assert_eq!(
+                profile.properties,
+                [mod_api::ProfileProperty::new(
+                    "textures".into(),
+                    "value".into(),
+                    Some("signature".into())
+                )]
+            );
+        }
+        other => panic!("expected a resolved profile, got {other:?}"),
+    }
 }
 
 #[test]

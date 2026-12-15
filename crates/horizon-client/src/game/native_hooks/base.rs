@@ -127,6 +127,21 @@ impl GameLevel<'_> {
         self.fire_dragon_egg_form(dimension, pos, cancel);
     }
 
+    /// The Ender Dragon fight is won, on every win: `pos` is where its egg forms, `won_before`
+    /// whether the fight was won before, `forms` whether an egg forms unless a mod answers.
+    /// A mod's answer in `egg` places one or leaves the block. Server-side.
+    #[inline(always)]
+    pub(in crate::game) fn native_dragon_fight_won(
+        &self,
+        dimension: LevelDimension,
+        pos: BlockPos,
+        won_before: bool,
+        forms: bool,
+        egg: &mut Option<bool>,
+    ) {
+        self.fire_dragon_fight_won(dimension, pos, won_before, forms, egg);
+    }
+
     /// An authoritative server is about to deliver `neighborChanged`.
     /// State and block IDs are valid in this level's registries for this call.
     /// The host is the level with its ticks, as vanilla's `neighborChanged` gets the
@@ -245,7 +260,10 @@ impl GameLevel<'_> {
     /// The redstone signal the block `state` at `pos` gives on its `face`, the
     /// side that touches the block reading it: `BlockState.getDirectSignal`
     /// when `direct` (what passes through a block it touches, as a lever's
-    /// does), else `getSignal`. `signal` holds vanilla's answer: change it when
+    /// does), else `getSignal`. `face` is the opposite of the `direction` vanilla
+    /// passes to those (the side asked from), so a repeater-style
+    /// `direction == FACING` test is `face == facing.opposite()` here. `signal`
+    /// holds vanilla's answer: change it when
     /// the block is yours (0 to 15; anything else is clamped). Asked very often,
     /// from inside the level's update, so answer from your own state: check the
     /// block first, and don't read or change the world here. When the answer
@@ -354,9 +372,11 @@ impl GameLevel<'_> {
     /// it is placed (`BlockItem.canPlace`), from a shape update of a block
     /// whose template checks it (a plant, a torch, a sign: false breaks the
     /// block with its drops), and wherever else vanilla asks. `state` may not
-    /// be in the world yet, so decide from `state`. Answer only for your own
-    /// blocks: `Some(false)` refuses the spot, `Some(true)` allows it, and
-    /// the block's own rule doesn't run. The level is read-only. Asked on
+    /// be in the world yet, so decide from `state`. Answer for your own
+    /// blocks; on a vanilla block, answer only `Some(false)` (a stricter
+    /// rule) or `None`, never `Some(true)`. `Some(false)` refuses the spot,
+    /// `Some(true)` allows it, and the block's own rule doesn't run; the
+    /// first part returning `Some` wins. The level is read-only. Asked on
     /// every shape update of such a block: keep it short.
     #[inline(always)]
     pub(in crate::game) fn native_can_survive(
@@ -425,7 +445,8 @@ impl GameLevel<'_> {
     /// survival and entity obstruction checks. A trait mod returns
     /// `Some(Some(state))` to choose a state, `Some(None)` to refuse, or
     /// `None` to leave the answer to the next mod or vanilla.
-    /// Authoritative servers only.
+    /// Asked on both sides: authoritative servers and remote clients during
+    /// dry placement prediction.
     #[inline(always)]
     #[allow(clippy::option_option)]
     pub(in crate::game) fn native_state_for_placement(
@@ -518,8 +539,8 @@ impl Game<'_> {
     /// The frame rate this window is about to be held to: Max Framerate after the
     /// inactivity throttle and Battery Mode (260 is unlimited). `focused` is whether the
     /// window has focus, `minimized` whether it is minimised and `in_world` whether a world
-    /// is open. A mod may lower `limit`, as Dynamic FPS does for a window in the background:
-    /// Horizon keeps the lower of its own limit and the mod's, and ignores values below 1.
+    /// is open. A mod may replace `limit` (lower it, raise it up to 260, or set `0` to skip
+    /// rendering and presenting this frame); values below `0` keep Horizon's limit.
     pub(in crate::game) fn native_framerate_limit(
         &self,
         focused: bool,
@@ -670,6 +691,7 @@ impl Game<'_> {
     /// Server teardown has finished, including the final save if possible.
     pub(in crate::game) fn native_server_stopped(&mut self, dedicated: bool) {
         self.fire_server_stopped(dedicated);
+        self.reset_permission_service();
     }
     /// The server opened its worlds and is about to tick (NeoForge's
     /// `ServerStartedEvent`): every level loaded, no player joined. Where
@@ -707,6 +729,34 @@ impl Game<'_> {
     pub(in crate::game) fn native_level_tick_post(&mut self, level: LevelRef) {
         self.fire_level_tick_post(level);
     }
+    /// Before one tick of the End's dragon fight (`EnderDragonFight.tick`). Set `canceled`
+    /// to skip the fight tick; the dragon and crystals still tick as entities. Server-side.
+    pub(in crate::game) fn native_dragon_fight_tick(
+        &mut self,
+        level: LevelRef,
+        canceled: &mut bool,
+    ) {
+        self.fire_dragon_fight_tick(level, canceled);
+    }
+    /// The End's dragon fight entered a respawn stage (`EnderDragonFight.setRespawnStage`
+    /// and `respawnDragon`'s start). Server-side.
+    pub(in crate::game) fn native_dragon_respawn_stage(
+        &mut self,
+        level: LevelRef,
+        stage: mod_api::DragonRespawnStage,
+    ) {
+        self.fire_dragon_respawn_stage(level, stage);
+    }
+    /// An end crystal in the End was destroyed (`EnderDragonFight.onCrystalDestroyed`),
+    /// after the fight reacted. Server-side.
+    pub(in crate::game) fn native_end_crystal_destroyed(
+        &mut self,
+        level: LevelRef,
+        pos: [f64; 3],
+        respawn_crystal: bool,
+    ) {
+        self.fire_end_crystal_destroyed(level, pos, respawn_crystal);
+    }
     /// Before one of vanilla's HUD layers is drawn (`RenderGuiLayerEvent.Pre`):
     /// draw here to put something below the layer, or set `canceled` to hide
     /// it. `layer` is the layer's id, in the order Horizon draws them:
@@ -714,9 +764,10 @@ impl Game<'_> {
     /// `vehicle_health` (only riding a mount), `contextual_info_bar` (the
     /// mount's jump bar, the locator bar or the experience bar, with the level
     /// number), `player_health` (the health, armor, food and air rows, drawn in
-    /// one pass), `selected_item_name`, `sleep_overlay`, `overlay_message`
-    /// (the action bar), `title`, `scoreboard_sidebar`, `subtitle_overlay`,
-    /// `chat` and `tab_list`. A layer F1 hides fires nothing, and the chat
+    /// one pass), `selected_item_name` or, for a spectator, `spectator_tooltip`
+    /// (the spectator menu's prompt or selected entry), `sleep_overlay`,
+    /// `overlay_message` (the action bar), `title`, `scoreboard_sidebar`,
+    /// `subtitle_overlay`, `chat` and `tab_list`. A layer F1 hides fires nothing, and the chat
     /// screen draws the focused chat itself, so `chat` is only the unfocused
     /// lines. The camera overlays and the debug screen are not layers here:
     /// they are not drawn in this pass. Draw with `native_fill`, `native_text`
@@ -792,7 +843,8 @@ impl Game<'_> {
         self.fire_health_hud(inputs, wi, hi, draws);
     }
     /// Raw mouse button input on any screen, before dispatch; cancel skips dispatch and Post.
-    /// Button/modifiers use the same GLFW encoding as screen hooks. Synthetic clicks skip it.
+    /// Button/modifiers use the same GLFW encoding as screen hooks. Synthetic clicks skip it,
+    /// except a gamepad's over a mod's own screen.
     pub(in crate::game) fn native_mouse_button_pre(
         &mut self,
         button: i32,
@@ -834,8 +886,8 @@ impl Game<'_> {
     /// `native_command` runs: push a `mod_api::Command` per usage. Asked when a
     /// connection starts and again when the server sends its own tree, so the
     /// chat box colours, completes and lists them as the game's own; a name
-    /// the game already has keeps that command's behaviour. A client command
-    /// has no operator level: one with a nonzero level is left out.
+    /// the game already has keeps that command's behaviour. A usage may carry
+    /// an operator level: below it, the usage is neither completed nor run.
     pub(in crate::game) fn native_register_client_commands(
         &mut self,
         commands: &mut Vec<mod_api::Command>,
@@ -911,6 +963,10 @@ impl Game<'_> {
         distance: &mut f32,
     ) {
         self.fire_camera_distance(partial, mirrored, entity, distance);
+    }
+    /// Whether client mods see the current camera as detached (`Camera.isDetached`).
+    pub(in crate::game) fn native_camera_detached(&self, detached: &mut Option<bool>) {
+        self.fire_camera_detached(detached);
     }
     /// Change the colours of `biome` (`minecraft:plains`) on this client: the
     /// grass, foliage (leaves, vines), dry foliage (leaf litter) and water
@@ -1007,6 +1063,15 @@ impl Game<'_> {
     ) {
         Self::fire_standalone_models(context, models, forms);
     }
+    /// Entity-context outlines and collisions for vanilla blocks, declared in code as a
+    /// `data/<id>/horizon/vanilla_block_shapes/*.json` file declares them. Asked once at
+    /// start, on every side, before any resource loads; dispatch names the declaring mod.
+    pub(in crate::game) fn native_vanilla_block_shapes(
+        context: &mod_api::RegistrationContext,
+        shapes: &mut Vec<mod_api::Answered<mod_api::VanillaBlockShapes>>,
+    ) {
+        Self::fire_vanilla_block_shapes(context, shapes);
+    }
     /// The player changed setting `key` of mod `mod_id` on its page in Options > Mods; the new
     /// value is kept already.
     pub(in crate::game) fn native_setting_changed(&mut self, mod_id: &str, key: &str) {
@@ -1045,7 +1110,9 @@ impl Game<'_> {
     }
     /// Block `block`'s registered item slots (`WorldlyContainer`), read from
     /// its per-block declaration when the ticking table is built.
-    /// At most 256 slots, with slot numbers past the count left out.
+    /// Containers with more than 256 slots are refused because the saved
+    /// block-entity item format is byte-indexed; slot numbers past the count
+    /// are left out.
     /// Its menu must be one of the supported menus:
     /// `containers::MOD_MENUS` or a content mod's menu type
     /// (`data/<id>/horizon/menu/`) with as many
@@ -1143,9 +1210,8 @@ impl Game<'_> {
     /// (NeoForge's `getRenderBoundingBox`): `bounds` is min x, y, z then max
     /// x, y, z, in blocks from the block's lower north-west corner. It starts
     /// as the block with a block of margin around it; widen it when your
-    /// `native_block_entity_submit` draws further (a tall shaft, a beam), or
-    /// set an infinite value for one never culled. Asked once a frame for each
-    /// within its view distance (`block_entity_view_distance`) whose chunk is drawn.
+    /// `native_block_entity_submit` draws further (a tall shaft, a beam), or set an infinite
+    /// value for one never frustum-culled (view distance still applies). Asked once a frame for each within its view distance (`block_entity_view_distance`) whose chunk is drawn.
     pub(in crate::game) fn native_block_entity_render_bounding_box(
         &self,
         pos: [i32; 3],
@@ -1198,6 +1264,19 @@ impl Game<'_> {
     ) {
         self.fire_screen_draw(block, data, draw, origin);
     }
+    /// Draw block `block`'s screen at `origin` (GUI pixels), over the plain panel
+    /// and under items/labels, from 16-bit wire `data` and optional block `pos`.
+    /// Draw with `native_sprite`, `native_fill` and `native_text`.
+    pub(in crate::game) fn native_screen_draw_v2(
+        &self,
+        block: &str,
+        data: &[i32],
+        draw: &mut HudBatch,
+        origin: [f32; 2],
+        pos: Option<[i32; 3]>,
+    ) {
+        self.fire_screen_draw_v2(block, data, draw, origin, pos);
+    }
     /// The open screen has drawn itself and its tooltips (`Screen.extractRenderStateWithTooltipAndSubtitles`,
     /// the point of `ScreenEvent.Render.Post`): draw over it with
     /// `native_fill`, `native_sprite` and `native_text`, `screen.rect` being
@@ -1206,12 +1285,9 @@ impl Game<'_> {
     /// `&self`, so it reads and draws only. The Win and Options screens call
     /// it on their own path, after their drawing.
     ///
-    /// It does not fire for the screens drawn over gameplay after it (a
-    /// server dialog, the server pack, link and code-of-conduct prompts, a
-    /// book, a sign editor): those keep `Screen::Playing`, which it skips (the
-    /// server pack prompt hides an open screen too, and that screen does not
-    /// fire under it), and draw over what it drew, while vanilla's
-    /// `ScreenEvent.Render.Post` fires for them. The title's own screens
+    /// The active book or sign editor fires Post at its own render boundary,
+    /// including when Pre cancelled. Server dialogs and prompts do not fire
+    /// this hook. The title's own screens
     /// (`title`, `world_select`, `world_create`, `multiplayer`…) fire it too,
     /// their `screen.id` from the title state machine and the whole window
     /// their `rect`, and no dialog or prompt over them.
@@ -1237,11 +1313,10 @@ impl Game<'_> {
     /// and the pack list opened from the title screen count, with no player
     /// and no `menu`; the title's own screens, their
     /// `screen.id` from the title state machine). It does not fire on the
-    /// connect and loading screens, nor for a server
-    /// dialog, the server pack, link and code-of-conduct prompts, a book or a
-    /// sign editor drawn over gameplay, nor while a world loads or saves: the
-    /// click there stays the game's own. A gamepad click or a click the
-    /// keyboard's focus sends is not the mouse and fires nothing.
+    /// connect and loading screens, nor for server dialogs or prompts.
+    /// The active book or sign editor receives it, including clicks routed
+    /// there from the controller or keyboard focus. A gamepad's click also
+    /// fires it over a mod's own screen; a keyboard-focus click there does not.
     pub(in crate::game) fn native_screen_mouse_button_pressed_pre(
         &self,
         screen: &ScreenView<'_>,
@@ -1303,12 +1378,10 @@ impl Game<'_> {
     /// while a screen of the game's or the title's is open (Options and the
     /// pack list opened from the title screen count, with no player and no
     /// `menu`; the title's own). It
-    /// does not fire on the connect and loading
-    /// screens, nor for a server dialog, the server pack, link and
-    /// code-of-conduct prompts, a book or a sign editor drawn over gameplay,
-    /// nor while a world loads or saves: the scroll there stays the game's
-    /// own. A wheel a gamepad or the keyboard's focus sends is not the mouse
-    /// and fires nothing.
+    /// does not fire on the connect and loading screens or server dialogs and
+    /// prompts. The active book or sign editor receives it, including wheels
+    /// routed there from a controller. A gamepad's wheel also fires it over a
+    /// mod's own screen; one the keyboard's focus sends there does not.
     pub(in crate::game) fn native_screen_mouse_scrolled_pre(
         &self,
         screen: &ScreenView<'_>,
@@ -1334,10 +1407,9 @@ impl Game<'_> {
     /// keys and the narrator — and while a screen of the game's or the title's
     /// is open (Options and the pack list opened from the title screen count,
     /// with no player and no `menu`; the title's own). It does
-    /// not fire on the connect and loading screens, nor for a server dialog, the server pack,
-    /// link and code-of-conduct prompts, a book or a sign editor drawn over
-    /// gameplay, nor while a world loads or saves: the key there stays the
-    /// game's own. A cancelled press's release still runs, and its characters
+    /// not fire on the connect and loading screens, nor for server dialogs or
+    /// prompts. The active book or sign editor receives it. A cancelled press's
+    /// release still runs, and its characters
     /// are GLFW's separate char callback and still come; see
     /// `native_screen_char_typed_pre`.
     pub(in crate::game) fn native_screen_key_pressed_pre(
@@ -1370,7 +1442,8 @@ impl Game<'_> {
     ///
     /// `field` is `None` with no box focused, and for the boxes that keep
     /// their own validators: Options' and World Options' fields, the game
-    /// rules' and the block editor's. `cursor` and `highlight` count Unicode
+    /// rules', block editor's and book and sign editors'. The latter can be
+    /// read with `ClientHost::editor_overlay`. `cursor` and `highlight` count Unicode
     /// scalar characters, and a character sees the box as the one before it
     /// left it. Change `value`, `cursor` or `highlight` and the box takes the
     /// change, cancelled or not, so cancel to replace the character yourself.
@@ -1478,6 +1551,14 @@ impl Game<'_> {
         self.fire_menu_quick_move(pos, entity, container_slots, slot, stack, handled);
     }
     /// The commands native mods add to the session's tree: push the complete current set.
+    /// The vanilla roots dedicated-server mods take over, each named by the mod that pushed it.
+    /// Asked with `register_commands`, on a dedicated server only.
+    pub(in crate::game) fn native_replace_vanilla_commands(
+        &mut self,
+        roots: &mut Vec<mod_api::Answered<String>>,
+    ) {
+        self.fire_replace_vanilla_commands(roots);
+    }
     /// Asked at world open before functions compile, on each reload and data pack change,
     /// and after `native_refresh_commands`. No player or hub needs to exist yet; starting
     /// the hub reuses the session registration. Every player's chat box completes them
@@ -1647,12 +1728,12 @@ impl Game<'_> {
     }
     /// A player finished editing a sign: `ServerGamePacketListenerImpl.updateSignText`
     /// has taken their update packet and every check has passed (they were
-    /// editing that sign, within reach, the sign is not waxed, the chat filter
-    /// let the text through), right before the lines go on the sign. `pos` in
+    /// editing that sign, within reach, the sign is not
+    /// waxed), right before the lines go on the sign. `pos` in
     /// `dimension`, the `front` or back side, and the four `lines` as written,
     /// plain text with the formatting codes still in (vanilla strips them
     /// afterwards). Rewrite `lines` (made four lines again) and that is what
-    /// the sign gets, without a second look from the chat filter, or set
+    /// the sign gets, or set
     /// `cancel` and the sign keeps its old text. With the player's state
     /// swapped in, so `native_tell` and the helpers that act on the player
     /// reach them. Once for each update a player sends on a server. Not told:
@@ -1825,6 +1906,20 @@ impl Game<'_> {
         status: i32,
     ) {
         self.fire_resource_pack_status(player, name, status);
+    }
+    /// `native_resource_pack_status` with `pack`, the id of the pack it answers
+    /// (`ServerboundResourcePackPacket.id`, the id a pack pushed by
+    /// `player.push_resource_pack` was given). Heard just before the version
+    /// without it, which keeps its arguments and its firing point; also heard
+    /// while the player is dead.
+    pub(in crate::game) fn native_resource_pack_status_v2(
+        &mut self,
+        player: u128,
+        name: &str,
+        pack: u128,
+        status: i32,
+    ) {
+        self.fire_resource_pack_status_v2(player, name, pack, status);
     }
     /// A server player places a hanging entity: an item frame
     /// (`minecraft:item_frame`, `minecraft:glow_item_frame`), a painting
@@ -2154,6 +2249,20 @@ impl Game<'_> {
     pub(in crate::game) fn native_sculk_bloom(&mut self, dimension: &str, pos: [i32; 3]) {
         self.fire_sculk_bloom(dimension, pos);
     }
+    /// A sculk pulse may have its length overridden by a native mod.
+    /// `kind` is one of `"sensor_active"`, `"catalyst_bloom"` or `"shrieker"`.
+    /// `default_ticks` is the vanilla duration. A listener writes the replacement
+    /// into `ticks`; the engine uses `ticks` clamped to 1..=200, or
+    /// `default_ticks` when unset, so an unmodified game keeps vanilla behaviour.
+    /// Server-side.
+    pub(in crate::game) fn native_sculk_pulse_length(
+        &mut self,
+        kind: &str,
+        default_ticks: i32,
+        ticks: &mut Option<i32>,
+    ) {
+        self.fire_sculk_pulse_length(kind, default_ticks, ticks);
+    }
 
     /// A projectile hit the target block at `pos`, which now has `strength`
     /// output power. Server-side.
@@ -2254,6 +2363,17 @@ impl Game<'_> {
     ) {
         self.fire_player_bucket_entity(player, name, entity_id, entity);
     }
+    /// A server player milked a cow, a mooshroom or a goat with a bucket, after the milk bucket
+    /// was given. `entity` is the species id. Server-side.
+    pub(in crate::game) fn native_player_milk_entity(
+        &mut self,
+        player: u128,
+        name: &str,
+        entity_id: i32,
+        entity: &str,
+    ) {
+        self.fire_player_milk_entity(player, name, entity_id, entity);
+    }
     /// A server player changed a beacon's selected effects, after they were stored. Each selected
     /// effect is its load-owned key; None means no effect. Server-side.
     pub(in crate::game) fn native_player_change_beacon_effect(
@@ -2339,15 +2459,17 @@ impl Game<'_> {
     ) {
         self.fire_player_item_frame_change(player, name, entity_id, action, item, rotation);
     }
-    /// Mending repaired a server player's item with experience from an orb. `repair` is durability
-    /// restored and `experience` is the orb's value. Server-side.
+    /// Mending is about to repair a server player's item with experience from an
+    /// orb. `repair` is the durability vanilla would restore and `experience`
+    /// the orb's value; what a listener leaves in them is what the game applies.
+    /// Server-side.
     pub(in crate::game) fn native_player_item_mend(
         &mut self,
         player: u128,
         name: &str,
         item: &str,
-        repair: u32,
-        experience: u32,
+        repair: &mut u32,
+        experience: &mut u32,
     ) {
         self.fire_player_item_mend(player, name, item, repair, experience);
     }
@@ -2691,7 +2813,7 @@ impl Game<'_> {
     ) {
         self.fire_prepare_item_enchant(player, name, pos, costs);
     }
-    /// A player took an anvil's result at `pos` (`AnvilCraftEvent.Pre`), before the levels are charged, the inputs used up and the anvil worn. `craft` holds the inputs and the result as they were before. Set `cancel` to refuse the take: the result stays in its slot and the inputs, levels, inventory and cursor are as before the click.
+    /// A player took an anvil's result at `pos` (`AnvilCraftEvent.Pre`), before the levels are charged, the inputs used up and the anvil worn. `craft` holds the inputs, the result, and the menu's experience level cost (`xp_cost`) as they were before the take. Set `cancel` to refuse the take: the result stays in its slot and the inputs, levels, inventory and cursor are as before the click.
     pub(in crate::game) fn native_anvil_craft_pre(
         &mut self,
         player: u128,
@@ -2702,7 +2824,7 @@ impl Game<'_> {
     ) {
         self.fire_anvil_craft_pre(player, name, pos, craft, cancel);
     }
-    /// A player took an anvil's result at `pos` and the levels, inputs and anvil wear are done (`AnvilCraftEvent.Post`); a broken anvil is already air. `craft` holds the inputs and the result as they were before. Not called when `native_anvil_craft_pre` cancelled.
+    /// A player took an anvil's result at `pos` and the levels, inputs and anvil wear are done (`AnvilCraftEvent.Post`); a broken anvil is already air. `craft` holds the inputs, the result, and the pre-take experience level cost (`xp_cost`), shared identically with `anvil_craft_pre`. Not called when `native_anvil_craft_pre` cancelled.
     pub(in crate::game) fn native_anvil_craft_post(
         &mut self,
         player: u128,
@@ -2859,6 +2981,13 @@ impl Game<'_> {
         state: &str,
     ) {
         self.fire_raid_state_change(raid, pos, state);
+    }
+
+    /// The server is starting a whole-world save cycle, after save admission
+    /// succeeds and before any level, player, or level-data writing starts.
+    /// `wait` says chunk writes will be flushed before returning.
+    pub(in crate::game) fn native_world_save_start(&mut self, wait: bool) {
+        self.fire_world_save_start(wait);
     }
 
     /// The server completed a world save cycle. `wait` says chunk writes were
@@ -3158,6 +3287,13 @@ impl Game<'_> {
     ) {
         self.fire_player_arm_swing(player, name, hand);
     }
+    /// A guest's raw `UseItem` packet reached the server, with the held item's id. Server-side.
+    pub(in crate::game) fn native_player_air_right_click(
+        &mut self,
+        call: mod_api::__private::PlayerAirRightClickCall<'_>,
+    ) {
+        self.fire_player_air_right_click(call);
+    }
     /// A guest's accepted movement made the server jump them from the ground. Server-side.
     pub(in crate::game) fn native_player_jump(&mut self, player: u128, name: &str) {
         self.fire_player_jump(player, name);
@@ -3325,6 +3461,21 @@ impl Game<'_> {
     ) {
         self.fire_can_eat(stack, vanilla_can_eat, can_eat);
     }
+    /// `Player.canEat` for `player` and held `stack` (None for an empty hand) for food and cake:
+    /// the additive sibling of `native_can_eat`, asked after it with its answer (or vanilla's)
+    /// as `vanilla_can_eat`. Cake uses `can_always_eat = false`. Answer `Some(false)` to refuse
+    /// the food, `Some(true)` to let a full player eat; `can_eat` left `None` keeps
+    /// `vanilla_can_eat`. Both sides (the client starts eating as the server does), so answer
+    /// from `player`, `stack`, and read-only host state alone.
+    pub(in crate::game) fn native_can_eat_with_player(
+        &self,
+        player: PlayerRef,
+        stack: Option<&ItemStack>,
+        vanilla_can_eat: bool,
+        can_eat: &mut Option<bool>,
+    ) {
+        self.fire_can_eat_with_player(player, stack, vanilla_can_eat, can_eat);
+    }
     /// NeoForge's `LivingEntityUseItemEvent.Start`: `entity` starts using
     /// `stack` in `hand` (`LivingEntity.startUsingItem`), for `duration`
     /// ticks (`native_use_duration`'s answer). `entity` is a mob's
@@ -3484,6 +3635,19 @@ impl Game<'_> {
     ) {
         self.fire_release_using(stack, entity, time_left, used);
     }
+    /// NeoForge's `IItemExtension.onStopUsing`: `entity` (`None` for a
+    /// player) stopped using `stack` in `hand` with `time_left` ticks
+    /// remaining (`0` when the use finished naturally). Fires once per
+    /// stop on both sides after the use state is cleared.
+    pub(in crate::game) fn native_on_stop_using(
+        &mut self,
+        stack: &ItemStack,
+        entity: Option<i32>,
+        hand: Hand,
+        time_left: i32,
+    ) {
+        self.fire_on_stop_using(stack, entity, hand, time_left);
+    }
     /// A player breaks the block `state` at `pos`, once the game allowed it
     /// (the held item can break blocks, the debug stick didn't take the
     /// click): where `ServerPlayerGameMode.destroyBlock` starts. Set
@@ -3578,6 +3742,10 @@ impl Game<'_> {
     /// `native_level_load`. Don't read its blocks. Server-side.
     pub(in crate::game) fn native_level_unload(&mut self, dimension: &str) {
         self.fire_level_unload(dimension);
+    }
+    /// The Overworld, the Nether and the End were regenerated by a mod's `RuntimeLevels::reset_vanilla`, after their terrain was removed, with the new seed already in effect; they open from it the next time somebody enters them. `native_level_unload` fired for each of them that was open before, and `native_level_load` fires for each that opens again. Server-side.
+    pub(in crate::game) fn native_levels_reset(&mut self) {
+        self.fire_levels_reset();
     }
     /// The server's difficulty changed, from `from` to `to` (`peaceful`,
     /// `easy`, `normal`, `hard`; NeoForge's `DifficultyChangeEvent`). It is
@@ -3870,14 +4038,14 @@ impl Game<'_> {
     /// back out as if never added, and a `/summon` of it fails. Tells every
     /// kind in the game's entity lists (items, orbs, mobs, boats, minecarts,
     /// armor stands, primed TNT, falling blocks, projectiles, rockets,
-    /// tridents, end crystals, the dragon, cushions, paintings, item frames),
+    /// tridents, end crystals, the dragon, cushions, paintings, item frames,
+    /// displays, markers, interactions),
     /// once each, in the order they were created; check `kind`. A drop, an
     /// orb, a mob, a `/summon` and a chunk's entities are told at once, any
     /// other spawn between the tick's phases (it is checked after the blocks,
     /// the vehicles, the projectiles, the items and the mobs, and at the
     /// tick's end). A mod that cancels one of the others sees it removed
-    /// before it ticks again. Not told: the entities Horizon keeps without
-    /// simulating (displays, markers, interactions). Server-side.
+    /// before it ticks again. Server-side.
     pub(in crate::game) fn native_entity_join_level(
         &mut self,
         dimension: &str,
@@ -3905,23 +4073,17 @@ impl Game<'_> {
     ) {
         self.fire_entity_mount(call);
     }
-    /// Whether a mod listens to `native_entity_tick_pre` and `native_entity_tick_post`: a mod
-    /// that hooks them hooks this one too and sets `listened` (HEAD, `*listened = true`).
-    /// Without it the game tells no entity's tick, and keeps no list of them. Asked once for
-    /// each family (mobs, items, minecarts, boats) each tick. Server-side.
+    /// Whether a mod listens to `native_entity_tick_pre` / `native_entity_tick_post` (HEAD,
+    /// `*listened = true`). Without it no entity tick is told. Asked once per family per tick.
     pub(in crate::game) fn native_entity_tick_listened(&mut self, listened: &mut bool) {
         self.fire_entity_tick_listened(listened);
     }
-    /// An entity of type `kind` (`minecraft:zombie`, `minecraft:item`) with ID `entity` is
-    /// about to tick in the server level `dimension` (NeoForge's `EntityTickEvent.Pre`, posted
-    /// around `Entity.commonTick` and `tick` in `ServerLevel.tickNonPassenger`). Set `canceled`
-    /// and it does not tick this tick: a mob has no AI, physics or effects, an item no movement,
-    /// ageing or merging, a minecart or boat no motion, and `native_entity_tick_post` is not told.
-    /// Horizon ticks a family of entities together, so mobs and items hear every Pre before the
-    /// first of them ticks; minecarts and boats hear theirs one by one. Told for the mobs, item
-    /// entities, minecarts and boats that tick: those in an entity-ticking chunk, not a player's
-    /// boat or cart (it ticks with the player). Check `kind`; this runs for every ticking entity
-    /// each tick, so keep it cheap. Server-side.
+    /// Entity `entity` of type `kind` is about to tick in `dimension` (`EntityTickEvent.Pre`).
+    /// Setting `canceled` skips its tick (for a player, `ServerPlayer.tick` parts; `doTick`
+    /// still runs) and suppresses `native_entity_tick_post`. Fires per family unless named via
+    /// `entity_tick_each` / `entity_tick_each_entity` (minecarts, boats, general always per
+    /// entity). Covers mobs, items, minecarts, boats, general, players, projectiles, and
+    /// unsimulated entities. Server-side.
     pub(in crate::game) fn native_entity_tick_pre(
         &mut self,
         dimension: &str,
@@ -3931,10 +4093,8 @@ impl Game<'_> {
     ) {
         self.fire_entity_tick_pre(dimension, entity, kind, canceled);
     }
-    /// The entity `entity` of type `kind` ticked in the server level `dimension` (NeoForge's
-    /// `EntityTickEvent.Post`): for each entity `native_entity_tick_pre` let through, after it
-    /// ticked, also one that died or was removed in its tick. Mobs and items hear their Posts
-    /// once the whole family has ticked; minecarts and boats right after their own tick. Server-side.
+    /// Entity `entity` of type `kind` ticked in `dimension` (`EntityTickEvent.Post`), for each
+    /// entity `native_entity_tick_pre` let through (including removed ones). Server-side.
     pub(in crate::game) fn native_entity_tick_post(
         &mut self,
         dimension: &str,
@@ -4458,6 +4618,39 @@ impl Game<'_> {
         }
         Some(self.mod_sounds.queue(sound, after))
     }
+    /// Plays a client mod's own samples for this player only, as `play_local_sound` plays an
+    /// event: signed 16-bit PCM, interleaved, `channels` (1 or 2) to a frame at `rate` frames a
+    /// second (8000 to 192000), beginning `start` frames in. `sound` says how it plays; its event
+    /// names the play and isn't loaded. None, with nothing played, on a server, for a value out of
+    /// range, an empty clip, a `start` past its end or more than `MAX_PCM_SAMPLES` samples.
+    pub(in crate::game) fn play_local_pcm(
+        &self,
+        sound: &SoundPlay,
+        samples: &[i16],
+        rate: u32,
+        channels: u16,
+        start: u32,
+        after: u32,
+    ) -> Option<SoundRef> {
+        use crate::game::native_local_sounds::MAX_PCM_SAMPLES;
+        let frames = samples.len() / usize::from(channels.max(1));
+        if !self.native_window()
+            || !local_sound_ok(sound, after)
+            || !(1..=2).contains(&channels)
+            || !(8_000..=192_000).contains(&rate)
+            || samples.is_empty()
+            || samples.len() > MAX_PCM_SAMPLES
+            || !samples.len().is_multiple_of(usize::from(channels))
+            || start as usize >= frames
+        {
+            return None;
+        }
+        let samples = samples.iter().map(|&s| f32::from(s) / 32768.0).collect();
+        Some(
+            self.mod_sounds
+                .queue_pcm(sound, samples, rate, channels, u64::from(start), after),
+        )
+    }
     /// The particles alive in the client's level (`ParticleEngine.countParticles`): 0 once
     /// a clear is asked, and on a server.
     pub(in crate::game) fn particle_count(&self) -> u32 {
@@ -4518,10 +4711,11 @@ impl Game<'_> {
         true
     }
     /// Part `src` (`[x, y, w, h]` in the sprite's own pixels) of sprite
-    /// `name` (vanilla's `gui/...`, or a content mod's GUI texture
-    /// `mymod:gui/...`), drawn stretched into `dst` (`[x, y, w, h]` in GUI
-    /// pixels), every texel multiplied by `tint` (`0xAARRGGBB`, a fluid's colour)
-    /// when there is one. False when there is no such sprite.
+    /// `name` (a GUI sprite id such as `container/slot`, `minecraft:container/slot`,
+    /// or `mymod:panel`, as well as dynamic textures and registered atlas sprites),
+    /// drawn stretched into `dst` (`[x, y, w, h]` in GUI pixels), every texel
+    /// multiplied by `tint` (`0xAARRGGBB`, a fluid's colour) when there is one.
+    /// False when there is no such sprite.
     pub(in crate::game) fn native_sprite(
         &self,
         batch: &mut HudBatch,
@@ -4530,17 +4724,7 @@ impl Game<'_> {
         dst: [f32; 4],
         tint: Option<u32>,
     ) -> bool {
-        let Some(mut r) = self.gui.atlas.sprites.get(name).copied() else {
-            return false;
-        };
-        let (du, dv) = ((r.u1 - r.u0) / r.w as f32, (r.v1 - r.v0) / r.h as f32);
-        r.u0 += src[0] * du;
-        r.v0 += src[1] * dv;
-        r.u1 = r.u0 + src[2] * du;
-        r.v1 = r.v0 + src[3] * dv;
-        let [a, red, green, blue] = tint.unwrap_or(u32::MAX).to_be_bytes();
-        batch.rect_uv(dst[0], dst[1], dst[2], dst[3], r, rgba(red, green, blue, a));
-        true
+        draw_gui_sprite(&self.gui.atlas, batch, name, src, dst, tint)
     }
     /// Item `item`'s icon (`mymod:machine`) with its top left at `at`,
     /// `size` GUI pixels square (16 in a slot); false for an unknown item.
@@ -4603,7 +4787,7 @@ impl Game<'_> {
             "minecraft:item_model",
             Some(horizon_core::nbt::Tag::String(model.into())),
         );
-        stack.extra = Some(Box::new(data));
+        stack.extra = Some(std::sync::Arc::new(data));
         let start = batch.vertices.len();
         self.draw_item_model(batch, &stack, at[0], at[1]);
         batch.scale_since(start, at[0], at[1], size / 16.0, size / 16.0);
@@ -4629,9 +4813,9 @@ impl Game<'_> {
     /// a single-player game (as the inventory doesn't). True when it is open:
     /// false while another screen is (or another mod's), over the title
     /// screen, a book, a sign editor, a dialog or a prompt, while the world
-    /// loads, and anywhere but the window's own client (the server thread, a
-    /// dedicated server). A gamepad can close it (B, Start) but not click on
-    /// it: its clicks don't reach the mouse hooks.
+    /// loads, and anywhere but the window's own client (the server thread, a dedicated server). A
+    /// gamepad's clicks, wheel and drags reach the mouse hooks as the mouse's do, B and Start ask
+    /// the Escape hook first, and the on-screen keyboard types into a focused `widget_text_field`.
     pub(in crate::game) fn mod_screen_open(&mut self, mod_id: &str) -> bool {
         // What `screen_hooks_open` would refuse over the world: the mod's
         // screen would be up with no hook to draw or click it.
@@ -4649,6 +4833,79 @@ impl Game<'_> {
         }
         self.mod_screen() == Some(mod_id)
     }
+    /// Opens a screen of mod `mod_id`'s own over an open server menu's
+    /// container screen without closing the menu: no container-close packet is
+    /// sent, and Escape, `close_screen` or `mod_screen_close` returns to the
+    /// covered container screen.
+    pub(in crate::game) fn mod_screen_open_over_menu(&mut self, mod_id: &str) -> bool {
+        if self.renderer.is_none() {
+            return false;
+        }
+        self.open_mod_screen_over_menu(mod_id)
+    }
+    /// The open server menu's `(window_id, generation)`, or `None` when no
+    /// server menu is open (the world, or the player's own inventory).
+    pub(in crate::game) fn open_menu_key(&self) -> Option<(i32, u64)> {
+        let r = self.remote.as_ref()?;
+        let (window, _) = r.menu.as_ref()?;
+        Some((*window, r.menu.generation))
+    }
+    /// The server menu `(window_id, generation)` a shown mod sub-screen is
+    /// currently covering, if the sub-screen is still up and the same menu
+    /// instance is still open on the connection.
+    pub(in crate::game) fn mod_screen_menu(&self) -> Option<(i32, u64)> {
+        if self.screen != Screen::Mod {
+            return None;
+        }
+        let key = self.native_mod_screen_menu?;
+        (self.open_menu_key() == Some(key)).then_some(key)
+    }
+    /// Opens a mod sub-screen over the currently shown server menu container
+    /// screen (or replaces an existing sub-screen over the same menu),
+    /// bypassing only the renderer check so headless unit tests can exercise it.
+    pub(in crate::game) fn open_mod_screen_over_menu(&mut self, mod_id: &str) -> bool {
+        if self.mod_screen_blocked() {
+            return false;
+        }
+        let (menu_key, replacing_sub) = match self.screen {
+            Screen::Inventory => {
+                let Some(key) = self.open_menu_key() else {
+                    return false;
+                };
+                (key, false)
+            }
+            Screen::Mod => {
+                let Some(key) = self.mod_screen_menu() else {
+                    return false;
+                };
+                if self.mod_screen() == Some(mod_id) {
+                    return true;
+                }
+                (key, true)
+            }
+            _ => return false,
+        };
+        let mut owner = mod_id;
+        if self.screen_hooks_heard() {
+            let decision = {
+                let current = self.screen_change_view(self.screen);
+                let new = self.screen_change_view(Screen::Mod);
+                self.decide_screen(&current, &new, replacing_sub)
+            };
+            match decision {
+                ScreenDecision::Keep => return false,
+                ScreenDecision::ModScreen(answering_mod) => owner = answering_mod,
+                ScreenDecision::Open => {}
+            }
+        }
+        self.pad_clear_focus();
+        self.native_mod_screen_menu = Some(menu_key);
+        if replacing_sub {
+            self.screen_state.observed = None;
+        }
+        self.apply_screen_with_mod_book(Screen::Mod, Some(owner));
+        self.mod_screen() == Some(mod_id)
+    }
     /// Closes mod `mod_id`'s own screen, if it is open.
     pub(in crate::game) fn mod_screen_close(&mut self, mod_id: &str) {
         if self.mod_screen().is_some_and(|id| id == mod_id) {
@@ -4661,6 +4918,48 @@ impl Game<'_> {
         self.native_mod_screen
             .as_deref()
             .filter(|_| self.screen == Screen::Mod)
+    }
+    /// Grabs (`grab`) or frees the pointer over mod `mod_id`'s own screen,
+    /// as the world grabs it: hidden and held, its motion read with
+    /// `mod_screen_mouse_motion` instead of turning the player. True when the
+    /// pointer is grabbed after the call: false when releasing, when `mod_id`'s
+    /// screen is not open, when the window cannot grab it now (unfocused), or
+    /// when the `mouse_grab_pre` hook keeps it free; the wish is kept, so the
+    /// pointer is grabbed when the focus returns. Any
+    /// change of screen ends the grab, and closing the screen to the world
+    /// grabs the pointer for the world as before.
+    pub(in crate::game) fn mod_screen_grab_pointer(&mut self, mod_id: &str, grab: bool) -> bool {
+        if self.mod_screen() != Some(mod_id) {
+            return false;
+        }
+        self.native_screen_pointer.grab = grab;
+        if grab != self.captured {
+            self.capture(grab);
+        }
+        if grab && !self.captured {
+            // Refused: the window keeps the wish for its focus.
+            self.regrab_on_refocus = true;
+        }
+        grab && self.captured
+    }
+    /// The motion of the grabbed pointer over mod `mod_id`'s own screen since
+    /// it opened, summed, in the raw device units the world's mouse look turns
+    /// by; it doesn't change while the pointer is free (read `cursor` then).
+    /// None when `mod_id`'s screen is not open.
+    pub(in crate::game) fn mod_screen_mouse_motion(&self, mod_id: &str) -> Option<[f64; 2]> {
+        (self.mod_screen() == Some(mod_id)).then(|| self.native_screen_pointer.motion())
+    }
+    /// Active Options page name (`"key_binds"`, `"controls"`, `"main"`, ...) when
+    /// `Screen::Options` is open, or `None` otherwise.
+    pub(in crate::game) fn options_page(&self) -> Option<String> {
+        options_page_name(self.screen, self.ui.options.page())
+    }
+    pub(in crate::game) fn named_options_page(
+        name: &str,
+    ) -> Option<horizon_client::options_ui::Page> {
+        OPTIONS_PAGE_NAMES
+            .iter()
+            .find_map(|&(page, id)| (id == name).then_some(page))
     }
     /// The open menu's title (the block's name, or the one it was given),
     /// as plain text.
@@ -4695,6 +4994,33 @@ impl Game<'_> {
             shadow,
         );
     }
+    /// [`native_text`](Self::native_text) scaled by `scale` about `at`, for
+    /// `DrawContext::text_scaled`: a scale that is not finite, zero or
+    /// negative draws nothing, as does fully transparent text.
+    pub(in crate::game) fn native_text_scaled(
+        &self,
+        batch: &mut HudBatch,
+        text: &str,
+        at: [f32; 2],
+        argb: u32,
+        shadow: bool,
+        scale: f32,
+    ) {
+        let [a, r, g, b] = argb.to_be_bytes();
+        if a == 0 {
+            return;
+        }
+        let [x, y] = at;
+        batch.text_styled_scaled(
+            &self.gui.atlas,
+            &Text::literal(text),
+            x,
+            y,
+            rgba(r, g, b, a),
+            shadow,
+            scale,
+        );
+    }
     /// The clock of the world this window shows, for client mods: its game
     /// time and time of day as the server last sent them
     /// (`ClientboundSetTimePacket`), advanced each tick between packets; none
@@ -4704,6 +5030,20 @@ impl Game<'_> {
             game_time: self.world.game_time,
             day_time: self.world.day_time,
         })
+    }
+    /// The client's tick rate state as the server last synchronised it
+    /// (`ClientLevel.tickRateManager`), `None` outside a client world.
+    pub(in crate::game) fn tick_rate(&self) -> Option<mod_api::ClientTickRate> {
+        self.remote
+            .as_ref()
+            .is_some_and(|r| r.has_level())
+            .then(|| {
+                mod_api::ClientTickRate::new(
+                    self.clock.rate(),
+                    self.clock.frozen(),
+                    self.clock.frozen_ticks_to_run(),
+                )
+            })
     }
     /// The saved key and modifiers for an owner-bound registration, or its declared default.
     pub(in crate::game) fn mod_key(
@@ -4794,6 +5134,23 @@ impl Game<'_> {
             .cloned()
             .unwrap_or_default()
     }
+    /// The recipe types `recipes_of_type` answers, sorted: each type with a recipe in force
+    /// and each type a registered serializer produces. Empty outside a world.
+    pub(in crate::game) fn recipe_types(&self) -> Arc<[String]> {
+        if self.outside_world() {
+            return Default::default();
+        }
+        let with_recipes = (self.recipes().by_type.iter())
+            .filter(|(_, recipes)| !recipes.is_empty())
+            .map(|(kind, _)| kind.clone());
+        let registered = mod_api::__private::parts_installation::recipe_serializers()
+            .into_iter()
+            .map(|(_, kind)| kind);
+        let mut types: Vec<String> = with_recipes.chain(registered).collect();
+        types.sort();
+        types.dedup();
+        types.into()
+    }
     /// An ingredient as a recipe's JSON names it: an item, a `#tag`, or a list
     /// of them, a bare id as `minecraft:` (as vanilla reads it); `test` says
     /// whether a stack fits. Items the game doesn't know are left out; None
@@ -4828,8 +5185,9 @@ impl Game<'_> {
         };
         let known: Vec<String> = ingredient
             .order
-            .into_iter()
+            .iter()
             .filter(|item| items.get(item).is_some())
+            .cloned()
             .collect();
         Ok((ingredient.items.is_empty() || !known.is_empty()).then(|| Ingredient::of(known)))
     }
@@ -4884,6 +5242,57 @@ impl Game<'_> {
     ) -> Result<(), String> {
         let item = mod_api::__private::item_key_id(item).ok_or("unknown item key")?;
         self.recipe_give(item, count)
+    }
+}
+
+const OPTIONS_PAGE_NAMES: &[(horizon_client::options_ui::Page, &str)] = {
+    use horizon_client::options_ui::Page;
+    &[
+        (Page::Main, "main"),
+        (Page::Video, "video"),
+        (Page::Sound, "sound"),
+        (Page::Controls, "controls"),
+        (Page::KeyBinds, "key_binds"),
+        (Page::Mouse, "mouse"),
+        (Page::Chat, "chat"),
+        (Page::Accessibility, "accessibility"),
+        (Page::Language, "language"),
+        (Page::Font, "font"),
+        (Page::Packs, "packs"),
+        (Page::Mods, "mods"),
+        (Page::Graphics, "graphics"),
+        (Page::ShaderPacks, "shader_packs"),
+    ]
+};
+
+fn options_page_name(screen: Screen, page: horizon_client::options_ui::Page) -> Option<String> {
+    if screen != Screen::Options {
+        return None;
+    }
+    let name = OPTIONS_PAGE_NAMES
+        .iter()
+        .find_map(|&(named_page, id)| (named_page == page).then_some(id))
+        .unwrap_or("other");
+    Some(name.to_owned())
+}
+
+#[cfg(test)]
+mod options_page_tests {
+    use super::*;
+
+    #[test]
+    fn options_page_returns_none_outside_options_and_names_active_page() {
+        use horizon_client::options_ui::Page;
+        assert_eq!(options_page_name(Screen::Playing, Page::KeyBinds), None);
+        assert_eq!(options_page_name(Screen::Paused, Page::Main), None);
+        assert_eq!(
+            options_page_name(Screen::Options, Page::KeyBinds).as_deref(),
+            Some("key_binds")
+        );
+        assert_eq!(
+            options_page_name(Screen::Options, Page::Controls).as_deref(),
+            Some("controls")
+        );
     }
 }
 
@@ -4981,7 +5390,10 @@ mod held_break_slot_tests {
         game.damage_held_in_slot(1, EquipmentSlot::OffHand);
         assert_eq!(game.offhand.as_ref().unwrap().damage, 1);
         assert!(game.guest_equipment_breaks.is_empty());
-        for (explicit, event) in [(true, 48), (false, 47)] {
+        // `hurtAndBreak(1, player, hand.asEquipmentSlot())`: the default
+        // break slot is the acting hand's, explicit or not.
+        for (explicit, event) in [(true, 48), (false, 48)] {
+            game.guest_equipment_breaks.clear();
             let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
             tool.damage = max - 1;
             game.offhand = Some(tool);
@@ -4992,8 +5404,19 @@ mod held_break_slot_tests {
             }
             assert!(game.offhand.is_none());
             assert_eq!(game.inventory[game.selected], Some(main.clone()));
-            assert_eq!(*game.guest_equipment_breaks.last().unwrap(), event);
+            assert_eq!(game.guest_equipment_breaks, [event]);
         }
+        // The main hand acting still reports the main-hand slot.
+        game.guest_equipment_breaks.clear();
+        game.hand = Hand::Main;
+        let mut tool = ItemStack::new("minecraft:flint_and_steel", 1);
+        tool.damage = max - 1;
+        game.inventory[game.selected] = Some(tool);
+        game.damage_held(1);
+        assert!(game.inventory[game.selected].is_none());
+        assert_eq!(game.guest_equipment_breaks, [47]);
+        game.inventory[game.selected] = Some(main);
+        game.hand = Hand::Off;
         game.set_mode_id(1);
         game.offhand = Some(ItemStack::new("minecraft:flint_and_steel", 1));
         game.damage_held_in_slot(1, EquipmentSlot::OffHand);

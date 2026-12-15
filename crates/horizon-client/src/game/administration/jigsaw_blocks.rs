@@ -41,6 +41,8 @@ impl Game<'_> {
             tag,
             &self.data_block_name([pos.0, pos.1, pos.2]),
         )?;
+        // A command's or a mod's NBT is a saved block entity this world takes in.
+        entity.clean_stacks(&self.items().component_defaults);
         if let BlockEntity::JigsawBlock(b) = &mut entity
             && tag.get("joint").is_none()
             && let Some(front) = self.jigsaw_front(pos)
@@ -56,7 +58,7 @@ impl Game<'_> {
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let allowed = g.creative() && g.permission >= 2;
+        let allowed = g.abilities.instabuild && g.permission >= 2;
         self.as_guest(conn, |game| {
             if allowed {
                 game.apply_set_jigsaw_block(&p);
@@ -85,7 +87,7 @@ impl Game<'_> {
         let Some(g) = self.lan.as_ref().and_then(|host| host.hub.guest(conn)) else {
             return;
         };
-        let allowed = g.creative() && g.permission >= 2;
+        let allowed = g.abilities.instabuild && g.permission >= 2;
         self.as_guest(conn, |game| {
             if allowed {
                 game.generate_jigsaw_block(&p);

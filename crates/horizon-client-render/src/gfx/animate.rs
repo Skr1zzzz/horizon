@@ -74,6 +74,11 @@ pub(crate) struct SpriteAnimator {
     changed: Vec<u32>,
     /// Whether each sprite layer has an animation.
     is_animated: Vec<bool>,
+    /// Layers whose uploaded animation chains hold a texel with alpha > 252
+    /// (every mip level included: strategies can raise alpha).
+    opaque_alpha_layers: Vec<u32>,
+    /// Whether any animated sprite uses a Polytone mode driven by inputs other than `tick`.
+    has_modes: bool,
     /// What the sprites' Polytone animation `mode`s read.
     modes: AnimationModes,
 }
@@ -180,6 +185,7 @@ impl SpriteAnimator {
         let mut keys: Vec<(u32, usize)> = Vec::new();
         let mut counts: Vec<usize> = Vec::new();
         let mut sprites = Vec::with_capacity(animations.len());
+        let mut opaque_alpha_layers: Vec<u32> = Vec::new();
         for animation in animations {
             // Charged before anything is built: the frames at the chains' edge, and their mips.
             let edge = chain_edge(settings, animation.layer, size);
@@ -225,6 +231,12 @@ impl SpriteAnimator {
                 keys.len() - 1
             });
             counts[group] += 1;
+            if chains
+                .iter()
+                .any(|chain| chain.as_chunks::<4>().0.iter().any(|p| p[3] > 252))
+            {
+                opaque_alpha_layers.push(animation.layer);
+            }
             sprites.push(Sprite {
                 animation: animation.clone(),
                 shown: None,
@@ -239,6 +251,7 @@ impl SpriteAnimator {
         for a in animations {
             is_animated[a.layer as usize] = true;
         }
+        let has_modes = sprites.iter().any(|s| s.animation.mode().is_some());
         let Some((pipeline, layout)) = pipeline else {
             let groups = keys
                 .iter()
@@ -261,6 +274,8 @@ impl SpriteAnimator {
                 size,
                 changed: Vec::new(),
                 is_animated,
+                opaque_alpha_layers,
+                has_modes,
                 modes: AnimationModes::new(animations),
             };
         };
@@ -342,6 +357,8 @@ impl SpriteAnimator {
             size,
             changed: Vec::new(),
             is_animated,
+            opaque_alpha_layers,
+            has_modes,
             modes: AnimationModes::new(animations),
         }
     }
@@ -352,6 +369,17 @@ impl SpriteAnimator {
             .get(layer as usize)
             .copied()
             .unwrap_or(false)
+    }
+
+    /// Whether the layer's uploaded animation chains (all mip levels) hold
+    /// a texel with alpha > 252.
+    pub(crate) fn layer_has_opaque_alpha(&self, layer: u32) -> bool {
+        self.opaque_alpha_layers.contains(&layer)
+    }
+
+    /// Whether any animated sprite uses a Polytone mode driven by inputs other than `tick`.
+    pub fn has_modes(&self) -> bool {
+        self.has_modes
     }
 
     /// Number of words needed to mark the animated layers visible this frame.
@@ -370,6 +398,14 @@ impl SpriteAnimator {
             .contains(wgpu::DownlevelFlags::COMPUTE_SHADERS)
             && limits.max_storage_textures_per_shader_stage >= 1
             && limits.max_storage_buffers_per_shader_stage >= 2
+    }
+
+    /// Every sprite is rewritten on the next `animate`: a frame given up (#13624) dropped the
+    /// last rewrites.
+    pub fn forget(&mut self) {
+        for sprite in &mut self.sprites {
+            sprite.shown = None;
+        }
     }
 
     /// The layers the last `animate` rewrote (for the shader pack atlas).
@@ -1117,5 +1153,47 @@ mod tests {
         let count = animator.collect(5, None, None);
         assert_eq!(count, 3);
         assert_eq!(animator.changed, vec![1, 3, 5]);
+    }
+
+    #[test]
+    fn newly_visible_sprite_on_same_tick_still_updates() {
+        let _gpu = crate::gfx::test_gpu::lock();
+        let Some((device, _)) = device() else {
+            return;
+        };
+        let size = 16;
+        let clips = [
+            (1, 16, r#"{"frametime":1}"#),
+            (3, 16, r#"{"frametime":1}"#),
+            (5, 16, r#"{"frametime":1}"#),
+        ];
+        let mut mips = vec![Settings::default(); 6];
+        let animations: Vec<_> = clips
+            .iter()
+            .map(|&(layer, native, metadata)| {
+                mips[layer as usize] = settings(native, Strategy::Cutout);
+                let frames = (0..3)
+                    .map(|f| crate::sprites::resample(&frame(native, layer * 7 + f), native, size))
+                    .collect();
+                crate::sprites::test_frames(layer, frames, metadata)
+            })
+            .collect();
+        let mut animator = SpriteAnimator::new(&device, &animations, size, &mips, &[], 2, false);
+        assert!(!animator.has_modes());
+
+        // Tick 1: every sprite has been shown at least once.
+        let all = [(1_u64 << 1) | (1_u64 << 3) | (1_u64 << 5)];
+        assert_eq!(animator.collect(1, None, Some(&all)), 3);
+        assert_eq!(animator.changed, vec![1, 3, 5]);
+
+        // Tick 2, first render: only layer 1 is visible, leaving layers 3 and 5 at tick 1.
+        let only_one = [1_u64 << 1];
+        assert_eq!(animator.collect(2, None, Some(&only_one)), 1);
+        assert_eq!(animator.changed, vec![1]);
+
+        // Tick 2, second render: layer 3 enters view mid-tick and must update immediately.
+        let one_and_three = [(1_u64 << 1) | (1_u64 << 3)];
+        assert_eq!(animator.collect(2, None, Some(&one_and_three)), 1);
+        assert_eq!(animator.changed, vec![3]);
     }
 }

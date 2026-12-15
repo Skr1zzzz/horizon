@@ -1,4 +1,5 @@
 //! STRUCTURE_STARTS / STRUCTURE_REFERENCES for the chunk generator.
+use super::structure_terrain::{Answer, LandContext, Request};
 use super::{
     biome::BiomeId,
     block_feature::FeatureBlockBindings,
@@ -9,18 +10,21 @@ use super::{
         start::{
             Piece, Rings, StartContext, StructureDef, StructureKind, StructureRegistry,
             StructureStart, beardifier, create_starts, create_starts_with_saved, may_start,
-            try_generate,
+            trim_starts, try_generate,
         },
         stronghold::RingSearch,
     },
 };
-use horizon_core::{density::Beardifier, geometry::Direction, position::ChunkPos};
+use horizon_core::{
+    density::Beardifier, fast_hash::FxHashMap, geometry::Direction, position::ChunkPos,
+};
 use serde_json::Value;
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::BTreeSet,
     sync::{
-        Arc, Condvar, Mutex, OnceLock, RwLock, TryLockError,
+        Arc, Mutex, OnceLock, RwLock, TryLockError,
         atomic::{AtomicUsize, Ordering},
     },
 };
@@ -42,6 +46,9 @@ pub(super) struct StructureState {
     starts: StartCache,
     saved: OnceLock<Arc<super::generator::SavedStructureStarts>>,
     start_work: ChunkWork,
+    /// Builds another worker was already running when asked for: how much
+    /// queueing on chunk builds this generator has seen (see `references`).
+    contention: AtomicUsize,
     /// Concentric ring positions, computed on first use and shared with
     /// later generators of the same seed and dimension.
     rings: Arc<OnceLock<Rings>>,
@@ -51,15 +58,18 @@ pub(super) struct StructureState {
     pub(super) ring_seed: Option<i64>,
     /// The biome source is a `FixedBiomeSource` (a single-biome world, a superflat one).
     pub(super) fixed_biome: bool,
-    /// `StructureRegistry::zone_reach`.
-    zone_reach: i32,
+    /// Original full-table trigger distance if an exclusion targets rings.
+    ring_zone_reach: Option<i32>,
+    /// The biome registry by name, for a `structure_terrain` provider's terrain.
+    biome_names: super::structure_terrain::BiomeNames,
+    /// The level's chunk shaper, whose `keeps_piece` trims every new start
+    /// (`chunk_shaper::chunk_shaper_for`).
+    piece_filter: OnceLock<Arc<dyn horizon_core::chunk_shape::ChunkShaper>>,
 }
 
-/// generateRingPositions' biome searches, shared out. Vanilla runs each as
-/// its own task on its worker pool; here every thread that needs the rings
-/// before they exist takes searches until none are left, then waits for the
-/// ones others took. Done by the first thread alone, the 128 stronghold
-/// searches kept every other worker blocked for seconds after each world load.
+/// Chunk generation resolves just the searches that can affect a start.
+/// A full lookup distributes the remaining searches among its callers.
+/// Both paths share one result per search, in the original ring order.
 struct RingWork {
     /// The biome source is a `FixedBiomeSource`, which has its own horizontal search.
     fixed: bool,
@@ -69,8 +79,8 @@ struct RingWork {
     searches: Vec<(usize, RingSearch)>,
     next: AtomicUsize,
     found: Vec<OnceLock<ChunkPos>>,
-    left: Mutex<usize>,
-    finished: Condvar,
+    /// A terrain provider can supply different biome sources to different chunks.
+    provider: Mutex<()>,
 }
 impl RingWork {
     fn new(sets: Vec<(usize, Vec<RingSearch>)>) -> Self {
@@ -84,40 +94,68 @@ impl RingWork {
             sets: indices,
             next: AtomicUsize::new(0),
             found: (0..searches.len()).map(|_| OnceLock::new()).collect(),
-            left: Mutex::new(searches.len()),
-            finished: Condvar::new(),
+            provider: Mutex::new(()),
             searches,
         }
     }
-    /// Run searches until none are left to take, then wait for the rest.
+    fn resolve(
+        &self,
+        index: usize,
+        preferred: &BTreeSet<BiomeId>,
+        biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
+    ) -> ChunkPos {
+        *self.found[index].get_or_init(|| {
+            let search = &self.searches[index].1;
+            if self.fixed {
+                search.find_fixed(preferred, biomes)
+            } else {
+                search.find(preferred, biomes)
+            }
+        })
+    }
+
+    /// Without ring exclusions, only this exact start chunk matters.
+    /// A later full lookup can reuse each result, never the partial map.
+    fn nearby<'a>(
+        &self,
+        chunk: ChunkPos,
+        name: impl Fn(usize) -> String,
+        preferred: impl Fn(usize) -> &'a BTreeSet<BiomeId>,
+        biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
+    ) -> Rings {
+        let mut rings = Rings::new();
+        for (index, (set, search)) in self.searches.iter().enumerate() {
+            if !search.may_land_near(chunk.x, chunk.z, 0) {
+                continue;
+            }
+            let pos = self.resolve(index, preferred(*set), biomes);
+            if pos == chunk {
+                rings.entry(name(*set)).or_default().push(pos);
+            }
+        }
+        rings
+    }
+
+    /// Full lookups share the work. A closing world's background thread
+    /// can stop between searches, never partway through a claimed slot.
     fn help<'a>(
         &self,
         preferred: impl Fn(usize) -> &'a BTreeSet<BiomeId>,
         biomes: &mut dyn FnMut(&[[i32; 3]]) -> Vec<BiomeId>,
-    ) {
-        loop {
+        keep_searching: &dyn Fn() -> bool,
+    ) -> bool {
+        while keep_searching() {
             let i = self.next.fetch_add(1, Ordering::Relaxed);
-            let Some((set, search)) = self.searches.get(i) else {
-                break;
+            let Some((set, _)) = self.searches.get(i) else {
+                return true;
             };
-            let found = if self.fixed {
-                search.find_fixed(preferred(*set), biomes)
-            } else {
-                search.find(preferred(*set), biomes)
-            };
-            let _ = self.found[i].set(found);
-            let mut left = self.left.lock().unwrap();
-            *left -= 1;
-            if *left == 0 {
-                self.finished.notify_all();
-            }
+            self.resolve(i, preferred(*set), biomes);
         }
-        let mut left = self.left.lock().unwrap();
-        while *left > 0 {
-            left = self.finished.wait(left).unwrap();
-        }
+        false
     }
-    /// The positions by set name, once every search is done.
+
+    /// After every slot has been claimed, wait for the searches still
+    /// running on other workers and assemble them in vanilla order.
     fn rings(&self, name: impl Fn(usize) -> String) -> Rings {
         let mut rings: Rings = self
             .sets
@@ -126,7 +164,7 @@ impl RingWork {
             .collect();
         for ((set, _), found) in self.searches.iter().zip(&self.found) {
             if let Some(positions) = rings.get_mut(&name(*set)) {
-                positions.push(*found.get().expect("every search finished"));
+                positions.push(*found.wait());
             }
         }
         rings
@@ -139,6 +177,12 @@ impl RingWork {
 /// outposts' and trial chambers' jigsaws on the server thread, where natural
 /// spawning asks about them. Most entries are chunks with no start.
 const START_CACHE_LIMIT: usize = 262_144;
+/// Chunks holding a start kept per generation. About one chunk in ninety has
+/// one, and a start (a village's pieces and their jigsaws) takes some 70 KB:
+/// bounded by [`START_CACHE_LIMIT`] alone, a server whose players had spread
+/// over the map kept some 6,000 of them, 400 MB, a day after it started. A
+/// player's surroundings hold some 20.
+const START_HELD_LIMIT: usize = 2_048;
 const START_SHARDS: usize = 64;
 
 /// The built starts by chunk, in shards: a lookup locks one shard for
@@ -157,15 +201,32 @@ struct StartCache {
 }
 #[derive(Default)]
 struct StartShard {
-    new: HashMap<(i32, i32), Starts>,
-    old: HashMap<(i32, i32), Starts>,
+    new: FxHashMap<(i32, i32), Starts>,
+    old: FxHashMap<(i32, i32), Starts>,
+    /// The chunks in `new` that hold a start.
+    new_held: usize,
 }
 impl StartShard {
-    /// Room for one more in the new generation.
-    fn make_room(&mut self) {
-        if self.new.len() >= START_CACHE_LIMIT / START_SHARDS {
-            self.old = std::mem::take(&mut self.new);
+    /// Takes `key`'s starts out of either generation.
+    fn take(&mut self, key: (i32, i32)) -> Option<Starts> {
+        if let Some(found) = self.new.remove(&key) {
+            self.new_held -= usize::from(!found.is_empty());
+            return Some(found);
         }
+        self.old.remove(&key)
+    }
+    /// Puts `key`, in neither generation, in the new one, which becomes the old
+    /// one first when it is full ([`START_CACHE_LIMIT`], [`START_HELD_LIMIT`]).
+    fn put(&mut self, key: (i32, i32), starts: Starts) {
+        let held = !starts.is_empty();
+        if self.new.len() >= START_CACHE_LIMIT / START_SHARDS
+            || held && self.new_held >= START_HELD_LIMIT / START_SHARDS
+        {
+            self.old = std::mem::take(&mut self.new);
+            self.new_held = 0;
+        }
+        self.new_held += usize::from(held);
+        self.new.insert(key, starts);
     }
 }
 impl StartCache {
@@ -193,21 +254,16 @@ impl StartCache {
             return Some(found.clone());
         }
         let found = write.old.remove(&key)?;
-        write.make_room();
-        write.new.insert(key, found.clone());
+        write.put(key, found.clone());
         Some(found)
     }
     /// Keeps `starts` unless another thread built the same chunk's first:
     /// everyone keeps the first, so placement state on its pieces is shared.
     fn insert_first(&self, key: (i32, i32), starts: Starts) -> Starts {
         let mut shard = self.shard(key).write().unwrap();
-        let first = shard.new.remove(&key).or_else(|| shard.old.remove(&key));
-        shard.make_room();
-        shard
-            .new
-            .entry(key)
-            .or_insert(first.unwrap_or(starts))
-            .clone()
+        let kept = shard.take(key).unwrap_or(starts);
+        shard.put(key, kept.clone());
+        kept
     }
     /// Chunks cached, and how many of them hold a start.
     fn census(&self) -> (usize, usize) {
@@ -226,11 +282,8 @@ impl StartCache {
     }
     fn replace(&self, key: (i32, i32), starts: Starts) {
         let mut shard = self.shard(key).write().unwrap();
-        shard.old.remove(&key);
-        if !shard.new.contains_key(&key) {
-            shard.make_room();
-        }
-        shard.new.insert(key, starts);
+        shard.take(key);
+        shard.put(key, starts);
     }
     fn clear(&self) {
         for shard in &self.shards {
@@ -239,49 +292,9 @@ impl StartCache {
     }
 }
 
-/// A structure's biome holder set in any form `crate::holder_set` reads. An
-/// absent field, an unknown biome or tag names nothing, and a list may also
-/// hold tags, as this reader always allowed.
-fn biome_set(
-    lookup: &impl crate::holder_set::HolderLookup<Id = BiomeId>,
-    value: &Value,
-) -> Result<BTreeSet<BiomeId>, super::DecodeError> {
-    let resolve = |set: &Value| {
-        crate::holder_set::resolve(set, lookup)
-            .map(|ids| ids.into_iter().collect::<BTreeSet<_>>())
-            .map_err(super::DecodeError::Registry)
-    };
-    match value {
-        Value::Array(list) => list.iter().filter(|value| value.is_string()).try_fold(
-            BTreeSet::new(),
-            |mut out, set| {
-                out.extend(resolve(set)?);
-                Ok::<_, super::DecodeError>(out)
-            },
-        ),
-        set @ (Value::String(_) | Value::Object(_)) => resolve(set),
-        _ => Ok(BTreeSet::new()),
-    }
-}
-struct StructureBiomes<'a>(&'a GeneratorData);
-impl crate::holder_set::HolderLookup for StructureBiomes<'_> {
-    type Id = BiomeId;
-    fn what(&self) -> &str {
-        "biome"
-    }
-    fn entry(&self, id: &str) -> Result<Vec<BiomeId>, String> {
-        Ok(self.0.biome_id(id).into_iter().collect())
-    }
-    fn tag(&self, tag: &str) -> Result<Vec<BiomeId>, String> {
-        let members = self.0.biome_tags.get(tag).into_iter().flatten();
-        Ok(members.filter_map(|biome| self.0.biome_id(biome)).collect())
-    }
-    fn all(&self) -> Result<Vec<BiomeId>, String> {
-        Ok((0..self.0.biome_names().len() as u32)
-            .map(BiomeId)
-            .collect())
-    }
-}
+#[path = "generator_structures/biome_set.rs"]
+mod biome_set;
+use biome_set::{StructureBiomes, biome_set};
 impl GeneratorData {
     pub(super) fn structure_biome_set(
         &self,
@@ -337,9 +350,11 @@ impl StructureState {
             by_step[def.step].push(i);
         }
         let bindings = data.structure_block_bindings()?;
-        let zone_reach = registry.zone_reach();
+        let ring_zone_reach = registry.ring_zone_reach();
+        let biome_names = super::structure_terrain::BiomeNames::new(data.biome_names());
         Ok(Some(Self {
-            zone_reach,
+            ring_zone_reach,
+            biome_names,
             registry,
             resources: resources.clone(),
             bindings,
@@ -348,10 +363,12 @@ impl StructureState {
             starts: StartCache::new(),
             saved: OnceLock::new(),
             start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
             rings,
             ring_work: OnceLock::new(),
             ring_seed: None,
             fixed_biome: false,
+            piece_filter: OnceLock::new(),
         }))
     }
     /// `FlatLevelGeneratorSettings.structureOverrides`: only the structure sets named
@@ -385,50 +402,97 @@ impl StructureState {
         &self,
         context: &mut impl StartContext,
         set: &str,
+        keep_searching: &dyn Fn() -> bool,
     ) -> Option<Vec<ChunkPos>> {
-        self.rings(context).get(set).cloned()
+        self.rings(context, keep_searching)?.get(set).cloned()
+    }
+    fn new_ring_work(&self, context: &impl StartContext) -> RingWork {
+        let mut work = RingWork::new(self.registry.ring_searches(
+            &self.possible_sets,
+            self.ring_seed.unwrap_or_else(|| context.seed()),
+        ));
+        work.fixed = self.fixed_biome;
+        work
     }
     fn ring_work(&self, context: &impl StartContext) -> &RingWork {
-        self.ring_work.get_or_init(|| {
-            let mut work = RingWork::new(self.registry.ring_searches(
-                &self.possible_sets,
-                self.ring_seed.unwrap_or_else(|| context.seed()),
-            ));
-            work.fixed = self.fixed_biome;
-            work
-        })
+        self.ring_work.get_or_init(|| self.new_ring_work(context))
     }
-    /// The concentric ring positions, computing them with the threads that
-    /// need them first (see `RingWork`).
-    fn rings(&self, context: &mut impl StartContext) -> &Rings {
+    /// Publish only complete tables. With one biome source a later caller
+    /// can finish an interrupted warmup using the same per-search results.
+    fn rings(
+        &self,
+        context: &mut impl StartContext,
+        keep_searching: &dyn Fn() -> bool,
+    ) -> Option<&Rings> {
         if let Some(rings) = self.rings.get() {
-            return rings;
+            return Some(rings);
         }
         let work = self.ring_work(context);
-        let registry = &self.registry;
-        work.help(|set| registry.ring_biomes(set), &mut |quarts| {
-            context.noise_biomes(quarts)
-        });
-        self.rings
-            .get_or_init(|| work.rings(|set| registry.sets[set].name.clone()))
-    }
-    /// The rings a chunk's starts are decided with. Before they are known,
-    /// a chunk no ring search can end near (with the exclusion zones' reach)
-    /// is decided without them: no ring chunk is near it, which is what the
-    /// rings would say. Strongholds lie 1,400 blocks out or more, so a new
-    /// world's first chunks don't wait for the 128 biome searches (seconds
-    /// on four threads); they run when a chunk near a ring needs them.
-    fn rings_for(&self, context: &mut impl StartContext, chunk: ChunkPos) -> &Rings {
-        static NONE: Rings = Rings::new();
-        if let Some(rings) = self.rings.get() {
-            return rings;
+        if super::structure_terrain::any_registered() {
+            // One provider answer must supply every search. Discard a cancelled
+            // warmup's private results instead of mixing them with another chunk.
+            let _guard = work.provider.lock().unwrap();
+            if let Some(rings) = self.rings.get() {
+                return Some(rings);
+            }
+            return self.finish_rings(&self.new_ring_work(context), context, keep_searching);
         }
-        let near = self
-            .ring_work(context)
-            .searches
-            .iter()
-            .any(|(_, search)| search.may_land_near(chunk.x, chunk.z, self.zone_reach));
-        if near { self.rings(context) } else { &NONE }
+        self.finish_rings(work, context, keep_searching)
+    }
+
+    fn finish_rings(
+        &self,
+        work: &RingWork,
+        context: &mut impl StartContext,
+        keep_searching: &dyn Fn() -> bool,
+    ) -> Option<&Rings> {
+        let registry = &self.registry;
+        if !work.help(
+            |set| registry.ring_biomes(set),
+            &mut |quarts| context.noise_biomes(quarts),
+            keep_searching,
+        ) {
+            return None;
+        }
+        Some(
+            self.rings
+                .get_or_init(|| work.rings(|set| registry.sets[set].name.clone())),
+        )
+    }
+
+    /// A recursive exclusion can revisit a set beyond the sum of the
+    /// margins. Keep that sum as the original trigger, never as a cutoff
+    /// on the ordered list. Providers also depend on which chunk goes first.
+    fn full_ring_margin(&self) -> Option<i32> {
+        self.ring_zone_reach.or_else(|| {
+            super::structure_terrain::any_registered().then(|| self.registry.zone_reach())
+        })
+    }
+
+    /// Use a completed table when one exists. Otherwise resolve only the
+    /// searches whose vanilla search squares can reach the chunk, where safe.
+    fn rings_for(&self, context: &mut impl StartContext, chunk: ChunkPos) -> Cow<'_, Rings> {
+        if let Some(rings) = self.rings.get() {
+            return Cow::Borrowed(rings);
+        }
+        let registry = &self.registry;
+        let work = self.ring_work(context);
+        if let Some(reach) = self.full_ring_margin() {
+            if work
+                .searches
+                .iter()
+                .any(|(_, search)| search.may_land_near(chunk.x, chunk.z, reach))
+            {
+                return Cow::Borrowed(self.rings(context, &|| true).expect("uninterrupted search"));
+            }
+            return Cow::Owned(Rings::new());
+        }
+        Cow::Owned(work.nearby(
+            chunk,
+            |set| registry.sets[set].name.clone(),
+            |set| registry.ring_biomes(set),
+            &mut |quarts| context.noise_biomes(quarts),
+        ))
     }
     /// The structures of the random-spread sets whose start chunk is `chunk`, each with
     /// [`may_start`]'s answer, for tests.
@@ -439,7 +503,7 @@ impl StructureState {
         chunk: ChunkPos,
     ) -> Vec<(String, bool)> {
         let seed = context.seed();
-        let rings = self.rings_for(context, chunk).clone();
+        let rings = self.rings_for(context, chunk);
         let mut checks = Vec::new();
         for &si in &self.possible_sets {
             let set = &self.registry.sets[si];
@@ -555,15 +619,15 @@ impl StructureState {
                 if let Some(bounds) = start.bounds {
                     let made = generated.get_or_insert_with(|| {
                         let rings = self.rings_for(context, chunk);
-                        create_starts(
+                        self.trimmed(create_starts(
                             &self.registry,
                             &self.resources,
                             &self.bindings,
                             context,
                             &self.possible_sets,
-                            rings,
+                            &rings,
                             chunk,
-                        )
+                        ))
                         .into_iter()
                         .map(Arc::new)
                         .collect()
@@ -593,6 +657,10 @@ impl StructureState {
                         [x0, y0, z0],
                         [x1, y1, z1],
                     ),
+                    pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new(
+                        [0; 3], [0; 3],
+                    ),
+                    has_settling_piece: false,
                     has_piece_beardifier: false,
                 }))
             })
@@ -650,6 +718,19 @@ impl StructureState {
     pub(super) fn set_saved_starts(&self, source: Arc<super::generator::SavedStructureStarts>) {
         let _ = self.saved.set(source);
     }
+    /// Trims every start built from now on to the pieces `shaper` keeps.
+    pub(super) fn set_piece_filter(&self, shaper: Arc<dyn horizon_core::chunk_shape::ChunkShaper>) {
+        let _ = self.piece_filter.set(shaper);
+    }
+    /// `starts` trimmed by the level's chunk shaper, when it has one.
+    fn trimmed(&self, starts: Vec<StructureStart>) -> Vec<StructureStart> {
+        match self.piece_filter.get() {
+            Some(shaper) => trim_starts(&self.registry, starts, &|b| {
+                shaper.keeps_piece(b.min, b.max)
+            }),
+            None => starts,
+        }
+    }
     /// `starts_at`, or `None` when another worker is building them and
     /// `wait` is false.
     fn build_starts(
@@ -666,14 +747,77 @@ impl StructureState {
             let starts = self.saved_starts_at(context, chunk);
             return Some(self.starts.insert_first((chunk.x, chunk.z), starts));
         }
-        // Ring searches enlist other workers and wait for them: never hold a
-        // chunk-work lock while helping, even when this chunk has no starts.
-        let rings = self.rings_for(context, chunk);
+        match self.terrain_answer(context, chunk, None) {
+            Answer::Vanilla => self.build_new_starts(context, chunk, wait, true),
+            // Starts the chunk saved stay, as they do for the other answers: only
+            // new ones are dropped.
+            Answer::NoStructures => self.build_new_starts(context, chunk, wait, false),
+            Answer::Terrain(terrain) => {
+                let mut land = LandContext::new(context, terrain, &self.biome_names);
+                self.build_new_starts(&mut land, chunk, wait, true)
+            }
+        }
+    }
+    /// What the `structure_terrain` providers answer for `chunk`.
+    fn terrain_answer(
+        &self,
+        context: &impl StartContext,
+        chunk: ChunkPos,
+        placing: Option<&str>,
+    ) -> Answer {
+        if !super::structure_terrain::any_registered() {
+            return Answer::Vanilla;
+        }
+        let structures = self.possible_sets.iter().flat_map(|&set| {
+            (self.registry.sets[set].structures.iter())
+                .map(|&(structure, _)| self.registry.structures[structure].name.as_str())
+        });
+        let mut names: Vec<&str> = Vec::new();
+        for name in structures {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+        let request = Request::new(
+            context.seed(),
+            chunk,
+            placing,
+            context.generation(),
+            names,
+            Some(&self.biome_names),
+        );
+        super::structure_terrain::answer(&request)
+    }
+    /// `build_starts` for a chunk with no starts built or saved: they are
+    /// built now, on `context`'s biomes and heights. With `new` false only the
+    /// starts the chunk saved are kept and no other is made.
+    fn build_new_starts(
+        &self,
+        context: &mut impl super::structure::start::StartContext,
+        chunk: ChunkPos,
+        wait: bool,
+        new: bool,
+    ) -> Option<Starts> {
+        static NONE: Rings = Rings::new();
+        // Another worker may be resolving a shared search. Wait for it
+        // before taking the chunk-work lock.
+        let rings = if new {
+            self.rings_for(context, chunk)
+        } else {
+            Cow::Borrowed(&NONE)
+        };
+        let possible: &[usize] = if new { &self.possible_sets } else { &[] };
         let work = self.start_work.at((chunk.x, chunk.z));
         let _work = match work.try_lock() {
             Ok(guard) => guard,
-            Err(TryLockError::WouldBlock) if !wait => return None,
-            Err(_) => work.lock().unwrap(),
+            Err(TryLockError::WouldBlock) if !wait => {
+                self.contention.fetch_add(1, Ordering::Relaxed);
+                return None;
+            }
+            Err(_) => {
+                self.contention.fetch_add(1, Ordering::Relaxed);
+                work.lock().unwrap()
+            }
         };
         if let Some(found) = self.starts.get((chunk.x, chunk.z)) {
             return Some(found);
@@ -698,22 +842,22 @@ impl StructureState {
                     &self.bindings,
                 )
             })
-            .collect();
-        let starts: Starts = Arc::new(
-            create_starts_with_saved(
-                &self.registry,
-                &self.resources,
-                &self.bindings,
-                context,
-                &self.possible_sets,
-                rings,
-                chunk,
-                saved,
-            )
-            .into_iter()
-            .map(Arc::new)
-            .collect(),
+            .collect::<Vec<_>>();
+        // Saved starts stay whole: their blocks are in the saved chunks already, and neighbours
+        // still need every piece of them. Only new starts are trimmed to the shaper, each as it
+        // is made, so the saved ones are told apart by origin rather than by place in the list.
+        let starts = create_starts_with_saved(
+            &self.registry,
+            &self.resources,
+            &self.bindings,
+            context,
+            possible,
+            &rings,
+            chunk,
+            saved,
+            |start| self.trimmed(vec![start]).pop(),
         );
+        let starts: Starts = Arc::new(starts.into_iter().map(Arc::new).collect());
         Some(self.starts.insert_first((chunk.x, chunk.z), starts))
     }
     /// `Structure.generate` for `/place structure`: the start `structure`
@@ -728,15 +872,27 @@ impl StructureState {
         chunk: ChunkPos,
     ) -> Option<StructureStart> {
         let index = (self.registry.structures.iter()).position(|s| s.name == structure)?;
-        try_generate(
-            &self.registry,
-            &self.resources,
-            &self.bindings,
-            context,
-            index,
-            chunk,
-            true,
-        )
+        match self.terrain_answer(context, chunk, Some(structure)) {
+            Answer::Vanilla => try_generate(
+                &self.registry,
+                &self.resources,
+                &self.bindings,
+                context,
+                index,
+                chunk,
+                true,
+            ),
+            Answer::NoStructures => None,
+            Answer::Terrain(terrain) => try_generate(
+                &self.registry,
+                &self.resources,
+                &self.bindings,
+                &mut LandContext::new(context, terrain, &self.biome_names),
+                index,
+                chunk,
+                true,
+            ),
+        }
     }
     /// Puts a saved start of `structure` in `chunk`, in place of the one
     /// this generator builds there from the same structure sets (a set
@@ -792,7 +948,14 @@ impl StructureState {
         skip: &dyn Fn(&str, ChunkPos) -> bool,
     ) -> Option<(String, [i32; 3])> {
         let seed = context.seed();
-        let rings = self.rings(context).clone();
+        // Preserve lookup order for providers and give recursive exclusion
+        // checks every candidate. Other random-spread sets cannot read rings.
+        static NONE: Rings = Rings::new();
+        let spread_rings = if self.full_ring_margin().is_some() {
+            self.rings(context, &|| true)?
+        } else {
+            &NONE
+        };
         let wanted = |s: usize| names.iter().any(|n| *n == self.registry.structures[s].name);
         let dist = |p: [i32; 3]| {
             let (dx, dz) = (f64::from(p[0] - from[0]), f64::from(p[2] - from[2]));
@@ -837,6 +1000,7 @@ impl StructureState {
             match set.spacing() {
                 None => {
                     // Rings: nearest by the chunk's (8, 32, 8) block.
+                    let rings = self.rings(context, &|| true)?;
                     let Some(chunks) = rings.get(&set.name) else {
                         continue;
                     };
@@ -844,9 +1008,7 @@ impl StructureState {
                     for &c in chunks {
                         let d = dist([c.x * 16 + 8, 32, c.z * 16 + 8]);
                         if nearest.as_ref().is_none_or(|(n, ..)| d < *n)
-                            && self
-                                .registry
-                                .is_structure_chunk(set, seed, c.x, c.z, &rings)
+                            && self.registry.is_structure_chunk(set, seed, c.x, c.z, rings)
                             && let Some(name) = found_at(self, context, c)
                         {
                             nearest = Some((d, c, name));
@@ -887,7 +1049,7 @@ impl StructureState {
                             };
                             if !self
                                 .registry
-                                .is_structure_chunk(set, seed, c.x, c.z, &rings)
+                                .is_structure_chunk(set, seed, c.x, c.z, spread_rings)
                             {
                                 continue;
                             }
@@ -918,25 +1080,109 @@ impl StructureState {
         chunk: ChunkPos,
     ) -> Vec<Arc<StructureStart>> {
         let (bx, bz) = (chunk.x * 16, chunk.z * 16);
-        let around: Vec<ChunkPos> = (chunk.x - 8..=chunk.x + 8)
-            .flat_map(|sx| (chunk.z - 8..=chunk.z + 8).map(move |sz| ChunkPos::new(sx, sz)))
-            .collect();
-        // Workers generating neighbouring chunks ask for the same starts in the
-        // same order: build those no other worker is building first, and wait
-        // for the others only then, rather than all queueing behind each one.
-        let found: Vec<Option<Starts>> = around
-            .iter()
-            .map(|&at| self.build_starts(context, at, false))
-            .collect();
         let mut out = Vec::new();
-        for (&at, found) in around.iter().zip(found) {
-            let starts = found.unwrap_or_else(|| self.starts_at(context, at));
-            for start in starts.iter() {
+        let push_intersecting = |out: &mut Vec<Arc<StructureStart>>,
+                                 starts: &[Arc<StructureStart>]| {
+            for start in starts {
                 let b = start.bounding_box;
                 if b.max[0] >= bx && b.min[0] <= bx + 15 && b.max[2] >= bz && b.min[2] <= bz + 15 {
                     out.push(start.clone());
                 }
             }
+        };
+        // Workers generating neighbouring chunks ask for the same starts in the
+        // same order: build those no other worker is building first, and wait
+        // for the others only then, rather than all queueing behind each one.
+        let mut busy = [ChunkPos::new(0, 0); 289];
+        let mut busy_count = 0usize;
+        let mut deferred: [Option<Starts>; 289] = [const { None }; 289];
+        let mut idx = 0usize;
+        for sx in chunk.x - 8..=chunk.x + 8 {
+            for sz in chunk.z - 8..=chunk.z + 8 {
+                let at = ChunkPos::new(sx, sz);
+                match self.build_starts(context, at, false) {
+                    Some(starts) if !starts.is_empty() => {
+                        if busy_count == 0 {
+                            push_intersecting(&mut out, starts.as_slice());
+                        } else {
+                            deferred[idx] = Some(starts);
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        busy[busy_count] = at;
+                        busy_count += 1;
+                    }
+                }
+                idx += 1;
+            }
+        }
+        if busy_count > 0 {
+            // While another worker builds a chunk this window needs, build
+            // starts just outside the window instead of idling on its lock:
+            // neighbouring chunks ask for those next, and the cache keeps the
+            // first build whoever does it, so the work is spent once rather
+            // than waited out by every worker queueing on the same chunk
+            // (a large jigsaw start takes milliseconds to build). Helping
+            // pays only under real contention, so it stays off until this
+            // generator has seen repeated queueing, and one wait speculates
+            // at most 256 builds; the scan cursor only moves forward, and
+            // when the halo is exhausted the wait below is the old one.
+            let mut halo: Vec<ChunkPos> = Vec::new();
+            let mut halo_pos = 0usize;
+            let mut bi = 0usize;
+            let mut slot_idx = 0usize;
+            for sx in chunk.x - 8..=chunk.x + 8 {
+                for sz in chunk.z - 8..=chunk.z + 8 {
+                    let at = ChunkPos::new(sx, sz);
+                    if bi < busy_count && busy[bi] == at {
+                        bi += 1;
+                        if halo.is_empty() {
+                            for r in 9i32..=24 {
+                                for dx in -r..=r {
+                                    for dz in -r..=r {
+                                        if i32::max(dx.abs(), dz.abs()) == r {
+                                            halo.push(ChunkPos::new(
+                                                chunk.x.wrapping_add(dx),
+                                                chunk.z.wrapping_add(dz),
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        let mut helped = 0usize;
+                        while helped < 256
+                            && self.contention.load(Ordering::Relaxed) >= 32
+                            && self.starts.get((at.x, at.z)).is_none()
+                        {
+                            let mut built = false;
+                            while halo_pos < halo.len() {
+                                let cand = halo[halo_pos];
+                                halo_pos += 1;
+                                if self.starts.get((cand.x, cand.z)).is_none()
+                                    && self.build_starts(context, cand, false).is_some()
+                                {
+                                    built = true;
+                                    break;
+                                }
+                            }
+                            if !built {
+                                break;
+                            }
+                            helped += 1;
+                        }
+                        let starts = self.starts_at(context, at);
+                        push_intersecting(&mut out, starts.as_slice());
+                    } else if let Some(starts) = deferred[slot_idx].take() {
+                        push_intersecting(&mut out, starts.as_slice());
+                    }
+                    slot_idx += 1;
+                }
+            }
+        }
+        if out.len() <= 1 {
+            return out;
         }
         // Vanilla keeps each structure's references in a LongOpenHashSet and
         // places the starts in its iteration order; reorder each structure's
@@ -1294,11 +1540,14 @@ mod tests {
             starts: StartCache::new(),
             saved: OnceLock::new(),
             start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
             rings: Arc::new(OnceLock::new()),
             ring_work: OnceLock::new(),
             ring_seed: None,
             fixed_biome: false,
-            zone_reach: 0,
+            piece_filter: OnceLock::new(),
+            ring_zone_reach: None,
+            biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
         };
         let mut context = SavedChunk(vec![SavedStart {
             name: "minecraft:monument".into(),
@@ -1389,6 +1638,163 @@ mod tests {
                 unimplemented!("not on the monument path")
             }
         }
+    }
+
+    /// A provider that starts answering `NoStructures` (a mod update, a changed setting) leaves
+    /// the starts a chunk already saved alone: the neighbours still get the pieces that reach
+    /// into it. A chunk with none saved gets no start.
+    #[test]
+    fn no_structures_keeps_the_starts_a_chunk_saved() {
+        use crate::heightmap::HeightmapType;
+        use crate::registry::BlockRegistry;
+        use crate::worldgen::anchor::WorldGenerationContext;
+        use crate::worldgen::structure::{
+            StateTransforms, jigsaw::JigsawContext, mod_types::mod_structure_types,
+            start::NoiseColumnTarget,
+        };
+        use crate::worldgen::structure_terrain::{Provider, register, unregister};
+        use horizon_core::nbt::Tag;
+
+        const SEED: i64 = 5_117_204_463;
+        struct Silent;
+        impl Provider for Silent {
+            fn answer(&self, request: &Request<'_>) -> Answer {
+                if request.seed() == SEED {
+                    Answer::NoStructures
+                } else {
+                    Answer::Vanilla
+                }
+            }
+        }
+        struct Context;
+        impl JigsawContext for Context {
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn max_y(&self) -> i32 {
+                320
+            }
+            fn base_height(&mut self, _: i32, _: i32, _: HeightmapType) -> i32 {
+                63
+            }
+            fn column_has_valid_biome(&mut self, _: i32, _: i32, _: i32, _: i32) -> bool {
+                true
+            }
+        }
+        impl StartContext for Context {
+            fn seed(&self) -> i64 {
+                SEED
+            }
+            fn sea_level(&self) -> i32 {
+                63
+            }
+            fn base_column(&mut self, _: i32, _: i32, _: HeightmapType) -> Vec<bool> {
+                unimplemented!("no start is built")
+            }
+            fn base_columns_by(
+                &mut self,
+                _: i32,
+                _: i32,
+                _: usize,
+                _: &dyn Fn(usize) -> HeightmapType,
+            ) -> Vec<Vec<bool>> {
+                unimplemented!("no start is built")
+            }
+            fn noise_column_into(&mut self, _: i32, _: i32, _: &mut dyn NoiseColumnTarget) {
+                unimplemented!("no start is built")
+            }
+            fn cold_enough_to_snow(&mut self, _: BiomeId, _: [i32; 3]) -> bool {
+                unimplemented!("no start is built")
+            }
+            fn generation(&self) -> WorldGenerationContext {
+                WorldGenerationContext::new(-64, 384, 63)
+            }
+            fn noise_biome(&mut self, _: [i32; 3]) -> BiomeId {
+                unimplemented!("no start is built")
+            }
+            fn noise_biomes(&mut self, _: &[[i32; 3]]) -> Vec<BiomeId> {
+                unimplemented!("no start is built")
+            }
+            fn set_valid_biomes(&mut self, _: Option<&BTreeSet<BiomeId>>) {}
+        }
+
+        let def = r#"{"type":"minecraft:ocean_monument"}"#.to_owned();
+        let registry = StructureRegistry::new(
+            &BTreeMap::from([("minecraft:monument".to_owned(), def)]),
+            &BTreeMap::new(),
+            BTreeMap::new(),
+            &|_| Ok(BTreeSet::new()),
+            mod_structure_types(),
+        )
+        .unwrap();
+        let (mut tag, _) = horizon_core::nbt::parse_snbt(
+            r#"{DataVersion:0,states:[{id:"minecraft:air"},{id:"minecraft:cave_air"},
+            {id:"minecraft:void_air"},{id:"minecraft:water",properties:{level:"0"}},
+            {id:"minecraft:prismarine"},{id:"minecraft:prismarine_bricks"},
+            {id:"minecraft:dark_prismarine"},{id:"minecraft:sea_lantern"}],defaults:{
+            "minecraft:air":0,"minecraft:cave_air":1,"minecraft:void_air":2,
+            "minecraft:water":3,"minecraft:prismarine":4,
+            "minecraft:prismarine_bricks":5,"minecraft:dark_prismarine":6,
+            "minecraft:sea_lantern":7}}"#,
+        )
+        .unwrap();
+        *tag.get_mut("DataVersion").unwrap() = Tag::Int(crate::DATA_VERSION);
+        let blocks: &'static _ = Box::leak(Box::new(BlockRegistry::from_nbt(&tag).unwrap()));
+        let resources = StructureResources::new(
+            blocks,
+            StateTransforms::default(),
+            std::path::Path::new("unused"),
+            BTreeMap::new(),
+            &BTreeMap::new(),
+        );
+        let bindings = FeatureBlockBindings::new(blocks, BTreeSet::new()).unwrap();
+        let (saved_chunk, empty_chunk) = (ChunkPos::new(-2, 3), ChunkPos::new(5, 5));
+        let monument = Tag::compound([
+            ("id", Tag::String("minecraft:monument".into())),
+            ("ChunkX", Tag::Int(saved_chunk.x)),
+            ("ChunkZ", Tag::Int(saved_chunk.z)),
+            ("references", Tag::Int(1)),
+            (
+                "Children",
+                Tag::List(vec![Tag::compound([
+                    ("id", Tag::String("minecraft:omb".into())),
+                    ("BB", Tag::IntArray(vec![100, 20, -300, 157, 42, -243])),
+                    ("O", Tag::Int(1)),
+                ])]),
+            ),
+        ]);
+        let Tag::Compound(on_disk) = Tag::compound([("minecraft:monument", monument)]) else {
+            unreachable!()
+        };
+        let state = StructureState {
+            registry,
+            resources: Arc::new(resources),
+            bindings,
+            possible_sets: Vec::new(),
+            by_step: vec![Vec::new(); crate::worldgen::structure::start::STEPS.len()],
+            starts: StartCache::new(),
+            saved: OnceLock::new(),
+            start_work: ChunkWork::new(),
+            contention: AtomicUsize::new(0),
+            rings: Arc::new(OnceLock::new()),
+            ring_work: OnceLock::new(),
+            ring_seed: None,
+            fixed_biome: false,
+            piece_filter: OnceLock::new(),
+            ring_zone_reach: None,
+            biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
+        };
+        state.set_saved_starts(Arc::new(move |chunk| {
+            (chunk == saved_chunk).then(|| on_disk.clone())
+        }));
+
+        register("test:silent-over-saved-starts", Arc::new(Silent));
+        let kept = state.build_starts(&mut Context, saved_chunk, true).unwrap();
+        let none = state.build_starts(&mut Context, empty_chunk, true).unwrap();
+        unregister("test:silent-over-saved-starts");
+        assert_eq!(kept.len(), 1, "the saved monument survives NoStructures");
+        assert_eq!(kept[0].name, "minecraft:monument");
+        assert!(none.is_empty(), "a chunk with nothing saved gets no start");
     }
 
     #[test]
@@ -1891,6 +2297,42 @@ mod tests {
         assert!(cache.get(cold_key).is_none());
     }
 
+    /// A shard keeps at most two generations' worth of chunks holding a start, however few
+    /// chunks without one it holds.
+    #[test]
+    fn start_cache_bounds_the_chunks_holding_a_start() {
+        let cache = StartCache::new();
+        let held = |x: i32| -> Starts {
+            Arc::new(vec![Arc::new(StructureStart {
+                structure: 0,
+                name: "minecraft:village_plains".into(),
+                chunk: ChunkPos::new(x, 0),
+                references: 0,
+                pieces: Vec::new(),
+                bounding_box: horizon_core::bounding_box::BoundingBox::new([0; 3], [0; 3]),
+                pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new([0; 3], [0; 3]),
+                has_settling_piece: false,
+                has_piece_beardifier: false,
+            })])
+        };
+        let shard = shard_of((0, 0), START_SHARDS);
+        let keys: Vec<_> = (1..)
+            .map(|x| (x, 0))
+            .filter(|&k| shard_of(k, START_SHARDS) == shard)
+            .take(3 * START_HELD_LIMIT / START_SHARDS)
+            .collect();
+        for &key in &keys {
+            cache.insert_first(key, held(key.0));
+        }
+        let (chunks, lists) = cache.census();
+        assert_eq!(
+            (chunks, lists),
+            (lists, 2 * START_HELD_LIMIT / START_SHARDS)
+        );
+        assert!(cache.get(keys[0]).is_none());
+        assert!(cache.get(*keys.last().unwrap()).is_some());
+    }
+
     #[test]
     fn start_cache_counts_both_generations_and_replaces_old_starts() {
         let cache = StartCache::new();
@@ -1952,6 +2394,68 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_chunk_resolves_only_nearby_rings_and_a_full_lookup_reuses_them() {
+        // Seed 3996, no preferred biomes: the 43rd stronghold stays at
+        // (501, 739). There are 127 other independent search squares.
+        let work = RingWork::new(vec![(0, ring_searches(3996, 32, 3, 128))]);
+        let preferred = BTreeSet::from([BiomeId(1)]);
+        let name = |_: usize| "strongholds".to_owned();
+        let samples = AtomicUsize::new(0);
+        let sample = |quarts: &[[i32; 3]]| {
+            samples.fetch_add(quarts.len(), Ordering::Relaxed);
+            vec![BiomeId(0); quarts.len()]
+        };
+        let near = |x| work.nearby(ChunkPos::new(x, 739), name, |_| &preferred, &mut { sample });
+
+        assert!(near(534).is_empty());
+        assert_eq!(samples.load(Ordering::Relaxed), 0);
+        let position = ChunkPos::new(501, 739);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    assert_eq!(near(501)["strongholds"], [position]);
+                    assert!(near(509).is_empty());
+                    assert!(near(510).is_empty());
+                });
+            }
+        });
+        assert_eq!(samples.load(Ordering::Relaxed), 57 * 57);
+
+        std::thread::scope(|scope| {
+            scope.spawn(|| work.help(|_| &preferred, &mut { sample }, &|| true));
+            scope.spawn(|| work.help(|_| &preferred, &mut { sample }, &|| true));
+            scope.spawn(|| assert_eq!(near(501)["strongholds"], [position]));
+        });
+        let all = work.rings(name);
+        let serial = ring_positions(3996, 32, 3, 128, &preferred, &mut |qs| {
+            vec![BiomeId(0); qs.len()]
+        });
+        assert_eq!(all["strongholds"], serial);
+        assert_eq!(samples.load(Ordering::Relaxed), 128 * 57 * 57);
+    }
+
+    #[test]
+    fn stopping_background_search_leaves_the_rest_for_a_full_lookup() {
+        let mut work = RingWork::new(vec![(0, ring_searches(1234, 32, 3, 8))]);
+        work.fixed = true;
+        let preferred = BTreeSet::from([BiomeId(1)]);
+        let samples = std::cell::Cell::new(0);
+        let sample = |quarts: &[[i32; 3]]| {
+            samples.set(samples.get() + quarts.len());
+            vec![BiomeId(1); quarts.len()]
+        };
+        assert!(!work.help(|_| &preferred, &mut { sample }, &|| samples.get() < 2));
+        assert_eq!(samples.get(), 2);
+        assert!(work.help(|_| &preferred, &mut { sample }, &|| true));
+        assert_eq!(samples.get(), 8);
+        let expected: Vec<_> = ring_searches(1234, 32, 3, 8)
+            .iter()
+            .map(|s| s.find_fixed(&preferred, &mut |_| vec![BiomeId(1)]))
+            .collect();
+        assert_eq!(work.rings(|_| "fixed".to_owned())["fixed"], expected);
+    }
+
     /// Searches shared between threads give the positions of one thread
     /// running them in order, set by set.
     #[test]
@@ -1975,7 +2479,7 @@ mod tests {
             let sets = [&preferred, &none, &preferred];
             std::thread::scope(|scope| {
                 for _ in 0..4 {
-                    scope.spawn(|| work.help(|set| sets[set], &mut { biomes }));
+                    scope.spawn(|| work.help(|set| sets[set], &mut { biomes }, &|| true));
                 }
             });
             let rings = work.rings(|set| format!("set{set}"));
@@ -1989,5 +2493,344 @@ mod tests {
                 serial(seed.wrapping_add(1), 20, 5, 40, &preferred)
             );
         }
+    }
+
+    /// When one or more chunks in the 17×17 reference window are being built by
+    /// another worker, the two-pass `deferred` path emits starts in the exact
+    /// same grid order as the uncontended single-pass path (before the
+    /// `LongOpenHashSet` per-structure reorder step runs).
+    #[test]
+    fn references_preserves_grid_order_across_busy_and_deferred_chunks() {
+        use crate::heightmap::HeightmapType;
+        use crate::registry::BlockRegistry;
+        use crate::worldgen::anchor::WorldGenerationContext;
+        use crate::worldgen::structure::{
+            StateTransforms, jigsaw::JigsawContext, mod_types::mod_structure_types,
+            start::NoiseColumnTarget,
+        };
+        use horizon_core::{bounding_box::BoundingBox, nbt::Tag};
+        use std::sync::mpsc;
+
+        struct ReleaseOnTrigger {
+            trigger: ChunkPos,
+            queried: Mutex<Vec<ChunkPos>>,
+            release: Mutex<Option<mpsc::Sender<()>>>,
+        }
+        impl JigsawContext for ReleaseOnTrigger {
+            fn min_y(&self) -> i32 {
+                -64
+            }
+            fn max_y(&self) -> i32 {
+                320
+            }
+            fn base_height(&mut self, _x: i32, _z: i32, _kind: HeightmapType) -> i32 {
+                63
+            }
+            fn column_has_valid_biome(
+                &mut self,
+                _x: i32,
+                _z: i32,
+                _min_y: i32,
+                _max_y: i32,
+            ) -> bool {
+                true
+            }
+        }
+        impl StartContext for ReleaseOnTrigger {
+            fn is_old_chunk(&self, chunk: ChunkPos) -> bool {
+                self.queried.lock().unwrap().push(chunk);
+                if chunk == self.trigger
+                    && let Some(tx) = self.release.lock().unwrap().take()
+                {
+                    let _ = tx.send(());
+                }
+                false
+            }
+            fn seed(&self) -> i64 {
+                12345
+            }
+            fn sea_level(&self) -> i32 {
+                63
+            }
+            fn base_column(&mut self, _x: i32, _z: i32, _kind: HeightmapType) -> Vec<bool> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn base_columns_by(
+                &mut self,
+                _x: i32,
+                _z: i32,
+                _count: usize,
+                _kind: &dyn Fn(usize) -> HeightmapType,
+            ) -> Vec<Vec<bool>> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn noise_column_into(&mut self, _x: i32, _z: i32, _column: &mut dyn NoiseColumnTarget) {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn cold_enough_to_snow(&mut self, _biome: BiomeId, _pos: [i32; 3]) -> bool {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn generation(&self) -> WorldGenerationContext {
+                WorldGenerationContext::new(-64, 384, 63)
+            }
+            fn noise_biome(&mut self, _quart: [i32; 3]) -> BiomeId {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn noise_biomes(&mut self, _quarts: &[[i32; 3]]) -> Vec<BiomeId> {
+                unimplemented!("not called when possible_sets is empty")
+            }
+            fn set_valid_biomes(&mut self, _biomes: Option<&BTreeSet<BiomeId>>) {
+                unimplemented!("not called when possible_sets is empty")
+            }
+        }
+
+        type CaseEntry<'a> = (ChunkPos, &'a [(usize, BoundingBox)]);
+
+        let names = ["minecraft:air", "minecraft:cave_air", "minecraft:void_air"];
+        let blocks: &'static BlockRegistry = Box::leak(Box::new(
+            BlockRegistry::from_nbt(&Tag::compound([
+                ("DataVersion", Tag::Int(crate::DATA_VERSION)),
+                (
+                    "states",
+                    Tag::List(
+                        names
+                            .iter()
+                            .map(|n| Tag::compound([("id", Tag::String((*n).into()))]))
+                            .collect(),
+                    ),
+                ),
+                (
+                    "defaults",
+                    Tag::Compound(
+                        names
+                            .iter()
+                            .enumerate()
+                            .map(|(i, n)| ((*n).into(), Tag::Int(i as i32)))
+                            .collect(),
+                    ),
+                ),
+            ]))
+            .unwrap(),
+        ));
+        let make_state = || {
+            let registry = StructureRegistry::new(
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                BTreeMap::new(),
+                &|_| Ok(BTreeSet::new()),
+                mod_structure_types(),
+            )
+            .unwrap();
+            let resources = StructureResources::new(
+                blocks,
+                StateTransforms::default(),
+                std::path::Path::new("unused"),
+                BTreeMap::new(),
+                &BTreeMap::new(),
+            );
+            let bindings = FeatureBlockBindings::new(blocks, BTreeSet::new()).unwrap();
+            let rings = Arc::new(OnceLock::new());
+            rings.set(Rings::new()).unwrap();
+            StructureState {
+                registry,
+                resources: Arc::new(resources),
+                bindings,
+                possible_sets: Vec::new(),
+                by_step: vec![Vec::new(); crate::worldgen::structure::start::STEPS.len()],
+                starts: StartCache::new(),
+                saved: OnceLock::new(),
+                start_work: ChunkWork::new(),
+                contention: AtomicUsize::new(0),
+                rings,
+                ring_work: OnceLock::new(),
+                ring_seed: None,
+                fixed_biome: false,
+                piece_filter: OnceLock::new(),
+                ring_zone_reach: None,
+                biome_names: crate::worldgen::structure_terrain::BiomeNames::new(&[]),
+            }
+        };
+
+        let hit = BoundingBox::new([0, 0, 0], [15, 10, 15]);
+        let miss = BoundingBox::new([100, 0, 100], [115, 10, 115]);
+        let make_starts = |chunk: ChunkPos, specs: &[(usize, BoundingBox)]| -> Starts {
+            Arc::new(
+                specs
+                    .iter()
+                    .map(|&(structure, bounding_box)| {
+                        Arc::new(StructureStart {
+                            structure,
+                            name: format!("test:s{structure}"),
+                            chunk,
+                            references: 0,
+                            pieces: Vec::new(),
+                            bounding_box,
+                            pieces_bounding_box: horizon_core::bounding_box::BoundingBox::new(
+                                [0; 3], [0; 3],
+                            ),
+                            has_settling_piece: false,
+                            has_piece_beardifier: false,
+                        })
+                    })
+                    .collect(),
+            )
+        };
+        let summary = |starts: &[Arc<StructureStart>]| -> Vec<(usize, ChunkPos)> {
+            starts.iter().map(|s| (s.structure, s.chunk)).collect()
+        };
+
+        let target = ChunkPos::new(0, 0);
+        let trigger = ChunkPos::new(8, 8);
+
+        let run_case = |precached: &[CaseEntry<'_>],
+                        busy: &[CaseEntry<'_>],
+                        expected: &[(usize, ChunkPos)]| {
+            let state = make_state();
+            for &(chunk, specs) in precached {
+                state
+                    .starts
+                    .insert_first((chunk.x, chunk.z), make_starts(chunk, specs));
+            }
+            let busy_entries: Vec<(ChunkPos, Starts)> = busy
+                .iter()
+                .map(|&(chunk, specs)| (chunk, make_starts(chunk, specs)))
+                .collect();
+
+            let (tx_ready, rx_ready) = mpsc::channel();
+            let (tx_release, rx_release) = mpsc::channel();
+            let state_ref = &state;
+            let busy_ref = &busy_entries;
+
+            let (contended, queried) = std::thread::scope(|scope| {
+                scope.spawn(move || {
+                    let locks: Vec<Arc<Mutex<()>>> = busy_ref
+                        .iter()
+                        .map(|(chunk, _)| state_ref.start_work.at((chunk.x, chunk.z)))
+                        .collect();
+                    let guards: Vec<_> = locks.iter().map(|lock| lock.lock().unwrap()).collect();
+                    let _ = tx_ready.send(());
+                    if rx_release.recv().is_ok() {
+                        for (chunk, starts) in busy_ref {
+                            state_ref
+                                .starts
+                                .insert_first((chunk.x, chunk.z), starts.clone());
+                        }
+                    }
+                    drop(guards);
+                });
+                let mut context = ReleaseOnTrigger {
+                    trigger,
+                    queried: Mutex::new(Vec::new()),
+                    release: Mutex::new(Some(tx_release)),
+                };
+                rx_ready.recv().unwrap();
+                let out = state.references(&mut context, target);
+                (out, context.queried.into_inner().unwrap())
+            });
+
+            // Every busy chunk was queried before the trigger chunk released its lock,
+            // proving Pass 1 observed `WouldBlock` and entered the two-pass `deferred` path.
+            let trigger_pos = queried
+                .iter()
+                .position(|&c| c == trigger)
+                .expect("trigger chunk must be queried during pass one");
+            for &(chunk, _) in busy {
+                let busy_pos = queried
+                    .iter()
+                    .position(|&c| c == chunk)
+                    .expect("busy chunk must be queried during pass one");
+                assert!(
+                    busy_pos < trigger_pos,
+                    "busy chunk {chunk:?} must hit pass one before locks are released"
+                );
+            }
+
+            // Now all 289 chunks are cached and uncontended: the single-pass fast path
+            // must produce the exact same order.
+            let mut idle = ReleaseOnTrigger {
+                trigger,
+                queried: Mutex::new(Vec::new()),
+                release: Mutex::new(None),
+            };
+            let uncontended = state.references(&mut idle, target);
+            assert!(
+                idle.queried.into_inner().unwrap().is_empty(),
+                "uncontended pass must hit cached starts for all 289 chunks"
+            );
+
+            let contended_summary = summary(&contended);
+            let uncontended_summary = summary(&uncontended);
+            assert_eq!(contended_summary, uncontended_summary);
+            assert_eq!(contended_summary.as_slice(), expected);
+        };
+
+        // Case 1: slots before the first busy chunk (emitted in pass one),
+        // multiple busy chunks (with multiple starts and an empty busy chunk),
+        // deferred slots between and after busy chunks (including `(0, 0)`),
+        // non-intersecting boxes before and after busy chunks, and 5 starts of
+        // structure 0 whose chunk keys all collide in bucket 0 of `LongOpenHashSet`
+        // so that out-of-order emission changes the reordered output.
+        run_case(
+            &[
+                (ChunkPos::new(-8, -8), &[(1, hit)]),
+                (ChunkPos::new(-6, -3), &[(0, hit)]),
+                (ChunkPos::new(-4, 5), &[(2, hit)]),
+                (ChunkPos::new(-3, 2), &[(3, miss)]),
+                (ChunkPos::new(-2, -7), &[(0, hit)]),
+                (ChunkPos::new(0, 0), &[(6, hit)]),
+                (ChunkPos::new(0, 3), &[(3, miss)]),
+                (ChunkPos::new(2, -4), &[(7, hit)]),
+                (ChunkPos::new(6, -1), &[(9, hit)]),
+                (ChunkPos::new(8, 7), &[(0, hit)]),
+            ],
+            &[
+                (ChunkPos::new(-2, -8), &[(0, hit), (4, hit)]),
+                (ChunkPos::new(1, 1), &[]),
+                (ChunkPos::new(4, 2), &[(0, hit), (8, hit)]),
+            ],
+            &[
+                (1, ChunkPos::new(-8, -8)),
+                (0, ChunkPos::new(8, 7)),
+                (2, ChunkPos::new(-4, 5)),
+                (0, ChunkPos::new(4, 2)),
+                (4, ChunkPos::new(-2, -8)),
+                (0, ChunkPos::new(-2, -7)),
+                (6, ChunkPos::new(0, 0)),
+                (7, ChunkPos::new(2, -4)),
+                (0, ChunkPos::new(-2, -8)),
+                (8, ChunkPos::new(4, 2)),
+                (9, ChunkPos::new(6, -1)),
+                (0, ChunkPos::new(-6, -3)),
+            ],
+        );
+
+        // Case 2: the very first slot `(-8, -8)` and `(0, 0)` (which matches
+        // `busy`'s zero-initialized sentinel and `LongOpenHashSet`'s zero key)
+        // are busy, so every non-busy start is deferred to pass two.
+        run_case(
+            &[
+                (ChunkPos::new(-6, -3), &[(0, hit)]),
+                (ChunkPos::new(-2, -8), &[(0, hit), (1, hit)]),
+                (ChunkPos::new(-2, -7), &[(0, hit)]),
+                (ChunkPos::new(4, 2), &[(0, hit)]),
+                (ChunkPos::new(8, 7), &[(0, hit), (2, hit)]),
+            ],
+            &[
+                (ChunkPos::new(-8, -8), &[(3, hit)]),
+                (ChunkPos::new(0, 0), &[(0, hit), (4, hit)]),
+            ],
+            &[
+                (3, ChunkPos::new(-8, -8)),
+                (0, ChunkPos::new(0, 0)),
+                (0, ChunkPos::new(8, 7)),
+                (1, ChunkPos::new(-2, -8)),
+                (0, ChunkPos::new(4, 2)),
+                (0, ChunkPos::new(-2, -7)),
+                (4, ChunkPos::new(0, 0)),
+                (0, ChunkPos::new(-2, -8)),
+                (0, ChunkPos::new(-6, -3)),
+                (2, ChunkPos::new(8, 7)),
+            ],
+        );
     }
 }

@@ -1,6 +1,6 @@
 //! The selected instance's tabs under Home's hero (docs/design-system.md, "Night"; plan R0, screen
-//! 5): Overview (what Play needs), then its worlds, servers, packs, screenshots and, once the game
-//! has said something, its console. One at a time, instead of one long page under the hero.
+//! 5): Overview (what Play needs), then its worlds, servers, packs, screenshots and the console.
+//! One at a time, instead of one long page under the hero.
 use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -38,31 +38,30 @@ impl HomeTab {
 impl Launcher {
     /// The tabs the selected instance has now, with how many things each holds (None: not known
     /// yet, or nothing to count). The glass look shows every tab (an empty one says so); the
-    /// blocky look shows Screenshots and Console only once there is something in them.
+    /// blocky look shows Screenshots only once there is something in it.
     pub(super) fn home_tab_list(
         &mut self,
         cx: &mut Context<Self>,
     ) -> Vec<(HomeTab, Option<usize>)> {
         let mut tabs = vec![(HomeTab::Overview, None)];
         if self.selected_instance().is_none() {
+            tabs.push((HomeTab::Console, None));
             return tabs;
         }
         if self.has_mods_tab() {
             tabs.push((HomeTab::Mods, self.instance_mods_count(cx)));
         }
         tabs.push((HomeTab::Worlds, self.worlds_count(cx)));
-        tabs.push((HomeTab::Multiplayer, Some(self.servers_count())));
-        let (resource, shader) = self.pack_counts();
-        tabs.push((HomeTab::Packs, Some(resource)));
-        tabs.push((HomeTab::Shaders, Some(shader)));
+        tabs.push((HomeTab::Multiplayer, self.servers_count(cx)));
+        let counts = self.pack_counts(cx);
+        tabs.push((HomeTab::Packs, counts.map(|(resource, _)| resource)));
+        tabs.push((HomeTab::Shaders, counts.map(|(_, shader)| shader)));
         let every = self.theme.glass;
         let shots = self.screenshots_count();
         if every || shots > 0 {
             tabs.push((HomeTab::Screenshots, Some(shots)));
         }
-        if every || !self.prepare_log.is_empty() || self.client.is_some() {
-            tabs.push((HomeTab::Console, None));
-        }
+        tabs.push((HomeTab::Console, None));
         tabs
     }
 

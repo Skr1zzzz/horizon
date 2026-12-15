@@ -38,8 +38,8 @@ impl AttackStrength {
     /// (`!ItemStack.matches` and `!ItemStack.isSameItem`).
     /// Whether they were reset.
     pub fn tick(&mut self, main_hand: Option<HeldStack>) -> bool {
-        self.ticker += 1;
-        self.swap_ticker += 1;
+        self.ticker = self.ticker.wrapping_add(1);
+        self.swap_ticker = self.swap_ticker.wrapping_add(1);
         let mut reset = false;
         if self.last_item != main_hand {
             let same_item = match (&self.last_item, &main_hand) {
@@ -89,7 +89,8 @@ pub fn extra_knockback(knockback: f32, strength: f32, sprinting: bool) -> (f32, 
 pub const ATTACKER_SLOWDOWN: f64 = 0.6;
 
 /// What the attacking client's own `Player.attack` does to itself on a hit
-/// at another player, whose `RemotePlayer.hurtClient` lets the hit through:
+/// at a target whose `Entity.hurtClient` override lets the hit through
+/// (`RemotePlayer`, boats, minecarts, End crystals and shulker bullets):
 /// whether `causeExtraKnockback` cuts its horizontal speed and stops its
 /// sprint. This runs on the client's player, not the server's: held items and
 /// effects only change attributes on a server and neither of these two is
@@ -211,5 +212,14 @@ mod tests {
             s.scale(0.5, 1.6),
             true
         ));
+    }
+    #[test]
+    fn ticker_wraps_like_java_int_increment() {
+        let mut s = AttackStrength {
+            ticker: i32::MAX,
+            ..Default::default()
+        };
+        s.tick(None);
+        assert_eq!(s.ticker, i32::MIN);
     }
 }

@@ -1,7 +1,7 @@
 //! Original terrain-fade controls, authored from the allowed pack API names only.
 use horizon_shaders::{
-    GbuffersInputs, GeometryInputs, Macros, Preprocessed, Properties, Target, translate_composite,
-    translate_gbuffers, translate_geometry,
+    GbuffersInputs, GeometryInputs, Macros, Origin, Preprocessed, Properties, Target,
+    translate_composite, translate_gbuffers, translate_geometry,
 };
 
 #[test]
@@ -113,7 +113,7 @@ fn fade_feature_negotiation_ignores_case_and_defines_no_macro() {
         let macros = Macros::standard();
         let properties = Properties::parse(request, &macros);
         assert_eq!(!Macros::feature_notes(&properties).is_empty(), rejected);
-        // No `IRIS_FEATURE_*` (spec OQ-2): the pack keeps its base path.
+        // No `IRIS_FEATURE_FADE_VARIABLE` (spec OQ-2): the pack keeps its base path.
         let selected = Properties::parse(
             "#ifdef IRIS_FEATURE_fade_variable\nprobe=transition\n#else\nprobe=opaque\n#endif\n",
             &macros,
@@ -127,7 +127,20 @@ fn geometry_probe(vertex_declaration: &str) -> [Preprocessed; 3] {
         format!("{vertex_declaration}\nout float terrain_weight; void main() {{ terrain_weight = mc_chunkFade; gl_Position = vec4(0.0, 0.0, 0.0, 1.0); }}"),
         "layout(triangles) in; layout(triangle_strip, max_vertices=3) out; in float terrain_weight[]; out float seen; const float mc_chunkFade = 0.8125; void main() { for (int k=0; k<3; ++k) { seen=terrain_weight[k] + mc_chunkFade; gl_Position=gl_in[k].gl_Position; EmitVertex(); } EndPrimitive(); }".into(),
         "in float seen; void main() { gl_FragColor = vec4(seen); }".into(),
-    ].map(|code| Preprocessed { code, ..Default::default() })
+    ]
+    .map(|code: String| Preprocessed {
+        lines: code
+            .lines()
+            .enumerate()
+            .map(|(line, _)| Origin {
+                file: 0,
+                line: line as u32 + 1,
+            })
+            .collect(),
+        code,
+        files: vec!["probe.glsl".into()],
+        ..Default::default()
+    })
 }
 
 #[test]

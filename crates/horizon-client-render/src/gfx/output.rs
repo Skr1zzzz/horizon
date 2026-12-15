@@ -17,7 +17,8 @@ pub(crate) struct OutputCapabilities {
     /// The device keeps the HUD on a layer of its own (`hud_coverage::supported`).
     pub hud_layer: bool,
     /// HDR output is held back: the last start on this window's graphics driver ended before
-    /// HDR output showed a frame ([`held`]). The mode stays; the output is SDR.
+    /// HDR output showed a frame, or lost the graphics device ([`held`]). The mode stays; the
+    /// output is SDR.
     pub held: bool,
 }
 impl OutputCapabilities {
@@ -185,8 +186,15 @@ pub(crate) enum RayStatus {
     /// The GPU and graphics API have ray queries, but the device was opened without them: the
     /// pack picked at the next start gets them.
     Restart,
+    /// The device opened on DirectX 12's FXC, which has no ray queries, because nothing asked
+    /// for them at the start: the next start, asked, compiles with DXC, and the pack gets them
+    /// if the GPU has them.
+    Compiler,
     /// The GPU or graphics API has no ray queries.
     Unsupported,
+    /// The adapter is a CPU software renderer (`DeviceType::Cpu`): Auto skips ray queries, while
+    /// setting Ray Tracing to On (or `HORIZON_RAY_TRACING=1`) enables them.
+    SoftwareDisabled,
     /// `HORIZON_RAY_TRACING` is set to something other than `1`.
     Off,
 }

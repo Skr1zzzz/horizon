@@ -11,9 +11,7 @@ use horizon_client::{
     Result,
     controller_notice::{Notice, NoticeId, Priority},
     controller_ui::Device,
-    gamepad::{
-        self, Button, Edges, GlyphOf, GlyphStyle, HealthWatch, MenuJob, PadState, Route, Rumble,
-    },
+    gamepad::{self, Button, Edges, GlyphOf, GlyphStyle, MenuJob, PadState, Route, Rumble},
     keymapping::SNEAK,
     pad_glyph::{Glyph, Glyphs},
 };
@@ -22,6 +20,21 @@ use serde_json::{Value, json};
 use std::time::{Duration, Instant};
 use winit::event::MouseButton;
 use winit::keyboard::KeyCode;
+
+/// Only answers from mods are validated here. Widen before measuring so even very large finite
+/// axes keep their ratio instead of overflowing to infinity.
+fn bounded_move_override(direction: [f32; 2]) -> Option<[f32; 2]> {
+    let [left, forward] = direction.map(f64::from);
+    if !left.is_finite() || !forward.is_finite() {
+        return None;
+    }
+    let length_squared = left * left + forward * forward;
+    if length_squared <= 1.0 {
+        return Some(direction);
+    }
+    let length = length_squared.sqrt();
+    Some([(left / length) as f32, (forward / length) as f32])
+}
 
 pub(super) const HELP: &[&str] = &[
     "pad BUTTON down|up|tap         a virtual controller button (south east west north lb rb lt rt select start ls rs up down left right)",
@@ -81,6 +94,8 @@ pub(super) struct Pads {
     /// A key or mouse button was pressed in play since the pad was last touched: the keyboard and
     /// mouse have it, though only moving the mouse takes the pad out of use.
     pub(super) keyboard_took_over: bool,
+    /// What the last press while playing came from: the pad splitscreen, turned on, leaves to P1.
+    pub(super) played: Played<PadId>,
     pub(super) style: GlyphStyle,
     /// The controller driving this player, or else the first one its own reader sees.
     pub(super) device: Option<Device>,
@@ -108,6 +123,10 @@ pub(super) struct Pads {
     /// The furthest each stick leant (left, right) between the last two polls, from the pad's
     /// own events: a flick out and back between two frames still reaches the radial menu.
     peaks: [[f32; 2]; 2],
+    /// What the pad's events passed through since the last poll, from its own reader or
+    /// splitscreen's router, and the tap kept from it.
+    seen: gamepad::Seen,
+    taps_kept: gamepad::Taps,
     /// With Either selecting: the stick that last leant past its select tilt (0 left, 1 right),
     /// and whether each was past it at the last poll.
     radial_either: Option<usize>,
@@ -122,12 +141,23 @@ pub(super) struct Pads {
     /// The drop about to happen is the pad's stack form: it has no Control for `drop_whole_stack`.
     /// On a server the drop waits for the tick.
     pub(super) drop_stack: bool,
-    /// The player's health between polls (a drop is damage taken).
-    health: HealthWatch,
     /// The gameplay guide's facts and the tick they were read in.
     guide_facts: Option<(u64, horizon_client::gameplay_guide::Facts)>,
     /// The guide's rows as last drawn.
     pub(super) guide_shown: Vec<guide::Shown>,
+    /// What the last gameplay tick took from the stick; `None` since a context or a player
+    /// change, when the stick starts from rest.
+    stick_sample: std::cell::Cell<Option<StickSample>>,
+}
+
+/// The movement keys a gameplay tick took from the stick.
+#[derive(Clone, Copy)]
+struct StickSample {
+    keys: [bool; 4],
+    /// The stock stick's own, which the next tick keeps within a margin so a stick resting on an
+    /// edge doesn't flicker them (`gamepad::eight_direction_keys_held`); a mod's
+    /// `ControllerMove` answer has none to keep.
+    stock: bool,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -147,6 +177,8 @@ mod hardware;
 #[cfg(test)]
 mod parity_tests;
 mod radial_play;
+#[cfg(test)]
+mod source_tests;
 pub(super) use hardware::{PadId, PadRouter};
 
 /// How many of the radial menu's last actions `pad status` lists.
@@ -195,6 +227,33 @@ pub(in crate::game) enum PadEvent {
     Back(PadId),
 }
 
+/// What the last press while playing (no screen open) came from. Menu clicks and keys, held keys
+/// repeating, sticks and presses the game doesn't get (another window's) don't count.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub(super) enum Played<Id> {
+    #[default]
+    KeyboardMouse,
+    /// Which pad; none for the virtual one.
+    Pad(Option<Id>),
+}
+
+impl<Id: Copy + Eq> Played<Id> {
+    /// The pad that plays, whichever was touched since.
+    pub(super) fn pad(self) -> Option<Id> {
+        match self {
+            Played::KeyboardMouse => None,
+            Played::Pad(id) => id,
+        }
+    }
+
+    /// `id` disconnected: back under that id, it may be another.
+    pub(super) fn gone(&mut self, id: Id) {
+        if self.pad() == Some(id) {
+            *self = Played::Pad(None);
+        }
+    }
+}
+
 /// A build without the `controllers` feature (the server build, which must not need libudev): no
 /// hardware pads, only `horizon-ctl pad`'s virtual one.
 #[cfg(not(feature = "controllers"))]
@@ -208,14 +267,19 @@ mod hardware {
             PadState::default()
         }
         pub(in crate::game) fn release_hardware(&mut self) {}
+        pub(super) fn active(&self) -> Option<PadId> {
+            None
+        }
     }
 
     pub(in crate::game) type PadId = usize;
     #[derive(Default)]
     pub(in crate::game) struct PadRouter {}
     impl PadRouter {
-        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) {}
-        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads) {}
+        pub(in crate::game) fn adopt(&mut self, _: &mut Pads) -> Option<PadId> {
+            None
+        }
+        pub(in crate::game) fn hand_back(&mut self, _: &mut Pads, _: Option<PadId>) {}
         pub(in crate::game) fn events(&mut self) -> Vec<super::PadEvent> {
             Vec::new()
         }
@@ -236,9 +300,6 @@ mod hardware {
         ) {
         }
         pub(in crate::game) fn report_status(&self, _: &mut Pads, _: Option<PadId>) {}
-        pub(in crate::game) fn connected(&self, _: PadId) -> bool {
-            false
-        }
         pub(in crate::game) fn uuid(&self, _: PadId) -> [u8; 16] {
             [0; 16]
         }
@@ -247,6 +308,9 @@ mod hardware {
         }
         pub(in crate::game) fn peaks(&self, _: PadId) -> [[f32; 2]; 2] {
             [[0.0; 2]; 2]
+        }
+        pub(in crate::game) fn seen(&self, _: PadId) -> horizon_client::gamepad::Seen {
+            Default::default()
         }
         pub(in crate::game) fn name(&self, _: PadId) -> String {
             String::new()
@@ -288,27 +352,41 @@ impl Pads {
     }
     /// Splitscreen: this player's pad state, from `source`. Another pad, or
     /// none: the old one's A going away isn't a release.
-    /// `peaks`: the furthest its sticks leant since the last feed (`Pads::peaks`).
+    /// `peaks`: the furthest its sticks leant since the last feed (`Pads::peaks`); `seen`: what
+    /// its events passed through since then (`Pads::seen`).
     pub(super) fn feed_from(
         &mut self,
         source: Option<PadId>,
         state: PadState,
         peaks: [[f32; 2]; 2],
+        seen: gamepad::Seen,
     ) {
         self.peaks = peaks;
+        self.seen = seen;
         if self.feed_source != source {
             self.feed_source = source;
+            self.seen = gamepad::Seen::broken();
             self.menu.armed = None;
             self.radial.cancel();
             self.menu.stop_craft();
         }
         self.feed = Some(state);
     }
+    /// The pad the last poll's state came from: splitscreen's for this player, else its own.
+    fn source(&self) -> Option<PadId> {
+        match self.feed {
+            Some(_) => self.feed_source,
+            None => self.active(),
+        }
+    }
     /// The device the controller settings name: a real one, else `horizon-ctl`'s virtual pad.
     pub(super) fn device_or_virtual(&self) -> Option<Device> {
         self.device.clone().or_else(|| {
             self.in_use.then(|| Device {
-                name: "Virtual controller".to_owned(),
+                name: horizon_client::lang::get_or(
+                    "horizon.pad.virtual_controller",
+                    "Virtual controller",
+                ),
                 vendor: None,
                 product: None,
             })
@@ -331,13 +409,6 @@ impl Pads {
             self.actions[button as usize].contains(&action)
                 && (self.edges.is_held(button) || self.late_releases.contains(&button))
         })
-    }
-
-    /// A new player entity took over (spawn, respawn, a server joined, a
-    /// dimension change): its health is not compared with the old one's.
-    /// The radial menu closes with it, in `Game::pad_player_replaced`.
-    pub(super) fn player_replaced(&mut self) {
-        self.health.forget();
     }
 
     /// The active pad is a Nintendo one going by its letters.
@@ -385,7 +456,10 @@ impl Game<'_> {
             self.pad_cancel_inputs(event_loop);
         }
         self.pad.context = Some(context);
-        if !self.settings.controller.enabled {
+        // A registered input source drives in the pad modules' place: they read no pad and act on
+        // nothing, as when controllers are off, so a pad's events can't disagree with what the
+        // source answers.
+        if !self.settings.controller.enabled || self.input_source.is_some() {
             self.pad_output_off();
             self.pad_cancel_inputs(event_loop);
             // The radial menu closed with the pad: its overlay fades out, as for a cancel.
@@ -393,9 +467,12 @@ impl Game<'_> {
                 .radial_look
                 .observe(None, std::time::Instant::now());
             self.pad.state = PadState::default();
+            self.pad.taps_kept.reset();
             self.pad.in_use = false;
             // The keyboard's menu focus follows its widget all the same.
-            self.pad_menu_frame(event_loop);
+            if !self.loading_overlay_preview_active() {
+                self.pad_menu_frame(event_loop);
+            }
             return;
         }
         let hardware = match self.pad.feed {
@@ -403,9 +480,20 @@ impl Game<'_> {
             // their keys and mouse: a read makes a newly touched pad the active one, which lets
             // go of the run's A held in a menu. A held button lets go as the run starts and is
             // held again after it.
-            _ if self.scripted_run() => PadState::default(),
-            Some(state) => state,
-            None => self.pad.read(),
+            _ if self.scripted_run() => None,
+            Some(state) => Some(state),
+            None => Some(self.pad.read()),
+        };
+        // With a tap that began and ended since the last poll. One from a time the pad wasn't
+        // read is none.
+        let threshold = self.settings.controller.trigger_threshold;
+        let seen = std::mem::take(&mut self.pad.seen);
+        let hardware = match hardware {
+            Some(live) => self.pad.taps_kept.read(&seen, &live, threshold),
+            None => {
+                self.pad.taps_kept.reset();
+                PadState::default()
+            }
         };
         // A Nintendo pad going by its letters is read that way: its own, or the one
         // splitscreen's router feeds this player.
@@ -417,6 +505,7 @@ impl Game<'_> {
         // A person's pad, for `input-log` and the repro recording; the virtual
         // pad is an agent's `pad` line and is recorded as that.
         let hardware_edges = self.pad.hardware_edges(hardware);
+        let physical_press = hardware_edges.iter().any(|(_, down)| *down);
         for (button, down) in hardware_edges {
             self.note_input(
                 super::input_trace::InputOrigin::User,
@@ -432,6 +521,24 @@ impl Game<'_> {
         self.ui.options.pad_glyphs = Glyphs::of(&self.settings.controller, self.pad.style);
         self.ui.options.pad_driving = self.pad.in_use && self.pad_focus_mode();
         let mut state = hardware.merge(&self.pad.injected);
+        for button in std::mem::take(&mut self.pad.taps) {
+            self.pad.injected.set(button, false);
+        }
+        if self.loading_overlay_preview_active() {
+            self.pad.state = state;
+            self.pad_cancel_inputs(event_loop);
+            let edges = self.pad.edges.update(&state, threshold);
+            // A press that began here must not act when the underlying screen returns.
+            self.pad.edges.cancel();
+            if self.pad_focused()
+                && edges
+                    .into_iter()
+                    .any(|(button, down)| down && matches!(button, Button::East | Button::Start))
+            {
+                self.dismiss_loading_overlay_preview();
+            }
+            return;
+        }
         let activity = self.pad.activity.observe(&state, &self.settings.controller);
         for (i, (stick, deadzone)) in [
             (&mut state.left, self.settings.controller.move_deadzone),
@@ -440,7 +547,7 @@ impl Game<'_> {
         .into_iter()
         .enumerate()
         {
-            if gamepad::radial(*stick, deadzone) == [0.0; 2] {
+            if !self.pad_stick_held(i, *stick, deadzone) {
                 self.pad.blocked_sticks[i] = false;
             }
             if self.pad.blocked_sticks[i] || !self.pad_focused() {
@@ -448,11 +555,14 @@ impl Game<'_> {
                 self.pad.peaks[i] = [0.0; 2];
             }
         }
-        for button in std::mem::take(&mut self.pad.taps) {
-            self.pad.injected.set(button, false);
-        }
-        let threshold = self.settings.controller.trigger_threshold;
         let edges = self.pad.edges.update(&state, threshold);
+        if edges.iter().any(|(_, down)| *down) && self.pad_focused() {
+            // The pad gets the press only when a physical button went down this poll: a
+            // virtual stick merely tilted beside it must not lose the pad, and a virtual
+            // button (no physical edge) must not claim it.
+            let pad = self.pad.source().filter(|_| physical_press);
+            self.pressed_in_play(Played::Pad(pad));
+        }
         if activity && self.pad_focused() {
             self.last_input = Instant::now();
             self.pad.in_use = true;
@@ -462,16 +572,6 @@ impl Game<'_> {
         self.pad_radial_frame();
         self.pad_drop_frame();
         self.pad_output_frame();
-        // Damage from any source, here or on a server; nothing counts on
-        // the title screen.
-        let health = self
-            .player
-            .as_ref()
-            .filter(|_| self.title.is_none())
-            .map(|p| p.health.health());
-        if let Some(damage) = self.pad.health.observe(health) {
-            self.pad_rumble(Rumble::Hurt(damage));
-        }
         let ticking = self.title.is_none() && self.screen == Screen::Playing && !self.pause;
         let mut due = Vec::new();
         for button in std::mem::take(&mut self.pad.late_releases) {
@@ -492,6 +592,10 @@ impl Game<'_> {
                 radial_play::PollStep::Edge(button, down) => (button, down),
             };
             self.pad_edge(event_loop, button, down);
+            if self.loading_overlay_preview_active() {
+                self.pad_cancel_inputs(event_loop);
+                return;
+            }
             let context = self.pad_context();
             if let Some(old) = self.pad.context.filter(|old| *old != context) {
                 if old.screen != context.screen {
@@ -521,6 +625,18 @@ impl Game<'_> {
         self.pad_button_logged(event_loop, button, down);
     }
 
+    fn pad_stick_held(&self, stick: usize, axes: [f32; 2], deadzone: f32) -> bool {
+        if gamepad::radial(axes, deadzone) != [0.0; 2] {
+            return true;
+        }
+        let hook_active = match stick {
+            0 => mod_api::__private::enabled_listened(mod_api::HookId::ControllerMove),
+            1 => mod_api::__private::enabled_listened(mod_api::HookId::ControllerLook),
+            _ => false,
+        };
+        hook_active && axes != [0.0; 2]
+    }
+
     /// End held actions and captures before another context receives input.
     fn pad_cancel_inputs(&mut self, event_loop: &dyn EventLoopCtl) {
         // Before the releases below: a cancelled press must not click, a cancelled trigger
@@ -531,16 +647,23 @@ impl Game<'_> {
         self.pad.radial.cancel();
         self.direct_craft_stop();
         let held_sticks = [
-            gamepad::radial(self.pad.state.left, self.settings.controller.move_deadzone)
-                != [0.0; 2],
-            gamepad::radial(self.pad.state.right, self.settings.controller.look_deadzone)
-                != [0.0; 2],
+            self.pad_stick_held(
+                0,
+                self.pad.state.left,
+                self.settings.controller.move_deadzone,
+            ),
+            self.pad_stick_held(
+                1,
+                self.pad.state.right,
+                self.settings.controller.look_deadzone,
+            ),
         ];
         for (blocked, held) in self.pad.blocked_sticks.iter_mut().zip(held_sticks) {
             *blocked |= held;
         }
         self.pad.state.left = [0.0; 2];
         self.pad.state.right = [0.0; 2];
+        self.pad.stick_sample.set(None);
         self.pad.late_releases.clear();
         for (button, down) in self.pad.edges.cancel() {
             self.pad_button_logged(event_loop, button, down);
@@ -618,7 +741,11 @@ impl Game<'_> {
             if down {
                 return Ok(());
             }
-        } else if button == Button::Start {
+        } else if button == Button::Start
+            && self.settings.controller.actions_of(button).is_empty()
+        {
+            // Start is the menu key only while nothing is bound to it: a player
+            // who remaps it to an action gets that action during play.
             return if down { self.pad_back() } else { Ok(()) };
         }
         // Releases always reach the mappings, so nothing stays held when a
@@ -790,12 +917,14 @@ impl Game<'_> {
             self.save_title_options();
             return Ok(());
         }
-        if self.sign_edit.is_some() {
-            self.close_sign_editor();
+        if let Some(editor) = self.active_editor_overlay() {
+            if !self.screen_key_pressed(KeyCode::Escape, false) {
+                self.editor_input(editor, Some(KeyCode::Escape), None);
+            }
             return Ok(());
         }
-        if self.book.is_some() {
-            self.close_book();
+        // A mod's own screen hears Escape first, as from the keyboard, and may keep it.
+        if self.mod_screen().is_some() && self.screen_key_pressed(KeyCode::Escape, false) {
             return Ok(());
         }
         self.key_pressed(KeyCode::Escape, KeyCode::Escape)
@@ -803,6 +932,13 @@ impl Game<'_> {
 
     /// The left stick as the move vector, while playing.
     pub(super) fn pad_move(&self) -> Option<[f32; 2]> {
+        gamepad::move_vector(
+            self.pad_move_axes()?,
+            self.settings.controller.move_deadzone,
+        )
+    }
+
+    fn pad_move_axes(&self) -> Option<[f32; 2]> {
         let settings = &self.settings.controller;
         if !settings.enabled
             || self.pad_in_menu()
@@ -811,7 +947,80 @@ impl Game<'_> {
         {
             return None;
         }
-        gamepad::move_vector(self.pad.state.left, settings.move_deadzone)
+        Some(self.pad.state.left)
+    }
+
+    /// Read only at the gameplay movement tick, not when a HUD or tutorial observes keys. The
+    /// move vector, the one-tick square-movement opt-out, and the keys a stock stick holds (none
+    /// when a mod's `ControllerMove` answered).
+    pub(super) fn pad_move_for_tick(&self, external_server: bool) -> super::play_input::TickMove {
+        let Some(axes) = self.pad_move_axes() else {
+            self.pad.stick_sample.set(None);
+            return (None, false, None);
+        };
+        let deadzone = self.settings.controller.move_deadzone;
+        if self.riding.is_none()
+            && axes != [0.0; 2]
+            && mod_api::__private::enabled_listened(mod_api::HookId::ControllerMove)
+            && axes.iter().all(|axis| axis.is_finite())
+        {
+            let mut movement = None;
+            self.native_controller_move(mod_api::__private::ControllerMoveCall {
+                axes,
+                deadzone,
+                frame_seconds: self.frame_ticks / 20.0,
+                external_server,
+                movement: &mut movement,
+            });
+            if let Some(movement) = movement
+                && let Some(direction) = bounded_move_override(movement.direction)
+            {
+                self.pad.stick_sample.set(Some(StickSample {
+                    keys: horizon_client::sprint::axis_keys(direction),
+                    stock: false,
+                }));
+                return (
+                    (direction != [0.0; 2]).then_some(direction),
+                    movement.bypass_square_movement,
+                    None,
+                );
+            }
+        }
+        let stick = gamepad::move_vector(axes, deadzone);
+        let previous = self.pad.stick_sample.get().filter(|sample| sample.stock);
+        let keys = stick.map_or([false; 4], |v| {
+            gamepad::eight_direction_keys_held(v, previous.map_or([false; 4], |s| s.keys))
+        });
+        self.pad
+            .stick_sample
+            .set(Some(StickSample { keys, stock: true }));
+        // On a server the stick moves as the keys it holds (`tick.rs`), which a margin keeps
+        // steady: the tick gets their heading, whose keys are exactly those.
+        let held = stick.map(|_| keys);
+        if external_server {
+            return (gamepad::heading(keys), false, held.filter(|k| *k != [false; 4]));
+        }
+        (stick, false, held)
+    }
+
+    /// A gameplay tick another context owns (a screen, a loading level): the stick starts from
+    /// rest at the next one it plays.
+    pub(super) fn pad_stick_rest(&self) {
+        self.pad.stick_sample.set(None);
+    }
+
+    /// The movement keys the stick holds: those the last gameplay tick moved and sent, none of
+    /// them included, or the raw stick's from rest while no tick has read it.
+    pub(super) fn pad_movement_keys(&self) -> [bool; 4] {
+        if self.pad_move_axes().is_none() {
+            return [false; 4];
+        }
+        match self.pad.stick_sample.get() {
+            Some(sample) => sample.keys,
+            None => self
+                .pad_move()
+                .map_or([false; 4], gamepad::eight_direction_keys),
+        }
     }
 
     /// The right stick turns the view, once per frame (`Entity.turn`).
@@ -826,13 +1035,34 @@ impl Game<'_> {
             return;
         }
         // A long frame (a hitch) must not spin the view.
-        let seconds = seconds.min(0.1);
-        let turn = gamepad::look_delta(
-            self.pad.state.right,
-            settings,
-            seconds,
-            self.camera_type.is_first_person() && self.scoping(),
-        );
+        let seconds = seconds.min(horizon_client::input_source::LOOK_SECONDS_CAP);
+        let axes = self.pad.state.right;
+        let scoping = self.camera_type.is_first_person() && self.scoping();
+        let mut turn = None;
+        if axes != [0.0; 2]
+            && mod_api::__private::enabled_listened(mod_api::HookId::ControllerLook)
+            && axes.iter().all(|axis| axis.is_finite())
+        {
+            let input = mod_api::ControllerLookInput::from_game(
+                axes,
+                settings.look_deadzone,
+                settings.look_sensitivity,
+                [settings.invert_x, settings.invert_y],
+                seconds,
+                scoping,
+                self.input_is_external_multiplayer(),
+            );
+            self.native_controller_look(mod_api::__private::ControllerLookCall {
+                input: &input,
+                turn: &mut turn,
+            });
+        }
+        let turn = match turn {
+            Some([yaw, pitch]) if yaw.is_finite() && pitch.is_finite() => {
+                (yaw.clamp(-180.0, 180.0), pitch.clamp(-180.0, 180.0))
+            }
+            _ => gamepad::look_delta(axes, settings, seconds, scoping),
+        };
         // The cinematic camera eases the stick's turn in and out, as it does the mouse's.
         let (yaw, pitch) = self.pad.look.turn(turn, seconds, self.smooth_camera);
         if yaw == 0.0 && pitch == 0.0 {
@@ -848,11 +1078,10 @@ impl Game<'_> {
         if !settings.enabled || !settings.vibration || !self.pad.in_use {
             return;
         }
-        // Bedrock's own switch, off for a player who doesn't want every block to tick; the
-        // split's tick has its own, so either can be off without the other.
+        // Bedrock's own switch, off for a player who doesn't want every block to tick. It
+        // covers the split's buzz too: both are the same Bedrock-like feedback.
         match rumble {
-            Rumble::BlockBroken if !settings.block_vibration => return,
-            Rumble::ItemStackSplit if !settings.split_vibration => return,
+            Rumble::BlockBroken | Rumble::ItemStackSplit if !settings.block_vibration => return,
             _ => {}
         }
         let Some(pulse) = rumble.pulse() else {
@@ -936,6 +1165,7 @@ impl Game<'_> {
                     "notice": self.split_hud.notice.showing().map(|(title, body)| {
                         json!({ "title": title, "body": body })
                     }),
+                    "prompt": self.split_hud.asks(),
                     "menu": self.pad_menu_status(),
                     "radial": self.pad_radial_status(),
                     "guide": self.pad_guide_status(),
@@ -1020,5 +1250,17 @@ impl Game<'_> {
                 Ok(json!({ "ok": true }))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::bounded_move_override;
+
+    #[test]
+    fn finite_extreme_controller_override_keeps_its_ratio() {
+        let [x, y] = bounded_move_override([f32::MAX, f32::MAX / 2.0]).unwrap();
+        assert!((x * x + y * y - 1.0).abs() < f32::EPSILON);
+        assert_eq!(x, y * 2.0);
     }
 }

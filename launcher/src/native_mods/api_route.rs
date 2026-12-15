@@ -1,6 +1,6 @@
 //! Build each API-only native mod as its own Rust dylib from SDK metadata.
 //! The executable is fixed and the engine archive is never read.
-use super::{api, dependencies, internals, prebuilt};
+use super::{api, dependencies, prebuilt};
 use crate::rust_toolchain::Toolchain;
 use std::collections::HashMap;
 use std::fs;
@@ -11,6 +11,11 @@ pub(super) const TEMPLATE: &str = "native_mod_entry.rs.template";
 /// The folder of the runtime slice holding the fixed executable.
 const BIN: &str = "bin";
 
+pub(super) struct Options<'a> {
+    pub verbose: bool,
+    pub on_mod: &'a dyn Fn(&str, usize, usize),
+}
+
 /// Compile the mods in dependency order against API metadata and the runtime's dynamic
 /// closure. Return the unchanged executable and its runtime libraries, followed by mod dylibs.
 pub(super) fn compile(
@@ -20,7 +25,7 @@ pub(super) fn compile(
     projects: &[api::Project<'_>],
     declared: &[Vec<dependencies::Dependency>],
     resolution: &dependencies::Resolution,
-    on_mod: &dyn Fn(&str, usize, usize),
+    options: Options<'_>,
 ) -> Result<(PathBuf, Vec<PathBuf>), String> {
     let (runtime, api) = (package.runtime.as_path(), package.api.as_path());
     let sdk = prebuilt::identity(runtime)?;
@@ -30,17 +35,11 @@ pub(super) fn compile(
     let runtime_deps = runtime.join("deps");
     let search =
         |edition: &str| prebuilt::rustc_with(rust, &[&deps, &host, &runtime_deps, out], edition);
-    let mut libraries = HashMap::new();
-    for (package, name) in api::PACKAGES {
-        if package != api::INTERNALS_PACKAGE {
-            libraries.insert(name, prebuilt::library(&runtime_deps, name)?);
-        }
-    }
-    libraries.insert("mod_vocab", prebuilt::library(&runtime_deps, "mod_vocab")?);
-    let mut rlibs: HashMap<&str, PathBuf> = HashMap::new();
+    let libraries = prebuilt::sdk_libraries(&runtime_deps, projects)?;
+    let mut rlibs = HashMap::new();
     for (n, &index) in resolution.order.iter().enumerate() {
         let project = &projects[index];
-        on_mod(&project.bundle.manifest.id, n + 1, resolution.order.len());
+        (options.on_mod)(&project.bundle.manifest.id, n + 1, resolution.order.len());
         let (rlib, _) = prebuilt::compile_mod(
             project,
             &declared[index],
@@ -51,19 +50,20 @@ pub(super) fn compile(
             &prebuilt::library_entry(
                 &api::template(&api.join(TEMPLATE))?,
                 &[&project.bundle.manifest],
-                &internals::Catalog::read(api)?,
                 sdk.commit(),
                 &project.bundle.manifest.id,
                 &project.bundle.manifest.version.to_string(),
                 &[],
             ),
             sdk.commit(),
+            options.verbose,
         )?;
         rlibs.insert(project.bundle.manifest.id.as_str(), rlib);
     }
     let mut installed = prebuilt::runtime_libraries(rust, &sdk, runtime)?;
     for &index in &resolution.order {
-        installed.push(rlibs[projects[index].bundle.manifest.id.as_str()].clone());
+        let id = projects[index].bundle.manifest.id.as_str();
+        installed.push(rlibs.remove(id).expect("compiled in resolution order").path);
     }
     Ok((runtime.join(BIN).join(crate::backend::CLIENT), installed))
 }

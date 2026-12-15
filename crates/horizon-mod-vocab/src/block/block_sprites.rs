@@ -127,6 +127,49 @@ pub struct BlockSprites {
     pub cube: bool,
 }
 
+/// One sprite drawn by a layer of an item's default model, paired with the tint index its quads
+/// read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ItemSprite {
+    /// The sprite's texture name (`item/apple`, `block/stone`: vanilla's without its namespace,
+    /// a mod's with it).
+    pub texture: String,
+    /// The quad's tint index (`-1` for untinted; `0`, `1`, ... for `layer0`, `layer1`, ... of a
+    /// generated item or a block model face's `tintindex`).
+    pub tint_index: i32,
+}
+
+impl ItemSprite {
+    /// A sprite from an item's default model.
+    pub fn new(texture: String, tint_index: i32) -> Self {
+        Self {
+            texture,
+            tint_index,
+        }
+    }
+}
+
+/// What an item's default GUI model draws, as `item_sprites` answers it.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct ItemSprites {
+    /// Every distinct `(texture, tint_index)` pair drawn by the resolved layers' baked quads, in
+    /// draw order. Layers drawn by a special model renderer have no quads and add nothing.
+    pub layers: Vec<ItemSprite>,
+    /// The first layer's particle sprite, if it has one.
+    pub particle: Option<String>,
+}
+
+impl ItemSprites {
+    /// What an item's default GUI model draws.
+    pub fn new(layers: Vec<ItemSprite>, particle: Option<String>) -> Self {
+        Self { layers, particle }
+    }
+}
+
 /// An atlas the client stitches its sprites into (vanilla's `TextureAtlas`), as
 /// `texture_atlas_stitched` names it. Horizon packs vanilla's many atlases into these two.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -204,5 +247,30 @@ impl AtlasRegion {
     /// A region, from the game's atlas.
     pub fn new(uv: [f32; 4], size: [u32; 2]) -> Self {
         Self { uv, size }
+    }
+}
+
+/// A player's skin as the client draws it, as `player_skin` answers it: where its textures lie in
+/// the GUI atlas (the atlas entity quads sample, `WorldDrawn::atlas` for a native render mod).
+/// Plain data for this frame: a skin downloaded later, or a slot reused for another player's,
+/// moves it, so read it again each frame you draw with it.
+#[derive(Clone, Copy, Debug, PartialEq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct PlayerSkin {
+    /// The 64x64 skin (`PlayerSkin.body`): the downloaded one once it is in the atlas, the
+    /// profile's default (Steve, Alex...) until then, as `PlayerInfo.getSkin` gives it.
+    pub skin: AtlasRegion,
+    /// `PlayerSkin.model` is `SLIM`: the arms are 3 pixels wide.
+    pub slim: bool,
+    /// `PlayerSkin.cape`: the cape's 64x32 texture, none without one or with the cape hidden by
+    /// the local player's Skin Customization. The elytra draws it too when the player has one.
+    pub cape: Option<AtlasRegion>,
+}
+
+impl PlayerSkin {
+    /// A skin, from the game's atlas.
+    pub fn new(skin: AtlasRegion, slim: bool, cape: Option<AtlasRegion>) -> Self {
+        Self { skin, slim, cape }
     }
 }

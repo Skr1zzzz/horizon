@@ -57,6 +57,9 @@
 extern crate self as mod_api;
 mod equip_reads;
 
+#[cfg(not(target_arch = "wasm32"))]
+pub mod profiling;
+
 pub use mod_vocab::*;
 /// Shared Wire values and the mod-side transport.
 pub mod wire {
@@ -94,6 +97,9 @@ pub use load_state::install_guest_packages;
 
 mod fluid_state;
 mod parts;
+// Native guest proxies name the callback at the crate root, not in the mod API.
+#[cfg(all(feature = "wasm-guest", not(target_arch = "wasm32")))]
+use parts::NativeHolderSetKind as ErasedHolderSetKind;
 
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;

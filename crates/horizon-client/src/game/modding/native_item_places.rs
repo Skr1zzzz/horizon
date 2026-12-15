@@ -10,6 +10,12 @@ use mod_api::__private::game::*;
 use mod_api::{EquipmentSlot, ItemPlace, LivingRef, Transaction};
 
 impl Game<'_> {
+    /// Native writes to a player's menu or inventory need the ledger's mod-write marker so the
+    /// player's custody change is attributed to the mod operation.
+    fn mark_provenance_item_place_write(&mut self, uuid: u128) {
+        self.after_commit(After::ProvenanceModWrite(uuid));
+    }
+
     /// The player a place belongs to, if a player's: a cursor's only while its menu is open.
     fn place_player(&self, place: &ItemPlace) -> Option<u128> {
         match place {
@@ -82,6 +88,9 @@ impl Game<'_> {
     /// All player place mutations use the command/host slot writer (and its journal).
     fn write_player_place(&mut self, place: &ItemPlace, stack: Option<ItemStack>) {
         use super::commands::items::Slot;
+        if let Some(player) = self.place_player(place) {
+            self.after_commit(After::ProvenanceModWrite(player));
+        }
         let slot = match place {
             ItemPlace::PlayerSlot {
                 slot: slot @ 0..=35,
@@ -151,6 +160,30 @@ impl Game<'_> {
     pub(super) fn entity_type_in_tag(&self, entity_type: &str, tag: &str) -> bool {
         let tag = horizon_client::command::args::normalize(tag);
         self.res.mob_data().entity_has(&tag, entity_type)
+    }
+    /// `DefaultAttributes.getSupplier(type).getValue(attribute)`: the entity type's default
+    /// value of `attribute`, clamped to the attribute's range, before any saved values or
+    /// modifiers. `None` for an unknown type, a type without a supplier, an attribute the
+    /// type lacks, an unknown attribute, or an invalid identifier.
+    pub(super) fn entity_type_default_attribute(
+        &self,
+        entity_type: &str,
+        attribute: &str,
+    ) -> Option<f64> {
+        self.motion.attributes.type_default(entity_type, attribute)
+    }
+    /// `EntityType.getDimensions()`: the type's registered width, height, and eye height from
+    /// `entity-types.json`, before any live-entity modifiers.
+    pub(super) fn entity_type_dimensions(
+        &self,
+        entity_type: &str,
+    ) -> Option<mod_api::EntityTypeDimensions> {
+        let id = horizon_client::command::args::normalized(entity_type);
+        let [width, height, eye_height] =
+            super::entity_type_rows::entity_type_rows(&self.options.resources).dimensions(&id)?;
+        Some(mod_api::EntityTypeDimensions::new(
+            width, height, eye_height,
+        ))
     }
     /// The stack at a player's or an item entity's place; none for an empty one, a player who
     /// isn't here or is dead, an item entity not in the level in place, any other place
@@ -222,7 +255,11 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 fill(held, &mut rest);
             }
-            return stack.count - rest.count;
+            let moved = stack.count - rest.count;
+            if moved > 0 {
+                self.mark_provenance_item_place_write(menu.fields().player.uuid());
+            }
+            return moved;
         }
         if let ItemPlace::ItemEntity { id } = place {
             let Some(e) = self.dropped.iter().find(|e| e.id == *id) else {
@@ -234,7 +271,8 @@ impl Game<'_> {
             if let Some(held) = held.filter(|_| rest.count < stack.count) {
                 self.journal_set_item_entity(*id, held);
             }
-            if rest.count > 0 {
+            let spawned = rest.count > 0;
+            if spawned {
                 self.after_commit(After::Spawn(at, rest));
             }
             return stack.count;
@@ -247,7 +285,7 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     fill(&mut slots[*slot], &mut rest);
                     for (i, held) in slots.iter_mut().enumerate() {
@@ -258,6 +296,7 @@ impl Game<'_> {
                     stack.count - rest.count
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             // One slot only: what doesn't fit stays out (the handler's
@@ -352,6 +391,7 @@ impl Game<'_> {
             if let Some(held) = self.native_menu_storage(*menu, *slot) {
                 *held = held.as_ref().map(|h| left(h, took)).filter(|h| h.count > 0);
             }
+            self.mark_provenance_item_place_write(menu.fields().player.uuid());
             return took;
         }
         if let ItemPlace::ItemEntity { id } = place {
@@ -375,13 +415,14 @@ impl Game<'_> {
                 return 0;
             }
             self.journal_entity(*entity);
-            return self
+            let moved = self
                 .edit_entity_slots(*entity, |slots, _| {
                     let kept = slots[*slot].as_ref().map(|held| left(held, took));
                     slots[*slot] = kept.filter(|kept| kept.count > 0);
                     took
                 })
                 .unwrap_or(0);
+            return moved;
         }
         if let ItemPlace::Equipment { entity, slot } = place {
             let Some(held) = self.equipment_stack(*entity, *slot) else {
@@ -442,6 +483,66 @@ impl Game<'_> {
     }
     /// The equipment write `set_equipment` makes (arismoko/horizon#932), deferred: whether it
     /// landed. False where the entity is gone or a client's copy refuses.
+    /// Update the live stack at a worn or held place in place to `resource`'s components (keeping
+    /// its item and count), journaled in `tx`, without re-equipping it or replaying equip sounds,
+    /// game events or attribute updates.
+    pub(super) fn game_edit(
+        &mut self,
+        place: &ItemPlace,
+        resource: &ItemStack,
+        tx: &Transaction,
+    ) -> bool {
+        if !self.transaction_holds(tx) || !self.places_simulated() {
+            return false;
+        }
+        self.notice_menu_place_write(place);
+        if let ItemPlace::Equipment { entity, slot } = place {
+            let Some(epoch) = self.native_lifecycle.epoch() else {
+                return false;
+            };
+            let living = LivingRef::new(mod_api::EntityRef::new(epoch, *entity));
+            self.journal_equipment(*entity);
+            let edited = self.edit_living_equipment_in_place(living, *slot, resource);
+            return edited;
+        }
+        if matches!(
+            place,
+            ItemPlace::PlayerHand { .. } | ItemPlace::PlayerSlot { .. }
+        ) {
+            let Some(player) = self.place_player(place) else {
+                return false;
+            };
+            let mut edited = false;
+            self.native_as_player(player, |g| {
+                let Some((item, count)) = g
+                    .player_place(place)
+                    .as_deref()
+                    .and_then(Option::as_ref)
+                    .map(|old| (old.item.clone(), old.count))
+                else {
+                    return;
+                };
+                if item != resource.item || count == 0 {
+                    return;
+                }
+                let updated = ItemStack {
+                    count,
+                    ..resource.clone()
+                };
+                g.journal_player(player);
+                if let Some(slot) = g.player_place(place) {
+                    *slot = Some(updated);
+                    edited = true;
+                }
+            });
+            if edited {
+                self.mark_provenance_item_place_write(player);
+            }
+            return edited;
+        }
+        false
+    }
+
     fn write_entity_equipment(
         &mut self,
         entity: u32,
@@ -686,6 +787,84 @@ pub(super) mod tests {
                 Ok(())
             );
             assert_eq!(inventory(game), before);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn editing_worn_equipment_updates_in_place_without_reequipping() {
+        use mod_api::{EquipmentSlot, HostTransaction, ItemPlace, Tag};
+        with_game(|game| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            let mut mob = horizon_client::mobs::Mob::new(
+                9010,
+                kind,
+                horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                0.0,
+            );
+            mob.first_tick = false;
+            assert!(mob.set_equipment_stack(
+                EquipmentSlot::Chest as usize,
+                Some(ItemStack::new("minecraft:diamond_chestplate", 1)),
+            ));
+            game.mobs.push(mob);
+            let place = ItemPlace::Equipment {
+                entity: 9010,
+                slot: EquipmentSlot::Chest,
+            };
+            let mut named = ItemStack::new("minecraft:diamond_chestplate", 1);
+            named.data_mut().custom_name = Some(Tag::String("patched".into()));
+            let source = named.try_into_api().unwrap();
+
+            // Editing components in place must not queue After::Equip or replay equip sounds.
+            game.audio.capture = Some(Vec::new());
+            let committed: Result<(), ()> = game.transaction(|host, tx| {
+                assert!(place.edit(host, tx, |stack| {
+                    stack.copy_component_from(&source, "minecraft:custom_name");
+                }));
+                Ok(())
+            });
+            assert_eq!(committed, Ok(()));
+            let worn = horizon_client::mobs::finalize::item_stack(
+                game.mobs.iter().find(|m| m.id == 9010).unwrap(),
+                EquipmentSlot::Chest as usize,
+            )
+            .unwrap();
+            assert_eq!(
+                worn.data().and_then(|d| d.custom_name.as_ref()),
+                Some(&Tag::String("patched".into()))
+            );
+            assert!(
+                game.audio.capture.as_ref().unwrap().is_empty(),
+                "editing worn equipment in place must not play an equip sound: {:?}",
+                game.audio.capture
+            );
+
+            // Aborting the transaction rolls back the in-place equipment edit.
+            let mut other = ItemStack::new("minecraft:diamond_chestplate", 1);
+            other.data_mut().custom_name = Some(Tag::String("rolled-back".into()));
+            let other_api = other.try_into_api().unwrap();
+            let aborted: Result<(), ()> = game.transaction(|host, tx| {
+                assert!(place.edit(host, tx, |stack| {
+                    stack.copy_component_from(&other_api, "minecraft:custom_name");
+                }));
+                Err(())
+            });
+            assert_eq!(aborted, Err(()));
+            let worn = horizon_client::mobs::finalize::item_stack(
+                game.mobs.iter().find(|m| m.id == 9010).unwrap(),
+                EquipmentSlot::Chest as usize,
+            )
+            .unwrap();
+            assert_eq!(
+                worn.data().and_then(|d| d.custom_name.as_ref()),
+                Some(&Tag::String("patched".into()))
+            );
         });
     }
 
@@ -1284,6 +1463,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1373,6 +1553,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:generic_9x3",
+                None,
                 title,
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -1538,6 +1719,7 @@ pub(super) mod tests {
             game.lan.as_mut().unwrap().hub.open_container(
                 1,
                 "minecraft:furnace",
+                None,
                 horizon_core::nbt::Tag::String("furnace".into()),
                 (0, 64, 0),
                 Slots::Block((0, 64, 0)),
@@ -2660,6 +2842,29 @@ pub(super) mod tests {
             assert_eq!(held[0], Some(ItemStack::new("minecraft:bucket", 15)));
             let water = Some(ItemStack::new("minecraft:water_bucket", 1));
             assert!(held.contains(&water));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_type_dimensions_read_the_registered_size_without_spawning() {
+        use mod_api::{EntityTypeDimensions, prelude::ItemsHost};
+        with_game(|game| {
+            assert!(game.mobs.is_empty());
+            let zombie = EntityTypeDimensions::new(0.6, 1.95, 1.74);
+            assert_eq!(
+                game.entity_type_dimensions("minecraft:zombie"),
+                Some(zombie)
+            );
+            assert_eq!(game.entity_type_dimensions("zombie"), Some(zombie));
+            let host: &dyn ItemsHost = game;
+            assert_eq!(
+                host.entity_type_dimensions("minecraft:cow"),
+                Some(EntityTypeDimensions::new(0.9, 1.4, 1.3))
+            );
+            assert_eq!(host.entity_type_dimensions("minecraft:no_such_mob"), None);
+            assert_eq!(host.entity_type_dimensions("nope:ghost"), None);
+            assert!(game.mobs.is_empty());
         });
     }
 }

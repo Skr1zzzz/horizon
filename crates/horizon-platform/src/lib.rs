@@ -31,14 +31,22 @@ pub use horizon_core::prepared_files;
 pub mod world {
     pub use horizon_core::nbt;
     pub use horizon_core::position::ChunkPos;
-    pub use horizon_world::{compression, region};
+    /// Structure placement on a mod's own terrain: register a provider whose
+    /// terrain answers the biome and height questions structure starts ask.
+    pub use horizon_world::worldgen::structure_terrain;
+    pub use horizon_world::{compression, region, session_lock, world_storage};
 }
 
 /// What a server list and a profile head need of the network protocol.
 #[cfg(feature = "protocol")]
 pub mod protocol {
     pub use horizon_protocol::crypto::offline_uuid;
-    pub use horizon_protocol::server_redirect;
+    /// What a server that logs players in on behalf of another (`horizon-server`'s `[proxy]`) speaks: the
+    /// codecs, packets, ids, connection framing, encryption and the account-service hash.
+    pub use horizon_protocol::{
+        Error, PROTOCOL_VERSION, buf, connection, crypto, ids, packets, rsa,
+    };
+    pub use horizon_protocol::{resolve_server_addresses, server_redirect};
 }
 
 /// The preparer: the game's files from the player's own Minecraft install.
@@ -77,9 +85,19 @@ pub mod settings {
     pub use horizon_hooks::settings::{Store, register};
 }
 
+/// Generic sound controls shared with the engine (`horizon_hooks::sound`).
+pub mod sound {
+    pub use horizon_hooks::sound::{mod_audio_gain, set_mod_audio_gain};
+}
+
 /// Settings pages a crate adds to the options screens (docs/layers.md, "Platform registries").
 pub mod pages {
     pub use horizon_hooks::pages::{Act, Label, Page, Place, Row, connect, register};
+}
+
+/// Key mappings a crate registers (docs/layers.md, "Platform registries").
+pub mod actions {
+    pub use horizon_hooks::actions::{Mappings, register};
 }
 
 /// The lang files with a crate's text, loaded with the game's own (docs/layers.md, "Platform
@@ -88,9 +106,20 @@ pub mod lang {
     pub use horizon_hooks::lang::{Files, register};
 }
 
+/// How the game draws a few things a crate may change, per player (`horizon_hooks::look`):
+/// vanilla's until set.
+pub mod look {
+    pub use horizon_hooks::look::{Chat, Frame, Look, update};
+}
+
 /// Drawing on the HUD (docs/layers.md, "Platform registries").
 pub mod hud {
     pub use horizon_hooks::hud::{Canvas, Corner, Layer, register};
+}
+
+/// Buttons a crate adds to the title screen (docs/layers.md, "Platform registries").
+pub mod title {
+    pub use horizon_hooks::title::{Button, Opens, Title, register};
 }
 
 /// The multiplayer server list as vanilla stores it (`servers.dat`): read, write, add, remove,
@@ -102,13 +131,11 @@ pub mod servers {
     };
 }
 
-/// Build-time mod source generation and point signature inspection.
+/// Build-time mod source generation.
 #[cfg(feature = "mod-build")]
 pub mod mod_build {
     /// The shared mod API and source generator.
     pub use horizon_mod_api_gen as api_gen;
-    /// Parsing and validation of injection point signatures.
-    pub use point_shape;
 }
 
 /// Mod package formats, installation, SDK metadata and registry validation.
@@ -123,3 +150,5 @@ pub mod mod_links {
 
 /// Establish the executable stack policy before starting the game or supervisor.
 pub use horizon_guest_stack::prepare_main as prepare_main_stack;
+/// Run an executable's whole `main` on a main thread stack the guest fits on.
+pub use horizon_guest_stack::run_main;

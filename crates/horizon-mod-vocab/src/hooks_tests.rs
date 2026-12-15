@@ -637,8 +637,20 @@ fn server_inventory_operations_take_a_server_host(
 #[allow(dead_code)]
 fn delayed_tasks_take_a_server_host(
     host: &mut dyn ServerHost,
-) -> (Result<TaskId, ScheduleError>, bool) {
-    (host.schedule_task(20, 7), host.cancel_task(TaskId(1)))
+    entity: EntityRef,
+    chunk: ChunkRef,
+) -> (
+    Result<TaskId, ScheduleError>,
+    Result<Option<TaskId>, ScheduleError>,
+    Result<TaskId, ScheduleError>,
+    bool,
+) {
+    (
+        host.schedule_task(20, 7),
+        host.schedule_entity_task(entity, 20, 8),
+        host.schedule_chunk_task(chunk, 20, 9),
+        host.cancel_task(TaskId(1)),
+    )
 }
 
 /// Compile-only: a mod reads a level's dimension type, and registers a dimension with its own.
@@ -685,10 +697,12 @@ fn client_heights_take_a_client_host(host: &dyn ClientHost) -> Result<Vec<Option
     host.client_surface_heights(&[(0, 0), (16, -16)], Heightmap::MotionBlocking)
 }
 
-/// Compile-only: a corner HUD asks whether F3 takes its corner.
+/// Compile-only: a corner HUD asks whether F3 takes its corner or whether the debug overlay draws,
+/// and decodes a packed map pixel to shaded RGBA bytes on any host.
 #[allow(dead_code)]
-fn corner_hud_asks_for_its_corner(host: &dyn ClientHost) -> bool {
-    host.native_corner_shown(Corner::TopLeft)
+fn corner_hud_asks_for_its_corner(host: &dyn ClientHost, any: &dyn Host, packed: u8) -> bool {
+    let _: Option<[u8; 4]> = any.block_states().map_color_rgba(packed);
+    host.native_corner_shown(Corner::TopLeft) && !host.debug_overlay_visible()
 }
 
 /// Compile-only: an official extra's port reads its old `horizon-extras.txt` settings.
@@ -706,13 +720,19 @@ fn camera_entity_takes_a_client_host(host: &mut dyn ClientHost, mob: EntityRef) 
     moved && own.is_some()
 }
 
-/// Compile-only: a client mod reads the open inventory screen's slot boxes through its menu handle.
+/// Compile-only: a client mod reads the open inventory or creative screen's slot boxes, creative
+/// catalog cells and hovered stack through its menu handle and the client host.
 #[allow(dead_code)]
 fn menu_slot_boxes_take_a_client_host(
     host: &dyn ClientHost,
     menu: MenuRef,
-) -> Option<Vec<Option<[f32; 4]>>> {
-    menu.slot_boxes(host)
+) -> (
+    Option<Vec<Option<[f32; 4]>>>,
+    Option<Vec<([f32; 4], Option<ItemStack>)>>,
+) {
+    let _: Option<ItemKey> = host.screen_hovered_item();
+    let _: Option<ItemStack> = host.screen_hovered_stack();
+    (menu.slot_boxes(host), menu.creative_catalog(host))
 }
 
 /// Compile-only: the world data, tick, sky and sight queries as a mod calls them, the reads on any
@@ -763,6 +783,11 @@ fn level_queries_take_their_hosts(
     let _: Option<bool> =
         level.fluid_can_be_replaced_with(read, [0, 64, 0], FluidKey(0), Direction::Down);
     let _: Option<bool> = level.has_collisions(read, [0.0, 64.0, 0.0, 1.0, 65.0, 1.0]);
+    let _: Result<bool, LevelReadError> = level.is_unobstructed(
+        read,
+        [0, 64, 0],
+        BlockState::from(BlockStateRecord::new(BlockKey(0), 0)),
+    );
     let _: Option<Vec<EntityRayHit>> =
         level.ray_trace_entities(read, [0.0; 3], [8.0, 0.0, 0.0], 0.3, Some(shooter));
     let _: Result<Option<Vec<ItemStack>>, StackWriteError> =
@@ -786,6 +811,21 @@ fn entity_queries_take_a_shared_host(read: &dyn Host, entity: EntityRef) {
     let _: Option<ClipHit> = entity.pick(read, 4.5);
     let _: Option<bool> = entity.is_multipart(read);
     let _: Option<Vec<EntityRef>> = entity.parts(read);
+    let _: Option<ItemStack> = entity.pick_result(read);
+}
+
+/// Compile-only: what a spawn-control mod's rules read, the entity type's class, the sky from
+/// below water and an unspawned mob's age, all on a shared host.
+#[allow(dead_code)]
+fn spawn_rule_reads_take_a_shared_host(
+    read: &dyn Host,
+    level: LevelRef,
+    mob: crate::UnspawnedMobRef,
+) {
+    let _: bool = read.entity_type_is_enemy("minecraft:zombie");
+    let _: bool = read.entity_type_is_animal("minecraft:cow");
+    let _: Option<bool> = level.can_see_sky_from_below_water(read, [0, 40, 0]);
+    let _: Result<bool, crate::UnspawnedMobError> = mob.baby(read);
 }
 
 /// Compile-only: an entity is sent to another dimension from a server host.
@@ -853,6 +893,8 @@ fn level_world_controls_take_a_server_host(server: &mut dyn ServerHost, level: L
     let _ = level.set_world_border_size(server, 100.0, 20);
     let _ = level.set_world_border_damage(server, 0.2, 5.0);
     let _ = level.set_world_border_warning(server, 5, 300);
+    let _: Option<(f64, f64)> = level.world_border_damage(server);
+    let _: Option<(i32, i32)> = level.world_border_warning(server);
     let _ = level.set_weather(server, 0, 6000, true, false);
     let _ = level.set_weather_levels(server, 1.0, 0.0);
     let _ = server.set_tick_rate(40.0);
@@ -870,6 +912,8 @@ fn spawn_policy_writes_take_a_server_host(
     let _: Option<SpawnFlags> = level.spawn_flags(read);
     let _: Option<bool> = level.can_spawn_entities_in_chunk(read, [0, 0]);
     let _: bool = level.set_spawn_limits(server, SpawnLimits::VANILLA);
+    let _: bool = level.set_spawn_limit(server, MobCategory::Creature, 3);
+    let _: bool = level.set_ticks_per_spawn(server, MobCategory::Creature, 400);
     let _: bool = level.set_spawn_flags(server, SpawnFlags::default());
     let _: Option<EntityRef> = level.spawn_mob(
         server,
@@ -884,4 +928,91 @@ fn spawn_policy_writes_take_a_server_host(
 fn passages_take_a_server_host(server: &mut dyn ServerHost, level: LevelRef, passage: Passage) {
     let id: Result<PassageId, PassageRegistrationError> = level.register_passage(server, passage);
     let _: bool = level.remove_passage(server, id.unwrap());
+}
+
+#[test]
+fn player_item_mend_lets_a_listener_change_repair_and_experience() {
+    struct Bonus;
+    #[mod_api::__subscriptions]
+    impl Hooks for Bonus {
+        fn player_item_mend(&self, _: &mut dyn ServerHost, event: &mut PlayerItemMendEvent<'_>) {
+            event.repair += 3;
+            event.experience += 2;
+        }
+    }
+
+    testing::with_dispatch(
+        vec![ModEntry::new("mend_bonus", Box::new(Bonus))].into(),
+        || {
+            let mut repair = 14;
+            let mut experience = 7;
+            dispatch_player_item_mend(
+                &mut FakeHost::new(),
+                1,
+                "Alex",
+                "minecraft:diamond_pickaxe",
+                &mut repair,
+                &mut experience,
+            );
+            assert_eq!(repair, 17);
+            assert_eq!(experience, 9);
+        },
+    );
+}
+
+/// Literal values: one category's limit changes, the others stay vanilla's, and Misc is refused.
+#[test]
+fn set_spawn_limit_changes_one_category_and_refuses_misc() {
+    let mut limits = SpawnLimits::VANILLA;
+    assert!(limits.set(MobCategory::Creature, 3));
+    assert_eq!(
+        limits,
+        SpawnLimits {
+            creature: 3,
+            ..SpawnLimits::VANILLA
+        }
+    );
+    assert!(!limits.set(MobCategory::Misc, 1));
+    assert_eq!(
+        limits,
+        SpawnLimits {
+            creature: 3,
+            ..SpawnLimits::VANILLA
+        }
+    );
+}
+
+#[test]
+fn level_clip_without_backend_is_stale_level() {
+    struct NoBackendHost;
+    impl Host for NoBackendHost {}
+    crate::impl_host_areas!(NoBackendHost);
+
+    let host = NoBackendHost;
+    let epoch = WorldEpoch::new(1);
+    let level = LevelRef::new(epoch, DimensionKey(0));
+    let entity = EntityRef::new(epoch, 1);
+
+    assert_eq!(
+        level.clip_typed(
+            &host,
+            [0.0, 64.0, 0.0],
+            [2.0, 64.0, 0.0],
+            ClipBlock::Collider,
+            ClipFluid::None,
+            CollisionContext::Empty,
+        ),
+        Err(ClipError::StaleLevel)
+    );
+    assert_eq!(
+        level.clip_typed(
+            &host,
+            [0.0, 64.0, 0.0],
+            [2.0, 64.0, 0.0],
+            ClipBlock::Outline,
+            ClipFluid::None,
+            CollisionContext::Entity(entity),
+        ),
+        Err(ClipError::StaleLevel)
+    );
 }

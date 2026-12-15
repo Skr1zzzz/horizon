@@ -1,12 +1,21 @@
 //! The console for native mods: logged lines reach `console_line`, and a command's feedback
 //! comes back from `run_command_with_output`.
+use super::native_console::console_log_text;
 use super::native_guest_turn_tests::with_guests;
 use horizon_client::logging;
-use mod_api::{CommandResult, ConsoleLineEvent, Hooks, ServerHost};
+use mod_api::{
+    CommandResult, ConsoleLevel, ConsoleLineEvent, ConsoleLineV2Event, ConsoleLogRefusal, Hooks,
+    ServerHost,
+};
 use std::sync::{Arc, Mutex};
 
-/// Records the probe lines it hears and logs a line of its own for each.
-struct Mirror(Arc<Mutex<Vec<(String, String, String)>>>);
+/// Records the probe lines it hears through `console_line` and through
+/// `console_line_v2` (with `dropped`), and logs a line of its own for each
+/// `console_line` line.
+struct Mirror(
+    Arc<Mutex<Vec<(String, String, String)>>>,
+    Arc<Mutex<Vec<(String, String, String, u64)>>>,
+);
 
 #[mod_api::__subscriptions]
 impl Hooks for Mirror {
@@ -20,15 +29,27 @@ impl Hooks for Mirror {
             log::info!("console probe echo");
         }
     }
+
+    fn console_line_v2(&self, _: &mut dyn ServerHost, event: &mut ConsoleLineV2Event<'_>) {
+        if event.message.starts_with("console probe") {
+            self.1.lock().unwrap().push((
+                event.level.to_owned(),
+                event.thread.to_owned(),
+                event.message.to_owned(),
+                event.dropped,
+            ));
+        }
+    }
 }
 
 #[test]
 #[ignore = "daily"]
 fn logged_lines_reach_a_listener_but_not_its_own() {
     let heard = Arc::new(Mutex::new(Vec::new()));
+    let heard_v2 = Arc::new(Mutex::new(Vec::new()));
     let mods = vec![mod_api::ModEntry::new(
         "mirror",
-        Box::new(Mirror(heard.clone())),
+        Box::new(Mirror(heard.clone(), heard_v2.clone())),
     )]
     .into();
     mod_platform::testing::with_mods(mods, || {
@@ -38,21 +59,105 @@ fn logged_lines_reach_a_listener_but_not_its_own() {
             logging::write_as("Server thread", log::Level::Info, "console probe 2");
             game.native_console_lines();
             game.native_console_lines();
-            let heard = heard.lock().unwrap();
-            assert_eq!(
-                *heard,
-                [
-                    (
-                        "WARN".into(),
-                        "Server thread".into(),
-                        "console probe 1".into()
-                    ),
-                    (
+            {
+                let mut heard = heard.lock().unwrap();
+                assert_eq!(
+                    *heard,
+                    [
+                        (
+                            "WARN".into(),
+                            "Server thread".into(),
+                            "console probe 1".into()
+                        ),
+                        (
+                            "INFO".into(),
+                            "Server thread".into(),
+                            "console probe 2".into()
+                        ),
+                    ]
+                );
+                heard.clear();
+            }
+            {
+                let mut heard_v2 = heard_v2.lock().unwrap();
+                assert_eq!(
+                    *heard_v2,
+                    [
+                        (
+                            "WARN".into(),
+                            "Server thread".into(),
+                            "console probe 1".into(),
+                            0
+                        ),
+                        (
+                            "INFO".into(),
+                            "Server thread".into(),
+                            "console probe 2".into(),
+                            0
+                        ),
+                    ]
+                );
+                heard_v2.clear();
+            }
+            // Under flood, the earliest `TAP_LINES` lines are retained for both
+            // hooks and the overflow count is reported once on the first
+            // `console_line_v2` event, never leaking into the next batch.
+            for i in 0..logging::TAP_LINES + 4 {
+                logging::write_as(
+                    "Server thread",
+                    log::Level::Info,
+                    &format!("console probe flood {i}"),
+                );
+            }
+            game.native_console_lines();
+            {
+                let mut heard = heard.lock().unwrap();
+                assert_eq!(heard.len(), logging::TAP_LINES);
+                assert_eq!(heard[0].2, "console probe flood 0");
+                assert_eq!(
+                    heard.last().unwrap().2,
+                    format!("console probe flood {}", logging::TAP_LINES - 1)
+                );
+                heard.clear();
+            }
+            {
+                let mut heard_v2 = heard_v2.lock().unwrap();
+                assert_eq!(heard_v2.len(), logging::TAP_LINES);
+                assert_eq!(heard_v2[0].2, "console probe flood 0");
+                assert_eq!(heard_v2[0].3, 4);
+                assert_eq!(
+                    heard_v2.last().unwrap().2,
+                    format!("console probe flood {}", logging::TAP_LINES - 1)
+                );
+                assert!(heard_v2[1..].iter().all(|(_, _, _, dropped)| *dropped == 0));
+                heard_v2.clear();
+            }
+            logging::write_as(
+                "Server thread",
+                log::Level::Info,
+                "console probe after flood",
+            );
+            game.native_console_lines();
+            {
+                let heard = heard.lock().unwrap();
+                assert_eq!(
+                    *heard,
+                    [(
                         "INFO".into(),
                         "Server thread".into(),
-                        "console probe 2".into()
-                    ),
-                ]
+                        "console probe after flood".into()
+                    )]
+                );
+            }
+            let heard_v2 = heard_v2.lock().unwrap();
+            assert_eq!(
+                *heard_v2,
+                [(
+                    "INFO".into(),
+                    "Server thread".into(),
+                    "console probe after flood".into(),
+                    0
+                )]
             );
         });
     });
@@ -169,5 +274,63 @@ fn a_nested_capture_leaves_the_outer_one_as_it_was() {
             .collect();
         assert_eq!(kept, ["outer line"]);
         game.chat_capture = outer;
+    });
+}
+
+/// The prefix, the empty and over-long mod id refusals and the 4096-byte cut, with literal values.
+#[test]
+fn console_log_text_prefixes_the_mod_and_refuses_bad_ids() {
+    assert_eq!(
+        console_log_text("coregen", "undo done"),
+        Ok("[coregen] undo done".to_owned())
+    );
+    assert_eq!(
+        console_log_text("", "undo done"),
+        Err(ConsoleLogRefusal::EmptyModId)
+    );
+    assert_eq!(
+        console_log_text(&"m".repeat(65), "x"),
+        Err(ConsoleLogRefusal::ModIdTooLong)
+    );
+    assert!(console_log_text(&"m".repeat(64), "x").is_ok());
+    // A control character in the id is refused; in the line it becomes a space (one log line).
+    assert_eq!(
+        console_log_text("a\n[server] x", "y"),
+        Err(ConsoleLogRefusal::InvalidModId)
+    );
+    assert_eq!(
+        console_log_text("a\r", "y"),
+        Err(ConsoleLogRefusal::InvalidModId)
+    );
+    assert_eq!(
+        console_log_text("m", "one\ntwo\r\nthree\u{1b}x"),
+        Ok("[m] one two  three x".to_owned())
+    );
+    // 4095 bytes of `a`, then `é` (2 bytes): the cut at 4096 falls inside `é`, so 4095 bytes stay.
+    let line = format!("{}é", "a".repeat(4095));
+    assert_eq!(
+        console_log_text("m", &line),
+        Ok(format!("[m] {}", "a".repeat(4095)))
+    );
+}
+
+/// A line logged through `console_log` reaches the log once, at its level, with the prefix.
+#[test]
+#[ignore = "daily"]
+fn console_log_writes_one_prefixed_line_at_its_level() {
+    with_guests(|game| {
+        logging::set_tap(true);
+        assert_eq!(
+            game.native_console_log("coregen", ConsoleLevel::Warn, "undo done"),
+            Ok(())
+        );
+        let lines = logging::take_tapped().lines;
+        logging::set_tap(false);
+        let found: Vec<log::Level> = lines
+            .iter()
+            .filter(|line| line.message == "[coregen] undo done")
+            .map(|line| line.level)
+            .collect();
+        assert_eq!(found, [log::Level::Warn]);
     });
 }

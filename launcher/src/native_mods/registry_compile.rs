@@ -1,18 +1,225 @@
-//! Cargo builds each mod as a Rust dylib; the SDK executable remains unchanged.
+//! Cargo builds the mod dylibs and their shared dependencies without relinking the SDK.
 use super::{api, dependencies, internals, prebuilt, registry_plan, registry_rustc};
 use crate::{
     i18n::{tr, trf},
     rust_toolchain::Toolchain,
 };
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     fs,
     path::{Path, PathBuf},
 };
 
+const SHARED: &str = "horizon_registry_deps";
+
+fn sibling_link_args() -> Vec<String> {
+    if cfg!(target_os = "linux") {
+        vec![
+            "-Wl,--disable-new-dtags".into(),
+            "-Wl,-rpath,$ORIGIN".into(),
+        ]
+    } else if cfg!(target_os = "macos") {
+        vec!["-Wl,-rpath,@loader_path".into()]
+    } else {
+        Vec::new()
+    }
+}
+
+/// Cargo sees every mod as a direct dependency of the wrapper so it builds all of their dylibs.
+/// A synthetic wrapper edge must not enable defaults another mod explicitly disabled. Cargo
+/// still enables them if any real consumer requests them.
+fn library_default_opt_outs(declared: &[Vec<dependencies::Dependency>]) -> BTreeSet<&str> {
+    declared
+        .iter()
+        .flatten()
+        .filter(|dep| !dep.default_features)
+        .map(|dep| dep.id.as_str())
+        .collect()
+}
+
+fn wrapper_edge(
+    relative: &str,
+    package: &str,
+    enabled: Vec<String>,
+    default_features: bool,
+) -> toml::Table {
+    let mut edge = toml::toml! { path = (relative) package = (package) };
+    if !enabled.is_empty() {
+        edge.insert(
+            "features".into(),
+            enabled
+                .into_iter()
+                .map(toml::Value::String)
+                .collect::<Vec<_>>()
+                .into(),
+        );
+    }
+    if !default_features {
+        edge.insert("default-features".into(), false.into());
+    }
+    edge
+}
+
+// Each mod's wrapper or dependency edge controls its feature selection. Workspace roots
+// must not implicitly enable defaults, including for libraries whose consumers opted out.
+const WORKSPACE_SELECTION: [&str; 2] = ["--workspace", "--no-default-features"];
+
+/// Keep mod registration in the individual DLLs, but let rustc load one copy of the
+/// registry crates they share. The provider has no hooks or function replacements.
+/// Returns its folder and the packages it links.
+fn stage_shared_libraries(
+    out: &Path,
+    sdk: &Path,
+    metadata: &super::registry_inventory::Metadata,
+    projects: &[api::Project<'_>],
+    template: &str,
+    build: &str,
+    rust: &Toolchain,
+) -> Result<Option<(PathBuf, std::collections::BTreeSet<String>)>, String> {
+    if projects.len() < 2 {
+        return Ok(None);
+    }
+    let roots: Vec<_> = projects
+        .iter()
+        .map(|project| {
+            out.join("native-api")
+                .join(&project.bundle.manifest.id)
+                .join("Cargo.toml")
+        })
+        .collect();
+    let mut tree = super::cargo(rust, out, "tree");
+    tree.args(["--target", rust.host.target]);
+    let (packages, users) = metadata.shared_libraries(&roots, sdk, tree)?;
+    if packages.is_empty() {
+        return Ok(None);
+    }
+    if metadata
+        .packages
+        .iter()
+        .any(|package| package.name.eq_ignore_ascii_case(SHARED))
+        || projects
+            .iter()
+            .any(|project| project.crate_name().eq_ignore_ascii_case(SHARED))
+    {
+        return Err(trf(
+            "The registry dependency library needs the reserved name {name}",
+            &[("name", SHARED)],
+        ));
+    }
+    let provider = out.join(SHARED);
+    fs::create_dir_all(provider.join("src")).map_err(|e| e.to_string())?;
+    let mut manifest = toml::toml! {
+        [package] name = (SHARED) version = "0.0.0" edition = "2024"
+        [lib] crate-type = ["dylib"]
+    };
+    let mut dependencies = toml::Table::new();
+    let mut entry = prebuilt::library_entry(template, &[], build, SHARED, "0", &[]);
+    let ids = packages.iter().map(|package| package.id.clone()).collect();
+    for (index, package) in packages.into_iter().enumerate() {
+        let alias = format!("dependency_{index}");
+        let version = format!("={}", package.version);
+        let mut spec = toml::toml! {
+            package = (package.name.clone()) version = (version) default-features = false
+        };
+        if package.source.is_none() {
+            let path = package
+                .manifest_path
+                .parent()
+                .expect("a package manifest has a parent");
+            spec.insert("path".into(), path.to_string_lossy().into_owned().into());
+        }
+        dependencies.insert(alias.clone(), spec.into());
+        entry.push_str(&format!("\nextern crate {alias} as _;"));
+    }
+    manifest.insert("dependencies".into(), dependencies.into());
+    fs::write(provider.join("Cargo.toml"), manifest.to_string()).map_err(|e| e.to_string())?;
+    fs::write(provider.join("src/lib.rs"), entry).map_err(|e| e.to_string())?;
+    for index in users {
+        let path = &roots[index];
+        let mut manifest: toml::Table = fs::read_to_string(path)
+            .map_err(|e| e.to_string())?
+            .parse()
+            .map_err(|e| format!("Cargo.toml: {e}"))?;
+        let lib_path = manifest
+            .get("lib")
+            .and_then(|lib| lib.get("path"))
+            .and_then(toml::Value::as_str)
+            .unwrap_or("src/lib.rs");
+        let entry = path
+            .with_file_name(lib_path)
+            .with_file_name("__horizon_entry.rs");
+        let alias = (0..)
+            .map(|index| format!("__horizon_registry_deps_{index}"))
+            .find(|alias| {
+                let used = |table: &toml::Table| {
+                    table
+                        .get("dependencies")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|deps| deps.keys().any(|key| key.replace('-', "_") == *alias))
+                };
+                !used(&manifest)
+                    && !manifest
+                        .get("target")
+                        .and_then(toml::Value::as_table)
+                        .is_some_and(|targets| {
+                            targets.values().filter_map(toml::Value::as_table).any(used)
+                        })
+            })
+            .expect("one generated dependency alias is unused");
+        manifest
+            .entry("dependencies")
+            .or_insert_with(|| toml::Table::new().into())
+            .as_table_mut()
+            .ok_or("invalid dependencies")?
+            .insert(
+                alias.clone(),
+                toml::toml! { path = (format!("../../{SHARED}")) package = (SHARED) }.into(),
+            );
+        fs::write(path, manifest.to_string()).map_err(|e| e.to_string())?;
+        let mut source = fs::read_to_string(&entry).map_err(|e| e.to_string())?;
+        source.push_str(&format!("\nextern crate {alias} as _;\n"));
+        fs::write(entry, source).map_err(|e| e.to_string())?;
+    }
+    Ok(Some((provider, ids)))
+}
+
 pub(super) struct Options<'a> {
     pub consent: Option<&'a dyn Fn(&super::RegistryInventory) -> bool>,
     pub adapter: &'a Path,
+    pub diagnostics: super::Diagnostics,
+    pub on_timings: &'a dyn Fn(Option<PathBuf>),
+}
+
+fn configure_cargo_timings(command: &mut std::process::Command, timings: bool) {
+    // Cargo's per-crate timings (`target/cargo-timings/`), enabled by `--timings` or the
+    // environment variable; a default player build doesn't collect them.
+    if timings || std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
+        command.arg("--timings");
+    }
+}
+
+fn timing_report_file(target_dir: &Path) -> PathBuf {
+    target_dir.join("cargo-timings").join("cargo-timing.html")
+}
+
+fn timing_report_path(target_dir: &Path) -> Option<PathBuf> {
+    let report = timing_report_file(target_dir);
+    report.is_file().then_some(report)
+}
+
+/// The retained target folder keeps a previous build's report, and a `--timings` run that
+/// fails before Cargo writes a fresh one must not report the stale file as this build's.
+fn clear_stale_timing_report(target_dir: &Path) {
+    let _ = fs::remove_file(timing_report_file(target_dir));
+}
+
+/// A streamed-message failure stays the headline, but a failed Cargo run keeps its own
+/// error alongside it instead of being replaced by the stream error.
+fn streamed_failure(error: String, result: &Result<(), super::Ran>) -> String {
+    match result {
+        Err(failure) => format!("{error}\n{}", failure.error),
+        Ok(()) => error,
+    }
 }
 
 fn compiler_plan(
@@ -96,6 +303,7 @@ pub(super) fn compile(
     let mut bindings = BTreeMap::new();
     let mut members = Vec::new();
     let mut wrapper_deps = toml::Table::new();
+    let opt_outs = library_default_opt_outs(declared);
     let deps = game.join("deps");
     let packages: BTreeMap<_, _> = projects
         .iter()
@@ -127,7 +335,7 @@ pub(super) fn compile(
                 .map_err(|e| e.to_string())?
                 .parse()
                 .map_err(|e| format!("Cargo.toml: {e}"))?;
-            super::registry_generate::rewrite_dependencies(
+            let mut named = super::registry_generate::rewrite_dependencies(
                 bundle,
                 &local,
                 &mut manifest,
@@ -139,11 +347,21 @@ pub(super) fn compile(
             {
                 for (_, target) in targets.iter_mut() {
                     if let Some(table) = target.as_table_mut() {
-                        super::registry_generate::rewrite_dependencies(
+                        named.extend(super::registry_generate::rewrite_dependencies(
                             bundle, &local, table, &mut todo,
-                        )?;
+                        )?);
                     }
                 }
+            }
+            // A local crate that names the SDK gets its libraries as the mod's crate does (below).
+            if !local.as_os_str().is_empty() && !named.is_empty() {
+                bindings.insert(
+                    dest.join(&local),
+                    registry_rustc::Bindings {
+                        externs: sdk_externs(&deps, id, named)?,
+                        link_args: Vec::new(),
+                    },
+                );
             }
             if local.as_os_str().is_empty() {
                 let targets: Vec<_> = declared[index]
@@ -155,18 +373,12 @@ pub(super) fn compile(
                     .collect();
                 let enabled = dependencies::rewrite(id, &mut manifest, &targets)
                     .map_err(|e| e.to_string())?;
-                let mut dependency =
-                    toml::toml! { path = (relative.clone()) package = (project.package.clone()) };
-                if !enabled.is_empty() {
-                    dependency.insert(
-                        "features".into(),
-                        enabled
-                            .into_iter()
-                            .map(toml::Value::String)
-                            .collect::<Vec<_>>()
-                            .into(),
-                    );
-                }
+                let dependency = wrapper_edge(
+                    &relative,
+                    &project.package,
+                    enabled,
+                    !opt_outs.contains(id.as_str()),
+                );
                 wrapper_deps.insert(format!("mod_{position}"), dependency.into());
                 let lib = manifest
                     .entry("lib")
@@ -191,7 +403,6 @@ pub(super) fn compile(
                     prebuilt::library_entry(
                         &template,
                         &[&bundle.manifest],
-                        &catalog,
                         sdk.commit(),
                         id,
                         &bundle.manifest.version.to_string(),
@@ -206,20 +417,7 @@ pub(super) fn compile(
             }
             fs::write(path, manifest.to_string()).map_err(|e| e.to_string())?;
         }
-        let mut externs: BTreeMap<String, PathBuf> = BTreeMap::from([
-            ("mod_api".into(), prebuilt::library(&deps, "mod_api")?),
-            ("mod_vocab".into(), prebuilt::library(&deps, "mod_vocab")?),
-        ]);
-        for (name, path) in &externs {
-            prebuilt::refuse_closure_rlib(id, name, path)?;
-        }
-        for (name, package) in project.api_dependencies() {
-            if package != "internals" {
-                let path = prebuilt::library(&deps, package)?;
-                prebuilt::refuse_closure_rlib(id, package, &path)?;
-                externs.insert(name, path);
-            }
-        }
+        let externs = sdk_externs(&deps, id, project.api_dependencies())?;
         if internals::needed(&bundle.manifest)
             || project
                 .api_dependencies()
@@ -278,20 +476,25 @@ pub(super) fn compile(
                 toml::toml! { path = facade_relative package = facade_package }.into(),
             );
         }
-        let mut link_args = Vec::new();
-        if cfg!(target_os = "linux") {
-            link_args.push("-Wl,--disable-new-dtags".into());
-            link_args.push("-Wl,-rpath,$ORIGIN".into());
-        }
-        if cfg!(target_os = "macos") {
-            link_args.push("-Wl,-rpath,@loader_path".into());
-        }
-        bindings.insert(dest, registry_rustc::Bindings { externs, link_args });
+        bindings.insert(
+            dest,
+            registry_rustc::Bindings {
+                externs,
+                link_args: sibling_link_args(),
+            },
+        );
         members.push(relative);
     }
     // `[[native.mixin]]` rows: the patched crates join the workspace beside the mods, whose
     // crates their helpers call, and compile against the SDK like a mod.
-    let patch = super::patch::prepare(rust, game, &out.join("fnr"), projects, &sdk)?;
+    let patch = super::patch::prepare(
+        rust,
+        game,
+        &out.join("fnr"),
+        projects,
+        &sdk,
+        options.diagnostics.verbose,
+    )?;
     if let Some(patch) = &patch {
         for name in &patch.names {
             let dir = patch.dir.join(name);
@@ -354,15 +557,8 @@ pub(super) fn compile(
         .as_ref()
         .map(|patch| patch.installs.as_slice())
         .unwrap_or(&[]);
-    let mut entry = prebuilt::library_entry(
-        &template,
-        &[],
-        &catalog,
-        sdk.commit(),
-        "horizon_patch",
-        "0",
-        installs,
-    );
+    let mut entry =
+        prebuilt::library_entry(&template, &[], sdk.commit(), "horizon_patch", "0", installs);
     entry.push_str(prebuilt::PATCH_HOST_LINK);
     fs::write(out.join("src/lib.rs"), entry).map_err(|e| e.to_string())?;
     let mut manifest = toml::toml! { [package] name = "horizon_patch" version = "0.0.0" edition = "2024" [lib] crate-type = ["dylib"] [workspace] resolver = "2" };
@@ -404,22 +600,53 @@ pub(super) fn compile(
         plan.mods.seed("version=4\npackage=[]\n")?,
     )
     .map_err(|e| e.to_string())?;
-    plan.fetch_with_patches(rust, out, &patches)?;
+    plan.fetch_with_patches(rust, out, &patches, options.diagnostics.verbose)?;
     let metadata = super::registry_inventory::read(rust, out)
         .map_err(|error| plan.explain_resolution(error))?;
-    plan.check(&super::registry_lock::RegistryLock::parse(
-        &super::read_lock(out)?,
-    )?)?;
+    let lock = super::read_lock(out)?;
+    let resolved = super::registry_lock::RegistryLock::parse(&lock)?;
+    plan.check(&resolved)?;
     let mut game_names = plan.game.game_package_names();
     for registry in patches.values() {
         for name in registry.as_table().expect("validated SDK patches").keys() {
             game_names.remove(name);
         }
     }
-    super::crates::check_game_graph_names(out, &super::read_lock(out)?, &game_names)?;
-    let inventory = metadata.inventory(&super::registry_lock::RegistryLock::default(), links)?;
+    super::crates::check_game_graph_names(out, &lock, &game_names)?;
+    let (inventory, providers) = metadata.inventory(
+        &super::registry_lock::RegistryLock::default(),
+        links,
+        &plan.game,
+    )?;
     if inventory.added_crates > 0 && !options.consent.is_some_and(|ask| ask(&inventory)) {
         return Err(crate::i18n::tr("Registry dependency compilation was not approved").into());
+    }
+    let shared = stage_shared_libraries(
+        out,
+        &sdk_root,
+        &metadata,
+        projects,
+        &template,
+        sdk.commit(),
+        rust,
+    )?;
+    if let Some((provider, _)) = &shared {
+        // Resolve the new local edges offline. Their addition may not move any pinned
+        // identity or attach new registry edges to the already-approved dependency graph.
+        super::registry_inventory::read(rust, out)?;
+        let linked = super::registry_lock::RegistryLock::parse(&super::read_lock(out)?)?;
+        if !resolved.unchanged_with_added_local(linked, SHARED) {
+            return Err(
+                tr("Sharing registry dependencies changed the pinned package graph").into(),
+            );
+        }
+        bindings.insert(
+            provider.clone(),
+            registry_rustc::Bindings {
+                externs: BTreeMap::from([("mod_api".into(), prebuilt::library(&deps, "mod_api")?)]),
+                link_args: sibling_link_args(),
+            },
+        );
     }
     let mut externs = prebuilt::wrapper_externs(&deps)?;
     externs.insert("mod_vocab".into(), prebuilt::library(&deps, "mod_vocab")?);
@@ -444,8 +671,8 @@ pub(super) fn compile(
     }
     let mut command = super::cargo(rust, out, "build");
     command
+        .args(WORKSPACE_SELECTION)
         .args([
-            "--workspace",
             "--lib",
             "--offline",
             "--locked",
@@ -456,21 +683,42 @@ pub(super) fn compile(
         .arg("--target-dir")
         .arg(target_dir)
         .arg("--message-format=json-render-diagnostics");
-    // Cargo's per-crate timings (`target/cargo-timings/`), for the check that measures where a
-    // registry build's time goes; a player's kept build folder doesn't collect them.
-    if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_some() {
-        command.arg("--timings");
+    configure_cargo_timings(&mut command, options.diagnostics.timings);
+    if options.diagnostics.timings {
+        clear_stale_timing_report(target_dir);
     }
     let wrapper = compiler_plan(rust, game, bindings);
     wrapper.configure(&mut command, &out.join("rustc-plan.json"), options.adapter)?;
     let messages = out.join("cargo-messages.jsonl");
-    let result = super::run_checked(
+    let mut messages_file = fs::File::create(&messages).map_err(|e| e.to_string())?;
+    let verbose = options.diagnostics.verbose;
+    let mut streamed: Option<Result<super::registry_runtime::Outputs, String>> = None;
+    let result = super::run_checked_streaming(
         command,
         tr("Compiling registry mod libraries"),
+        verbose,
         |_| {},
-        Some(fs::File::create(&messages).map_err(|e| e.to_string())?),
+        |stdout| {
+            streamed = Some(super::registry_runtime::Outputs::stream(
+                std::io::BufReader::new(stdout),
+                &mut messages_file,
+                |rendered| {
+                    if verbose {
+                        super::write_verbose_block(rendered);
+                    }
+                },
+            ));
+        },
     );
-    let outputs = super::registry_runtime::Outputs::read(&messages)?;
+    if options.diagnostics.timings {
+        (options.on_timings)(timing_report_path(target_dir));
+    }
+    let outputs = match (streamed.transpose(), &result) {
+        (Ok(Some(outputs)), _) => outputs,
+        (Ok(None), Err(failure)) => return Err(failure.error.clone()),
+        (Ok(None), Ok(())) => return Err("Cargo build messages were not read".to_string()),
+        (Err(error), _) => return Err(streamed_failure(error, &result)),
+    };
     if let Some(patch) = &patch {
         patch.log()?;
     }
@@ -489,6 +737,9 @@ pub(super) fn compile(
     });
     let release = target_dir.join(rust.host.target).join("release");
     let mut runtime = prebuilt::runtime_libraries(rust, &sdk, game)?;
+    // The prebuilt game's own libraries and executable, before this build's are added.
+    let game_libraries = [runtime.as_slice(), std::slice::from_ref(&binary)].concat();
+    let sdk_libraries = runtime.len();
     for &index in &resolution.order {
         let project = &projects[index];
         let library = release.join(prebuilt::dylib_name(&project.crate_name()));
@@ -502,10 +753,47 @@ pub(super) fn compile(
         )?;
         runtime.push(library);
     }
+    if shared.is_some() {
+        let library = release.join(prebuilt::dylib_name(SHARED));
+        super::library_record::validate_exports(&library, SHARED)?;
+        super::library_record::stamp(&library, sdk.commit(), SHARED, "0", true)?;
+        runtime.push(library);
+    }
     let library = release.join(prebuilt::dylib_name("horizon_patch"));
     super::library_record::validate_exports(&library, "horizon_patch")?;
     super::library_record::stamp(&library, sdk.commit(), "horizon_patch", "0", true)?;
     runtime.push(library);
+    // Each built library with the SDK providers linked into it: the shared library's when several
+    // mods share the provider, otherwise each mod's own library that reaches it.
+    let roots: Vec<_> = projects
+        .iter()
+        .map(|project| {
+            out.join("native-api")
+                .join(&project.bundle.manifest.id)
+                .join("Cargo.toml")
+        })
+        .collect();
+    let mut linked: BTreeMap<PathBuf, std::collections::BTreeSet<String>> = BTreeMap::new();
+    for provider in &providers {
+        let files = match &shared {
+            Some((_, ids)) if ids.contains(&provider.id) => {
+                vec![release.join(prebuilt::dylib_name(SHARED))]
+            }
+            _ => metadata
+                .linking(&provider.id, &roots)?
+                .into_iter()
+                .map(|index| release.join(prebuilt::dylib_name(&projects[index].crate_name())))
+                .collect(),
+        };
+        for file in files {
+            linked.entry(file).or_default().insert(provider.id.clone());
+        }
+    }
+    let built: Vec<_> = runtime[sdk_libraries..]
+        .iter()
+        .map(|file| (file.clone(), linked.remove(file).unwrap_or_default()))
+        .collect();
+    outputs.system_providers(&providers, target_dir, &built, &game_libraries)?;
     for library in outputs.runtime(&metadata.runtime_packages()?, target_dir)? {
         if let Some(existing) = runtime
             .iter()
@@ -522,6 +810,9 @@ pub(super) fn compile(
         } else {
             runtime.push(library);
         }
+    }
+    if cfg!(target_os = "linux") {
+        super::registry_runtime::shadows(&runtime[sdk_libraries..], &game_libraries)?;
     }
     Ok((binary, runtime))
 }
@@ -553,6 +844,31 @@ fn keep_unchanged_times(staged: &Path, previous: &Path) -> std::io::Result<()> {
         }
     }
     Ok(())
+}
+
+/// The SDK libraries a crate of mod `id` compiles against: `mod_api` and `mod_vocab` always, and
+/// each SDK package it names (`named`: the name its code uses, and the library), the internals
+/// facade aside, which is a crate of its own.
+fn sdk_externs(
+    deps: &Path,
+    id: &str,
+    named: impl IntoIterator<Item = (String, &'static str)>,
+) -> Result<BTreeMap<String, PathBuf>, String> {
+    let mut externs: BTreeMap<String, PathBuf> = BTreeMap::from([
+        ("mod_api".into(), prebuilt::library(deps, "mod_api")?),
+        ("mod_vocab".into(), prebuilt::library(deps, "mod_vocab")?),
+    ]);
+    for (name, path) in &externs {
+        prebuilt::refuse_closure_rlib(id, name, path)?;
+    }
+    for (name, package) in named {
+        if package != "internals" {
+            let path = prebuilt::library(deps, package)?;
+            prebuilt::refuse_closure_rlib(id, package, &path)?;
+            externs.insert(name, path);
+        }
+    }
+    Ok(externs)
 }
 
 #[cfg(test)]
@@ -588,6 +904,107 @@ mod tests {
     }
 
     use super::*;
+
+    #[test]
+    fn native_library_features_resolve_cargo_edges_with_unified_defaults() {
+        use horizon_platform::mod_package::manifest::{Manifest, Side};
+
+        let scratch = tempfile::tempdir().unwrap();
+        let root = scratch.path();
+        let write_package = |id: &str, cargo: &toml::Table| {
+            let dir = root.join(id);
+            fs::create_dir_all(dir.join("src")).unwrap();
+            fs::write(dir.join("src/lib.rs"), "").unwrap();
+            fs::write(dir.join("Cargo.toml"), cargo.to_string()).unwrap();
+        };
+        write_package(
+            "physics",
+            &toml::toml! {
+                [package] name = "physics" version = "1.0.0" edition = "2024"
+                [features] default = ["std"] std = [] simd = ["math"] math = [] parallel = []
+            },
+        );
+        for (second_consumer, expected) in [
+            (false, &["math", "simd"][..]),
+            (true, &["default", "math", "parallel", "simd", "std"][..]),
+        ] {
+            let mut declared = Vec::new();
+            let mut edges = toml::Table::new();
+            for (id, fields) in [
+                ("consumer", "features=['simd'], default-features=false"),
+                ("another", "features=['parallel']"),
+            ]
+            .into_iter()
+            .take(if second_consumer { 2 } else { 1 })
+            {
+                let source = format!(
+                    "id='{id}'\nname='{id}'\nversion='1'\napi='0.2'\ncapabilities=['registries']\n[dependencies]\nphysics={{version='^1', {fields}}}\n[native]\ngame='26.3'\nhorizon='{}'\nmixins='{}'\n",
+                    "a".repeat(40),
+                    "b".repeat(40),
+                );
+                let manifest = Manifest::parse(&source).unwrap();
+                let deps = dependencies::from_manifest(&manifest.dependencies, Side::Client);
+                let mut cargo = toml::toml! {
+                    [package] name = (id) version = "1.0.0" edition = "2024"
+                };
+                dependencies::rewrite(
+                    id,
+                    &mut cargo,
+                    &[dependencies::Package {
+                        dependency: &deps[0],
+                        package: Some("physics"),
+                    }],
+                )
+                .unwrap();
+                write_package(id, &cargo);
+                edges.insert(id.into(), wrapper_edge(id, id, Vec::new(), true).into());
+                declared.push(deps);
+            }
+            let defaults = library_default_opt_outs(&declared);
+            edges.insert(
+                "physics".into(),
+                wrapper_edge(
+                    "physics",
+                    "physics",
+                    Vec::new(),
+                    !defaults.contains("physics"),
+                )
+                .into(),
+            );
+            let mut cargo = toml::toml! {
+                [package] name = "wrapper" version = "1.0.0" edition = "2024"
+                [workspace] resolver = "2"
+            };
+            cargo.insert("dependencies".into(), edges.into());
+            write_package("", &cargo);
+
+            let output = std::process::Command::new(env!("CARGO"))
+                .args(["tree", "--offline"])
+                .args(WORKSPACE_SELECTION)
+                .args([
+                    "--edges",
+                    "normal",
+                    "--prefix",
+                    "none",
+                    "--format",
+                    "{lib}|{f}",
+                ])
+                .current_dir(root)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            let tree = String::from_utf8(output.stdout).unwrap();
+            let features = tree
+                .lines()
+                .find_map(|line| line.strip_prefix("physics|"))
+                .unwrap();
+            assert_eq!(features.split(',').collect::<Vec<_>>(), expected, "{tree}");
+        }
+    }
 
     #[test]
     #[ignore = "daily"]
@@ -718,7 +1135,6 @@ mod tests {
         for name in [
             "mod_api",
             "mod_vocab",
-            "mod_points",
             "horizon_mod_package",
             "horizon_mod_host",
         ] {
@@ -765,11 +1181,7 @@ mod tests {
             "[package]\nname='registry-game'\nversion='0.0.0'\nedition='2024'\n[workspace]\n",
         )
         .unwrap();
-        fs::write(
-            wrapper.join("src/main.rs"),
-            api::main_rs(&template, &[], &internals::Catalog::default()),
-        )
-        .unwrap();
+        fs::write(wrapper.join("src/main.rs"), api::main_rs(&template, &[])).unwrap();
         let bindings = prebuilt::wrapper_externs(&game.join("deps")).unwrap();
         let mut wrapper_plan = compiler_plan(
             &rust,
@@ -827,16 +1239,23 @@ mod tests {
         let folder = required("HORIZON_TEST_REGISTRY_MOD");
         let out = required("HORIZON_TEST_REGISTRY_OUT");
         let adapter = required("HORIZON_TEST_REGISTRY_ADAPTER");
-        let bundle = super::super::bundle_in(&folder).unwrap().unwrap();
-        let projects = [api::Project::read(&bundle).unwrap()];
-        let declared = [Vec::new()];
-        let inputs = [dependencies::Mod {
-            id: &bundle.manifest.id,
-            version: &bundle.manifest.version,
-            dependencies: &declared[0],
-            has_api: true,
-            code: true,
-        }];
+        let bundles = super::super::bundles(&folder).unwrap();
+        let projects: Vec<_> = bundles
+            .iter()
+            .map(|bundle| api::Project::read(bundle).unwrap())
+            .collect();
+        let declared = vec![Vec::new(); projects.len()];
+        let inputs: Vec<_> = bundles
+            .iter()
+            .zip(&declared)
+            .map(|(bundle, declarations)| dependencies::Mod {
+                id: &bundle.manifest.id,
+                version: &bundle.manifest.version,
+                dependencies: declarations,
+                has_api: true,
+                code: true,
+            })
+            .collect();
         let resolution = dependencies::resolve(&inputs).unwrap();
         let rust = crate::rust_toolchain::install(|_| {}).unwrap();
         let approve = std::env::var_os("HORIZON_TEST_REGISTRY_DECLINE").is_none();
@@ -854,6 +1273,8 @@ mod tests {
                     approve
                 }),
                 adapter: &adapter,
+                diagnostics: super::super::Diagnostics::default(),
+                on_timings: &|_| {},
             },
         );
         if approve {
@@ -868,5 +1289,51 @@ mod tests {
                 "detailed consent declined before target compilation or Cargo build messages"
             );
         }
+    }
+
+    #[test]
+    fn timings_flag_adds_cargo_timings_arg_and_finds_retained_report() {
+        let mut without = std::process::Command::new("cargo");
+        without.arg("build");
+        configure_cargo_timings(&mut without, false);
+        let without_args: Vec<_> = without.get_args().collect();
+        if std::env::var_os("HORIZON_NATIVE_CARGO_TIMINGS").is_none() {
+            assert!(!without_args.iter().any(|arg| *arg == "--timings"));
+        }
+
+        let mut with = std::process::Command::new("cargo");
+        with.arg("build");
+        configure_cargo_timings(&mut with, true);
+        let with_args: Vec<_> = with.get_args().collect();
+        assert!(with_args.iter().any(|arg| *arg == "--timings"));
+
+        let temp = tempfile::tempdir().unwrap();
+        assert_eq!(timing_report_path(temp.path()), None);
+        let timings_dir = temp.path().join("cargo-timings");
+        fs::create_dir_all(&timings_dir).unwrap();
+        let report = timings_dir.join("cargo-timing.html");
+        fs::write(&report, "<html></html>").unwrap();
+        assert_eq!(timing_report_path(temp.path()), Some(report.clone()));
+
+        // A retained report from a previous build is cleared before the next `--timings`
+        // run, so a run that fails before Cargo writes one reports nothing stale.
+        clear_stale_timing_report(temp.path());
+        assert_eq!(timing_report_path(temp.path()), None);
+        assert!(!report.exists());
+    }
+
+    #[test]
+    fn streamed_failure_keeps_the_cargo_error_when_both_fail() {
+        let failure = Err(crate::native_mods::Ran {
+            error: "cargo exited 101".to_string(),
+        });
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &failure),
+            "messages file is full\ncargo exited 101"
+        );
+        assert_eq!(
+            streamed_failure("messages file is full".to_string(), &Ok(())),
+            "messages file is full"
+        );
     }
 }

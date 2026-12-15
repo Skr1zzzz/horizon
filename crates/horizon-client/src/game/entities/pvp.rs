@@ -95,20 +95,22 @@ impl Game<'_> {
         let (cx, cy) = ((w - 15) / 2 + 7, (h - 15) / 2 + 7);
         let atlas = &self.gui.atlas;
         let (shape, rim) = self.pvp.crosshair.runs(&c);
-        let fill = |batch: &mut HudBatch, &(x0, y, x1): &(i32, i32, i32), colour: u32| {
-            let (x, y) = ((cx + x0) as f32, (cy + y) as f32);
-            batch.fill(atlas, x, y, (x1 - x0) as f32, 1.0, colour);
+        let fill = |batch: &mut HudBatch, &(x0, y, x1): &(i32, i32, i32), colour: u32, invert| {
+            let at = [(cx + x0) as f32, (cy + y) as f32, (x1 - x0) as f32, 1.0];
+            if invert {
+                // One native inverting fill, not a `core/gui` fill inverted a second time.
+                batch.fill_native(atlas, at, colour, horizon_client::hud::Blend::Invert);
+            } else {
+                batch.fill(atlas, at[0], at[1], at[2], at[3], colour);
+            }
         };
         for run in rim {
-            fill(batch, run, rgba(0, 0, 0, 255));
+            fill(batch, run, rgba(0, 0, 0, 255), false);
         }
-        let start = batch.vertices.len();
         let [a, r, g, b] = c.colour.argb().to_be_bytes();
+        let invert = c.colour == Colour::Inverted;
         for run in shape {
-            fill(batch, run, rgba(r, g, b, a));
-        }
-        if c.colour == Colour::Inverted {
-            batch.invert_since(start);
+            fill(batch, run, rgba(r, g, b, a), invert);
         }
     }
     /// The block outline's fill: each box of the targeted block's shape (`getShape`, the boxes
@@ -177,42 +179,65 @@ impl Game<'_> {
             }
         }
     }
-    /// Once per frame: the options that live outside the game's state.
+    /// Once per frame: the options that live outside the game's state, and the look the engine
+    /// draws with (`game/interface/look.rs`), the only way it reads them.
     pub(in crate::game) fn pvp_frame(&mut self) {
         let tweaks = self.settings.extras.pvp.tweaks;
         horizon_client::enchant::set_numeric_levels(tweaks.numeric_enchants);
+        self.set_look(|look| self.settings.extras.pvp.apply(look));
     }
     /// Whether this window may draw PvP & HUD's own time and weather: only a client of a server
     /// (single player's included) draws them, never the server that ticks the world.
     fn own_view(&self) -> bool {
         self.remote.is_some() && self.dim == Dim::Overworld
     }
-    /// The day time the frame draws (sky, sun, moon, the sky's light): PvP & HUD's time of day,
-    /// else the world's. The world's own `day_time` and everything that plays by it stay.
+    /// The day time the frame draws (sky, sun, moon, the sky's light): a client mod's
+    /// (`sky_environment`), else the look's time of day, else the world's. The world's own
+    /// `day_time` and everything that plays by it stay.
     pub(in crate::game) fn view_day_time(&self) -> i64 {
-        let fixed = self.settings.extras.pvp.tweaks.time;
-        horizon_client::pvp::view_day_time(self.world.day_time, fixed.filter(|_| self.own_view()))
+        self.view_sky(self.clock.fraction() as f32).0
     }
-    /// The rain and thunder levels the frame draws (rain, the sky's colour and light, fog): PvP &
-    /// HUD's weather, else the world's. Gameplay (riptide, mobs, crops) keeps the world's.
+    /// The rain and thunder levels the frame draws (rain, the sky's colour and light, fog): a
+    /// client mod's (`sky_environment`), else the look's weather, else the world's. Gameplay
+    /// (riptide, mobs, crops) keeps the world's.
     pub(in crate::game) fn view_weather(&self, partial: f32) -> (f32, f32) {
-        match self.settings.extras.pvp.tweaks.weather {
-            Some(w) if self.own_view() && self.can_have_weather() => w.levels(),
-            _ => self.weather_levels(partial),
-        }
+        let (_, rain, thunder) = self.view_sky(partial);
+        (rain, thunder)
     }
-    // What the engine reads from PvP & HUD. Every engine use goes through these, so each becomes
-    // one engine knob or hook (vanilla's value when nothing is registered) when PvP & HUD leaves
-    // the engine (docs/layers.md, plan M5). The HUD editor (`hud_editor.rs`) reads the widgets.
+    /// The day time and the rain and thunder levels the frame draws, `partial` ticks past the last
+    /// tick: the look's (`game/interface/look.rs`) or the world's, then what a client mod asks
+    /// for (`sky_environment`).
+    fn view_sky(&self, partial: f32) -> (i64, f32, f32) {
+        let own = self.own_view();
+        let day_time = if own {
+            self.look_day_time(self.world.day_time)
+        } else {
+            self.world.day_time
+        };
+        let weather = match self.look_weather() {
+            Some(levels) if own && self.can_have_weather() => levels,
+            _ => self.weather_levels(partial),
+        };
+        if self.remote.is_none() {
+            return (day_time, weather.0, weather.1);
+        }
+        let (mut asked_time, mut rain, mut thunder) = (day_time, weather.0, weather.1);
+        self.native_sky_environment(partial, &mut asked_time, &mut rain, &mut thunder);
+        let (rain, thunder) = asked_weather(weather, (rain, thunder), self.can_have_weather());
+        (asked_time, rain, thunder)
+    }
+    // What the engine reads of PvP & HUD, under the names mods know (each `Game` method is a mod
+    // point). Each reads the look (`game/interface/look.rs`), never the options, so the engine
+    // keeps working when PvP & HUD leaves it (docs/layers.md, plan M5). The HUD editor
+    // (`hud_editor.rs`) reads the widgets.
 
     /// Combat feel Legacy's pictures: 1.8.9's sword block, flat item pose and hand swing.
     pub(in crate::game) fn pvp_legacy_look(&self) -> bool {
-        self.settings.extras.pvp.combat.legacy
+        self.legacy_pose()
     }
     /// Combat feel Legacy hides the attack indicator unless the player keeps it.
     pub(in crate::game) fn pvp_hides_attack_indicator(&self) -> bool {
-        let combat = self.settings.extras.pvp.combat;
-        combat.legacy && !combat.indicator
+        self.attack_indicator_hidden()
     }
     /// Legacy rules: the hits a server resolves follow 1.8.9 (`legacy_rules.rs`).
     pub(in crate::game) fn pvp_legacy_rules(&self) -> bool {
@@ -224,40 +249,45 @@ impl Game<'_> {
     }
     /// A sound Combat feel Legacy keeps quiet.
     pub(in crate::game) fn pvp_mutes_sound(&self, name: &str) -> bool {
-        self.settings.extras.pvp.combat.mutes_sound(name)
+        self.sound_muted(name)
     }
     /// A particle Combat feel Legacy doesn't draw (sweeps, damage hearts).
     pub(in crate::game) fn pvp_hides_particle(&self, ty: ParticleType) -> bool {
-        self.settings.extras.pvp.combat.hides_particle(ty)
+        self.particle_hidden(ty)
     }
     /// The block outline, hurt overlay and glint colours the renderer draws with.
     pub(in crate::game) fn pvp_render_frame(&self) -> Frame {
-        self.settings.extras.pvp.frame()
+        self.look_frame()
     }
     /// The enchantment glint's colour texel, 0 for vanilla's.
     pub(in crate::game) fn pvp_glint_texel(&self) -> u32 {
-        self.settings.extras.pvp.tweaks.glint_texel()
+        self.glint_texel()
     }
     /// The held shield's size in percent (100 is vanilla's).
     pub(in crate::game) fn pvp_shield_size(&self) -> u8 {
-        self.settings.extras.pvp.tweaks.shield_size
+        self.shield_size()
     }
     /// The totem animation's scale (1 is vanilla's).
     pub(in crate::game) fn pvp_totem_scale(&self) -> f32 {
-        f32::from(self.settings.extras.pvp.tweaks.totem_size) / 100.0
+        self.totem_scale()
     }
     /// How far the first-person fire overlay is lowered, as a fraction (0 is vanilla's).
     pub(in crate::game) fn pvp_fire_lower(&self) -> f32 {
-        f32::from(self.settings.extras.pvp.tweaks.fire_lower) / 100.0
+        self.fire_lower()
     }
     /// Lava's fog as with fire resistance, and water's as fully adapted.
     pub(in crate::game) fn pvp_clear_fluids(&self) -> (bool, bool) {
-        let tweaks = self.settings.extras.pvp.tweaks;
-        (tweaks.clear_lava, tweaks.clear_water)
+        self.clear_fluids()
     }
-    /// The chat's options: Ctrl+F search, copy on click, and the rest (`ChatOptions::qol`).
+    /// The chat's options: Ctrl+F search, copy on click, timestamps, repeats counted.
     pub(in crate::game) fn pvp_chat(&self) -> ChatOptions {
-        self.settings.extras.pvp.chat
+        let chat = self.chat_look();
+        ChatOptions {
+            timestamps: chat.timestamps,
+            compact: chat.compact,
+            copy: chat.copy,
+            search: chat.search,
+        }
     }
     /// This player attacked entity `id`, `distance` from the eyes to where the crosshair's
     /// ray met its box (the combo counter waits for the server's report; the reach widget
@@ -301,7 +331,7 @@ impl Game<'_> {
     }
     /// Whether the effects widget replaces vanilla's effect icons (`Hud.extractEffects`).
     pub(in crate::game) fn pvp_effects_shown(&self) -> bool {
-        self.settings.extras.pvp.hud.effects
+        self.effect_icons_hidden()
     }
     /// The HUD widgets that are on, after the minimap and before mods' boxes. Each rebuilds its
     /// lines only when what it shows changed.
@@ -328,7 +358,7 @@ impl Game<'_> {
             (at, pvp_hud::facing(self.yaw))
         });
         // The address is copied only when it changed (`server_address` borrows the whole game).
-        let server = self.server_address().filter(|_| multiplayer);
+        let server = self.last_server.address().filter(|_| multiplayer);
         let server = (hud.server && self.pvp.server.next.as_deref() != server)
             .then(|| server.map(str::to_owned));
         let now = self.started.elapsed().as_secs_f64();
@@ -745,9 +775,17 @@ impl Game<'_> {
     /// the inventory and off hand (arrows for a bow or crossbow). None for a single item.
     fn held_count(&self) -> Option<(usize, Arc<str>, u32)> {
         let held = self.held()?;
-        let ranged = matches!(&*held.item, "minecraft:bow" | "minecraft:crossbow");
+        let ranged = &*held.item == "minecraft:crossbow"
+            || self
+                .items()
+                .get(&held.item)
+                .is_some_and(|i| i.is("minecraft:bow"));
         let counts = |s: &horizon_client::items::ItemStack| match ranged {
-            true => ARROWS.contains(&&*s.item),
+            // `ProjectileWeaponItem.ARROW_ONLY`: the `#minecraft:arrows` tag,
+            // which a data pack may add its own arrows to.
+            true => {
+                ARROWS.contains(&&*s.item) || self.items().item_in_tag("minecraft:arrows", &s.item)
+            }
             false => s.item == held.item,
         };
         let slots = self.inventory.iter().map(Option::as_ref).enumerate();
@@ -822,5 +860,40 @@ impl Game<'_> {
         if sw != w {
             batch.scale_since(start, x, y, sw / w, sw / w);
         }
+    }
+}
+
+/// The rain and thunder levels a client mod asked for (`sky_environment`), from `before`: none
+/// where the level has no weather, a level that isn't finite keeps the one before, and the rest
+/// clamped to 0..=1.
+fn asked_weather(before: (f32, f32), asked: (f32, f32), has_weather: bool) -> (f32, f32) {
+    if !has_weather {
+        return before;
+    }
+    let level = |asked: f32, before: f32| {
+        if asked.is_finite() {
+            asked.clamp(0.0, 1.0)
+        } else {
+            before
+        }
+    };
+    (level(asked.0, before.0), level(asked.1, before.1))
+}
+
+#[cfg(test)]
+mod sky_environment_tests {
+    use super::asked_weather;
+
+    /// A mod's weather shows where the level has weather, clamped, and a value that isn't finite
+    /// keeps the level's.
+    #[test]
+    fn a_mods_weather_is_clamped_and_kept_to_levels_with_weather() {
+        assert_eq!(asked_weather((0.0, 0.0), (1.0, 0.5), true), (1.0, 0.5));
+        assert_eq!(asked_weather((0.2, 0.0), (3.0, -1.0), true), (1.0, 0.0));
+        assert_eq!(
+            asked_weather((0.2, 0.1), (f32::NAN, f32::INFINITY), true),
+            (0.2, 0.1)
+        );
+        assert_eq!(asked_weather((0.0, 0.0), (1.0, 1.0), false), (0.0, 0.0));
     }
 }

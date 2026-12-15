@@ -567,6 +567,7 @@ impl Game<'_> {
         let mut start = client_perf::start_message(
             self.integrated.is_some(),
             horizon_client::telemetry::gpu_name().as_deref(),
+            &self.settings,
         );
         start.mods = self.perf_mods();
         let t = self.profile.perf.now();
@@ -922,6 +923,9 @@ impl Game<'_> {
     fn poll_memory_snapshot(&mut self) {
         if !self.profile.perf.capturing() {
             self.profile.memory_due = None;
+            return;
+        }
+        if self.export_server_calls_blocked() {
             return;
         }
         let now = self.profile.perf.now();

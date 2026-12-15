@@ -2,9 +2,6 @@
 //! Wasmtime listener and wire transport, not game selector parsing or permission checks.
 #[path = "support/bulk_files.rs"]
 mod bulk_files;
-#[path = "support/no_hooks.rs"]
-mod no_hooks;
-
 use mod_api::*;
 
 use bulk_files::World;
@@ -17,9 +14,7 @@ fn real_wasm_command_listener_receives_ordered_selector_handles() {
         use horizon_mod_wasm::{WasmPackage, load};
 
         let path = std::env::var("HORIZON_WASM_FIXTURE").unwrap();
-        let mut manifest = Package::read(std::path::Path::new(&path)).unwrap().manifest;
-        // This fixture variant exercises ordinary hooks and Parts, not game points.
-        manifest.inject.clear();
+        let manifest = Package::read(std::path::Path::new(&path)).unwrap().manifest;
         let info = PackageInfo::new(
             manifest.id.clone(),
             manifest.version.clone(),

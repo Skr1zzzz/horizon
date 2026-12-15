@@ -14,6 +14,7 @@ fn orb(id: u32, x: f64, value: i32, count: u32) -> ExperienceOrb {
         fall_distance: 0.0,
         rotation: [0.0, 0.0],
         join: Default::default(),
+        section_order: 0,
         id,
         position: at,
         previous: at,
@@ -28,6 +29,7 @@ fn orb(id: u32, x: f64, value: i32, count: u32) -> ExperienceOrb {
         air: 300,
         no_gravity: true,
         following: None,
+        size_answer: None,
     }
 }
 

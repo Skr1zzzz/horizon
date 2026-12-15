@@ -593,16 +593,30 @@ fn redstone(engine: &mut ParticleEngine, p: [f64; 3]) {
     engine.add(&ParticleOptions::dust([1.0, 0.0, 0.0], 1.0), p, [0.0; 3]);
 }
 
-/// `ClientLevel.animateTick` around the player's block position.
+/// One position `ClientLevel.animateTick` picked, for the mod API's
+/// `block_animate_tick`: the block state the pick found and a copy of the
+/// animate random as the pick found it, before the block's own animate tick
+/// drew from the stream. Drawing from the copy does not move the stream.
+pub struct AnimatePick {
+    pub state: BlockStateId,
+    pub pos: [i32; 3],
+    pub random: LegacyRandom,
+}
+
+/// `ClientLevel.animateTick` around the player's block position. With
+/// `picked`, each picked position in a loaded chunk is recorded for the mod
+/// API's `block_animate_tick`, in pick order; recording draws nothing and
+/// changes no vanilla behaviour. Without it, nothing is recorded.
 pub fn animate_tick(
     tables: &AnimateTables,
     engine: &mut ParticleEngine,
     ctx: &AnimateContext,
     player: [i32; 3],
+    mut picked: Option<&mut Vec<AnimatePick>>,
 ) {
     for _ in 0..667 {
-        do_animate_tick(tables, engine, ctx, player, 16, true);
-        do_animate_tick(tables, engine, ctx, player, 32, true);
+        do_animate_tick(tables, engine, ctx, player, 16, true, picked.as_deref_mut());
+        do_animate_tick(tables, engine, ctx, player, 32, true, picked.as_deref_mut());
     }
 }
 
@@ -626,7 +640,7 @@ pub fn animate_scene(
     }
     for _ in 0..picks {
         let pos = blocks[next_int(engine.random(), count) as usize];
-        animate_at(tables, engine, ctx, pos, pos, false);
+        animate_at(tables, engine, ctx, pos, pos, false, None);
     }
 }
 fn next_int(r: &mut LegacyRandom, bound: i32) -> i32 {
@@ -639,12 +653,13 @@ fn do_animate_tick(
     center: [i32; 3],
     r: i32,
     level: bool,
+    picked: Option<&mut Vec<AnimatePick>>,
 ) {
     let random = engine.random();
     let x = center[0] + next_int(random, r) - next_int(random, r);
     let y = center[1] + next_int(random, r) - next_int(random, r);
     let z = center[2] + next_int(random, r) - next_int(random, r);
-    animate_at(tables, engine, ctx, [x, y, z], center, level);
+    animate_at(tables, engine, ctx, [x, y, z], center, level, picked);
 }
 
 /// One picked position's animate tick: its block's and fluid's, and with `level` the
@@ -656,12 +671,20 @@ fn animate_at(
     pos: [i32; 3],
     center: [i32; 3],
     level: bool,
+    picked: Option<&mut Vec<AnimatePick>>,
 ) {
     let [x, y, z] = pos;
     if !ctx.world.loaded(x, z) {
         return;
     }
     let state = ctx.state(pos);
+    if let Some(picked) = picked {
+        picked.push(AnimatePick {
+            state,
+            pos,
+            random: engine.random().clone(),
+        });
+    }
     // A Polytone block modifier's `disable_particles` stops the block's own animate tick.
     if !engine.polytone_disables_particles(state) {
         block_animate_tick(tables, engine, ctx, state, pos, center);
@@ -1116,27 +1139,24 @@ fn block_animate_tick(
             }
         }
         Animate::EnchantingTable => {
-            for ox in -2i32..=2 {
-                for oy in 0..=1 {
-                    for oz in -2i32..=2 {
-                        if ox.abs() != 2 && oz.abs() != 2 {
-                            continue;
-                        }
-                        if next_int(engine.random(), 16) != 0 {
-                            continue;
-                        }
-                        let provider = ctx.state([pos[0] + ox, pos[1] + oy, pos[2] + oz]);
-                        let between = ctx.state([pos[0] + ox / 2, pos[1] + oy, pos[2] + oz / 2]);
-                        if ctx.enchant_power.has(provider, 1) && ctx.enchant_power.has(between, 2) {
-                            let r = engine.random();
-                            let v = [
-                                f64::from(ox as f32 + r.next_float() - 0.5),
-                                f64::from(oy as f32 - r.next_float() - 1.0),
-                                f64::from(oz as f32 + r.next_float() - 0.5),
-                            ];
-                            add(engine, T::Enchant, [fx + 0.5, fy + 2.0, fz + 0.5], v);
-                        }
-                    }
+            // EnchantingTableBlock.animateTick walks BOOKSHELF_OFFSETS in
+            // BlockPos.betweenClosed order (x fastest), so each 1-in-16 roll
+            // and its velocity draws belong to the same bookshelf vanilla
+            // attaches them to.
+            for [ox, oy, oz] in crate::stations::bookshelf_offsets() {
+                if next_int(engine.random(), 16) != 0 {
+                    continue;
+                }
+                let provider = ctx.state([pos[0] + ox, pos[1] + oy, pos[2] + oz]);
+                let between = ctx.state([pos[0] + ox / 2, pos[1] + oy, pos[2] + oz / 2]);
+                if ctx.enchant_power.has(provider, 1) && ctx.enchant_power.has(between, 2) {
+                    let r = engine.random();
+                    let v = [
+                        f64::from(ox as f32 + r.next_float() - 0.5),
+                        f64::from(oy as f32 - r.next_float() - 1.0),
+                        f64::from(oz as f32 + r.next_float() - 0.5),
+                    ];
+                    add(engine, T::Enchant, [fx + 0.5, fy + 2.0, fz + 0.5], v);
                 }
             }
         }
@@ -1895,15 +1915,17 @@ fn dripstone_drip(
     };
     let above = ctx.facts.get(ctx.state([root[0], root[1] + 1, root[2]]));
     // Mud above the root counts as a water source unless water evaporates here.
-    let fluid = if &*above.name == "minecraft:mud" && !ctx.ultrawarm {
+    let mud_source = &*above.name == "minecraft:mud" && !ctx.ultrawarm;
+    let fluid = if mud_source {
         Fluid::Water
     } else {
         above.fluid
     };
-    // canFillCauldron is `fluid == Fluids.LAVA || fluid == Fluids.WATER`: the
-    // fluid above the root by its type, not by whether it is still a source, so
-    // a flowing fluid drips under the same 2% roll a source does.
-    if roll >= 0.02 && fluid == Fluid::None {
+    // getFluidAboveStalactite takes the exact state: canFillCauldron is false
+    // for a flowing fluid, which drips only with the dimension's 2% roll,
+    // while a source (level 8, not falling) uses the 12% roll.
+    let source = mud_source || (above.fluid_level == 8 && !above.fluid_falling);
+    if roll >= 0.02 && !source {
         return;
     }
     // getDripParticle: no fluid drips what the dimension's default says.
@@ -2363,6 +2385,111 @@ mod tests {
         ] {
             assert_eq!(run(neighbour), expected(along_z), "{label}");
         }
+    }
+    /// `block_animate_tick`'s picks: recording them changes neither the
+    /// selection nor the animate random's stream, and each pick carries the
+    /// state found and a copy of the random as the pick found it.
+    #[test]
+    fn recording_animate_picks_changes_no_vanilla_draw() {
+        use crate::{assets::Assets, chunk::Chunk};
+        use std::{
+            collections::{HashMap, HashSet},
+            sync::Arc,
+        };
+        let root = std::env::var_os("HORIZON_TEST_RESOURCES")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| {
+                Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .join("../../.local/horizon-client")
+                    .join(horizon_core::VANILLA_VERSION)
+            });
+        if !root.join("block-behaviours.json").exists() {
+            return;
+        }
+        let assets = Assets::load(&root).unwrap();
+        let registry = assets.registry;
+        let facts = BlockFacts::load(&root, registry).unwrap();
+        let biomes = Biomes::load(&crate::resource_source::ResourceRoot::directory(
+            root.clone(),
+        ))
+        .unwrap();
+        let collision = crate::collisions::load(&root, registry).unwrap();
+        let tables = AnimateTables::load(&root, registry).unwrap();
+        let mut world = World::new(facts.air, 0);
+        for cx in -2..=1 {
+            for cz in -2..=1 {
+                world
+                    .chunks
+                    .insert((cx, cz), Arc::new(Chunk::empty(cx, cz)));
+            }
+        }
+        let ctx = AnimateContext {
+            world: &world,
+            facts: &facts,
+            collision: &collision,
+            biomes: &biomes,
+            registry,
+            raining_at: &|_: [i32; 3]| false,
+            height_no_leaves: &|_: [i32; 3]| 0,
+            firefly_bush_sounds: false,
+            creaking_active: false,
+            sky_darken: 0,
+            marker: None,
+            model_offset: &|_: BlockStateId, _: i32, _: i32| -> Option<[f64; 3]> { None },
+            gateway_particles: &|_: BlockStateId, _: [i32; 3]| 0,
+            thundering: false,
+            ultrawarm: false,
+            enchant_power: &EnchantPower::default(),
+        };
+        let run = |record: bool| {
+            let mut engine = ParticleEngine::new(
+                &crate::resource_source::ResourceSource::directory(Path::new("").to_path_buf()),
+                &HashMap::new(),
+                &HashSet::new(),
+            );
+            engine.seed_randoms(5, 9, 0);
+            engine.created_requests = Some(Vec::new());
+            engine.camera = [0.5, 65.0, 0.5];
+            let mut picks = Vec::new();
+            animate_tick(
+                &tables,
+                &mut engine,
+                &ctx,
+                [0, 64, 0],
+                record.then_some(&mut picks),
+            );
+            let made = engine
+                .created_requests
+                .take()
+                .unwrap()
+                .into_iter()
+                .map(|(options, p, v)| (options.ty, p, v))
+                .collect::<Vec<_>>();
+            (picks, made, engine.random().state())
+        };
+        let (picks, made, state) = run(true);
+        let (none, made_unrecorded, state_unrecorded) = run(false);
+        assert!(none.is_empty());
+        assert_eq!(made, made_unrecorded);
+        assert_eq!(state, state_unrecorded);
+        // Every pick landed in a loaded chunk: 667 within 16, 667 within 32.
+        assert_eq!(picks.len(), 1334);
+        for pick in &picks {
+            assert_eq!(pick.state, facts.air);
+            assert!(
+                pick.pos[0].abs() < 32 && (pick.pos[1] - 64).abs() < 32 && pick.pos[2].abs() < 32
+            );
+        }
+        // The first pick is the r=16 selection from seed 5, and its random
+        // copy stands where that selection left the stream.
+        let mut expected = LegacyRandom::new(5);
+        let first = [
+            next_int(&mut expected, 16) - next_int(&mut expected, 16),
+            64 + next_int(&mut expected, 16) - next_int(&mut expected, 16),
+            next_int(&mut expected, 16) - next_int(&mut expected, 16),
+        ];
+        assert_eq!(picks[0].pos, first);
+        assert_eq!(picks[0].random.clone().next_long(), expected.next_long());
     }
     #[test]
     fn redstone_colours_match_wire_table() {

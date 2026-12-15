@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
 
@@ -70,50 +70,77 @@ fn list_file() -> PathBuf {
 
 /// The servers, in the order they were added; folders on this computer that are gone are left out.
 pub fn list() -> Vec<Entry> {
-    let entries: Vec<Entry> = fs::read_to_string(list_file())
-        .ok()
-        .and_then(|t| serde_json::from_str(&t).ok())
-        .unwrap_or_default();
-    entries
+    list_in(&list_file())
+}
+
+fn list_in(file: &Path) -> Vec<Entry> {
+    entries_at(file)
+        .unwrap_or_default()
         .into_iter()
         .filter(|e| e.host.is_some() || e.dir.is_dir())
         .collect()
 }
 
+/// Every entry the file holds, readable now or not: a mutation writes this
+/// back, or an unplugged drive's server would be forgotten for good. A file
+/// that is there but cannot be read or parsed is an error rather than an empty
+/// list: rewriting from nothing would drop every server it still holds.
+fn entries_at(file: &Path) -> Result<Vec<Entry>, String> {
+    match fs::read_to_string(file) {
+        Ok(text) => serde_json::from_str(&text).map_err(|e| format!("{}: {e}", file.display())),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(e) => Err(format!("{}: {e}", file.display())),
+    }
+}
+
 fn save_list(entries: &[Entry]) -> Result<(), String> {
-    let path = list_file();
-    fs::create_dir_all(backend::data_dir()).map_err(|e| e.to_string())?;
+    save_list_at(&list_file(), entries)
+}
+
+fn save_list_at(path: &Path, entries: &[Entry]) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+    }
     let text = serde_json::to_string_pretty(entries).map_err(|e| e.to_string())?;
-    // A torn write would drop every server from the sidebar: write beside
-    // the list, flush it, and rename it into place. Without the flush a
-    // power cut can leave a file of the right length full of zeros.
-    let partial = path.with_extension("json.tmp");
-    let mut file = fs::File::create(&partial).map_err(|e| e.to_string())?;
+    // A torn write would drop every server from the sidebar: write beside the
+    // list, flush it, and rename it into place. Without the flush a power cut
+    // can leave a file of the right length full of zeros; without a private
+    // temporary file (a second window or the CLI saving at the same time), one
+    // writer renames the other's half-written file into place.
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let mut file = tempfile::NamedTempFile::new_in(parent).map_err(|e| e.to_string())?;
     file.write_all(text.as_bytes())
-        .and_then(|()| file.sync_all())
+        .and_then(|()| file.as_file().sync_all())
         .map_err(|e| e.to_string())?;
-    drop(file);
-    fs::rename(&partial, &path).map_err(|e| e.to_string())
+    file.persist(path).map(drop).map_err(|e| e.to_string())
 }
 
 /// Adds a server folder to the list (once).
 pub fn add(entry: Entry) -> Result<(), String> {
-    let mut all = list();
+    add_in(&list_file(), entry)
+}
+
+fn add_in(file: &Path, entry: Entry) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| (&e.host, &e.dir) != (&entry.host, &entry.dir));
     all.push(entry);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on this computer off the list; its folder stays.
 pub fn forget(dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    forget_in(&list_file(), dir)
+}
+
+fn forget_in(file: &Path, dir: &Path) -> Result<(), String> {
+    let mut all = entries_at(file)?;
     all.retain(|e| e.host.is_some() || e.dir != dir);
-    save_list(&all)
+    save_list_at(file, &all)
 }
 
 /// Takes a server on another computer off the list; nothing there changes.
 pub fn forget_remote(host: &str, dir: &Path) -> Result<(), String> {
-    let mut all = list();
+    let mut all = entries_at(&list_file())?;
     all.retain(|e| e.host.as_deref() != Some(host) || e.dir != dir);
     save_list(&all)
 }
@@ -176,11 +203,30 @@ pub fn slug(name: &str) -> String {
         }
     }
     let out = out.trim_matches('-').to_string();
-    if out.is_empty() {
-        "server".into()
+    let out = if out.is_empty() {
+        "server".to_string()
+    } else {
+        out
+    };
+    if device_slug(&out) {
+        format!("{out}-1")
     } else {
         out
     }
+}
+
+/// Whether a finished slug is a Windows device name (`CON`, `NUL`, `COM1`, …):
+/// Windows opens a device for those whatever the folder, so a slug must not be
+/// one (see `browser::safe_name` for file names). Slugs are lowercase ASCII
+/// with `-` separators and no dots, so the whole slug is the device stem.
+pub(crate) fn device_slug(slug: &str) -> bool {
+    let upper = slug.to_ascii_uppercase();
+    matches!(upper.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || ["COM", "LPT"].iter().any(|port| {
+            upper
+                .strip_prefix(port)
+                .is_some_and(|n| n.len() == 1 && n.bytes().all(|b| b.is_ascii_digit()))
+        })
 }
 
 /// A new folder for a server called `name`, under `servers/` in the data folder.
@@ -199,7 +245,310 @@ pub fn new_folder(name: &str) -> PathBuf {
 // ----- The programs: an installed Horizon version, laid out as install.sh does ---------------------
 
 pub fn runtime_root() -> PathBuf {
-    backend::data_dir().join("server-runtime")
+    backend::data_dir().join(RUNTIME)
+}
+
+/// The servers' programs in the launcher's data.
+const RUNTIME: &str = "server-runtime";
+
+/// The names horizon-server gives its background services: `name` and `launchd_label` in
+/// crates/horizon-server/src/service.rs, which the launcher doesn't depend on.
+#[cfg_attr(target_os = "macos", allow(dead_code))]
+const SERVICE_PREFIX: &str = "horizon-server-";
+#[cfg(target_os = "macos")]
+const LAUNCHD_PREFIX: &str = "dev.horizon.server.";
+
+/// Horizon server services registered on this computer, for any server and in any scope, read
+/// from the system's own registrations (no server program is run). An unreadable one is an error.
+pub(crate) fn registered_services() -> Result<Vec<String>, String> {
+    #[cfg(windows)]
+    {
+        scheduled_tasks().map(horizon_tasks)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from);
+        #[cfg(target_os = "macos")]
+        let folders = [(
+            home.ok_or("HOME is not set")?.join("Library/LaunchAgents"),
+            LAUNCHD_PREFIX,
+            ".plist",
+        )];
+        #[cfg(not(target_os = "macos"))]
+        let folders = {
+            let config = std::env::var_os("XDG_CONFIG_HOME")
+                .map(PathBuf::from)
+                .or_else(|| home.map(|home| home.join(".config")))
+                .ok_or("HOME is not set")?;
+            [
+                (config.join("systemd/user"), SERVICE_PREFIX, ".service"),
+                (
+                    PathBuf::from("/etc/systemd/system"),
+                    SERVICE_PREFIX,
+                    ".service",
+                ),
+            ]
+        };
+        let mut found = Vec::new();
+        for (folder, prefix, suffix) in folders {
+            let entries = match fs::read_dir(&folder) {
+                Ok(entries) => entries,
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => return Err(format!("{}: {e}", folder.display())),
+            };
+            for entry in entries {
+                let entry = entry.map_err(|e| format!("{}: {e}", folder.display()))?;
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(prefix) && name.ends_with(suffix) {
+                    found.push(name);
+                }
+            }
+        }
+        Ok(found)
+    }
+}
+
+/// The names among `tasks` that horizon-server registered.
+#[cfg(any(windows, test))]
+fn horizon_tasks(tasks: Vec<String>) -> Vec<String> {
+    tasks
+        .into_iter()
+        .filter(|name| name.starts_with(SERVICE_PREFIX))
+        .collect()
+}
+
+/// The tasks in Task Scheduler's root folder, where horizon-server registers its own, hidden ones
+/// too, read through the scheduler's own interface.
+#[cfg(windows)]
+fn scheduled_tasks() -> Result<Vec<String>, String> {
+    use std::mem::ManuallyDrop;
+    use windows::core::BSTR;
+    use windows::Win32::Foundation::RPC_E_CHANGED_MODE;
+    use windows::Win32::System::Com::{
+        CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_INPROC_SERVER,
+        COINIT_MULTITHREADED,
+    };
+    use windows::Win32::System::TaskScheduler::{ITaskService, TaskScheduler, TASK_ENUM_HIDDEN};
+    use windows::Win32::System::Variant::{VARIANT, VARIANT_0, VARIANT_0_0, VARIANT_0_0_0, VT_I4};
+    // SAFETY: plain COM calls on this thread; COM is released only if this call started it, and
+    // a thread already in the other apartment mode can still use it.
+    let started = unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) };
+    if started.is_err() && started != RPC_E_CHANGED_MODE {
+        return Err(windows::core::Error::from(started).to_string());
+    }
+    // Errors become text, and every interface is released, before COM is.
+    let names = unsafe {
+        (|| {
+            let service: ITaskService =
+                CoCreateInstance(&TaskScheduler, None, CLSCTX_INPROC_SERVER)?;
+            let local = VARIANT::default();
+            service.Connect(&local, &local, &local, &local)?;
+            let tasks = service
+                .GetFolder(&BSTR::from("\\"))?
+                .GetTasks(TASK_ENUM_HIDDEN.0)?;
+            let mut names = Vec::new();
+            // The collection counts from 1.
+            for index in 1..=tasks.Count()? {
+                let index = VARIANT {
+                    Anonymous: VARIANT_0 {
+                        Anonymous: ManuallyDrop::new(VARIANT_0_0 {
+                            vt: VT_I4,
+                            Anonymous: VARIANT_0_0_0 { lVal: index },
+                            ..Default::default()
+                        }),
+                    },
+                };
+                names.push(tasks.get_Item(&index)?.Name()?.to_string());
+            }
+            Ok::<_, windows::core::Error>(names)
+        })()
+        .map_err(|e| e.to_string())
+    };
+    if started.is_ok() {
+        unsafe { CoUninitialize() };
+    }
+    names
+}
+
+/// The server runtime's links in the launcher's data, which a move leaves out and makes again
+/// in the new folder: `current` to the release it selects, and each release's
+/// `.local/horizon-client` to the servers' game files. Found without following any link.
+#[derive(Debug, Default)]
+pub(crate) struct RuntimeLinks {
+    release: Option<std::ffi::OsString>,
+    game_files: Vec<std::ffi::OsString>,
+}
+
+impl RuntimeLinks {
+    /// The links in the runtime of the launcher's data at `launcher` (its checked, canonical
+    /// path; `written` is how the launcher spelled it when it made the links, perhaps through a
+    /// linked parent folder). A `current` or game-files link that points anywhere else is
+    /// refused, as any link a move can't make again.
+    pub(crate) fn find(launcher: &Path, written: &Path) -> Result<Self, String> {
+        let root = launcher.join(RUNTIME);
+        // Whether link text names `inside` the runtime, under either spelling of the folder.
+        let ours = |text: &Path, inside: &Path| {
+            [launcher, written]
+                .into_iter()
+                .any(|spelling| same_target(text, &spelling.join(RUNTIME).join(inside)))
+        };
+        let releases = root.join("releases");
+        let mut links = Self::default();
+        let refused = |link: &Path| {
+            format!(
+                "{} is a link Horizon did not make; remove it, or set the servers up again, before moving data",
+                link.display()
+            )
+        };
+        // A linked data folder is the copy's to refuse; a linked runtime is refused here.
+        if is_link(&root) {
+            return Err(refused(&root));
+        }
+        if !(plain_dir(launcher) && plain_dir(&root)) {
+            return Ok(links);
+        }
+        let current = root.join("current");
+        if is_link(&current) {
+            // Read once; its whole text must name `releases/<tag>` before any folder is looked at.
+            let text = fs::read_link(&current).map_err(|_| refused(&current))?;
+            let tag = match text.components().next_back() {
+                Some(Component::Normal(tag)) => tag.to_owned(),
+                _ => return Err(refused(&current)),
+            };
+            // Alone it must still be one plain name: a verbatim path can end in one that a join
+            // would read as rooted.
+            let mut parts = Path::new(&tag).components();
+            let single = matches!(
+                (parts.next(), parts.next()),
+                (Some(Component::Normal(name)), None) if name == tag.as_os_str()
+            );
+            if !single || tag.to_string_lossy().contains(['/', '\\']) {
+                return Err(refused(&current));
+            }
+            if !(ours(&text, &Path::new("releases").join(&tag))
+                && plain_dir(&releases)
+                && plain_dir(&releases.join(&tag)))
+            {
+                return Err(refused(&current));
+            }
+            links.release = Some(tag);
+        }
+        if !plain_dir(&releases) {
+            return Ok(links);
+        }
+        for entry in fs::read_dir(&releases).map_err(|e| format!("{}: {e}", releases.display()))? {
+            let entry = entry.map_err(|e| format!("{}: {e}", releases.display()))?;
+            let local = entry.path().join(".local");
+            let link = local.join("horizon-client");
+            if !plain_dir(&entry.path()) || !plain_dir(&local) || !is_link(&link) {
+                continue;
+            }
+            let text = fs::read_link(&link).map_err(|_| refused(&link))?;
+            if !(ours(&text, Path::new("game-files/horizon-client"))
+                && plain_dir(&root.join("game-files"))
+                && plain_dir(&root.join("game-files/horizon-client")))
+            {
+                return Err(refused(&link));
+            }
+            links.game_files.push(entry.file_name());
+        }
+        Ok(links)
+    }
+
+    /// The links' paths under `launcher`, for the copy to leave out.
+    pub(crate) fn paths(&self, launcher: &Path) -> Vec<PathBuf> {
+        let root = launcher.join(RUNTIME);
+        let local = |tag: &std::ffi::OsString| {
+            root.join("releases")
+                .join(tag)
+                .join(".local/horizon-client")
+        };
+        let current = self.release.as_ref().map(|_| root.join("current"));
+        self.game_files.iter().map(local).chain(current).collect()
+    }
+
+    /// Makes the links again in the runtime of the moved data at `launcher`, at their vacant
+    /// names, and checks them before the move is committed.
+    pub(crate) fn make(&self, launcher: &Path) -> Result<(), String> {
+        let root = launcher.join(RUNTIME);
+        let files = root.join("game-files/horizon-client");
+        let mut made = Vec::new();
+        for tag in &self.game_files {
+            made.push((
+                root.join("releases")
+                    .join(tag)
+                    .join(".local/horizon-client"),
+                files.clone(),
+            ));
+        }
+        if let Some(tag) = &self.release {
+            made.push((root.join("current"), root.join("releases").join(tag)));
+        }
+        for (link, target) in &made {
+            dir_link(target, link)
+                .map_err(|e| format!("{} → {}: {e}", link.display(), target.display()))?;
+            let folder = link.parent().unwrap_or(&root);
+            crate::data_location::sync_dir(folder)?;
+            // The target and its parent are folders themselves, so the link ends in the runtime.
+            let parent = target.parent().unwrap_or(&root);
+            if !(is_link(link) && links_to(link, target) && plain_dir(parent) && plain_dir(target))
+            {
+                return Err(format!("{} was not made again", link.display()));
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Whether `path` is a folder itself, not a link to one.
+fn plain_dir(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| meta.is_dir() && crate::data_location::reject_link(path, &meta).is_ok())
+}
+
+/// Whether `path` is a symlink or junction, without following it.
+fn is_link(path: &Path) -> bool {
+    fs::symlink_metadata(path)
+        .is_ok_and(|meta| crate::data_location::reject_link(path, &meta).is_err())
+}
+
+/// Whether the link at `link` is written as pointing at `target` (read, never followed).
+fn links_to(link: &Path, target: &Path) -> bool {
+    fs::read_link(link).is_ok_and(|text| same_target(&text, target))
+}
+
+/// Whether link text `written` names `target`.
+fn same_target(written: &Path, target: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        // A junction reads back with a verbatim prefix (`\\?\C:\`, `\\?\UNC\`). Nothing else is
+        // normalised (no case folding; a name that isn't Unicode never matches): the launcher
+        // wrote these links, so another spelling is not one of them.
+        let plain = |path: &Path| -> Option<PathBuf> {
+            let text = path.to_str()?;
+            Some(match text.strip_prefix(r"\\?\UNC\") {
+                Some(share) => PathBuf::from(format!(r"\\{share}")),
+                None => PathBuf::from(text.strip_prefix(r"\\?\").unwrap_or(text)),
+            })
+        };
+        plain(written).is_some_and(|written| Some(written) == plain(target))
+    }
+    #[cfg(not(windows))]
+    {
+        written == target
+    }
+}
+
+/// Makes `link`, which must not exist, point at the folder `target`.
+fn dir_link(target: &Path, link: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link)
+    }
+    #[cfg(windows)]
+    {
+        crate::sources::junction(target, link)
+    }
 }
 
 /// `horizon-server` of the release in use, once one is set up.
@@ -285,17 +634,41 @@ pub fn set_up_in(root: &Path, version: &Path, tag: &str, game_version: &str) -> 
     // The game files: a copy (preparing again rewrites files in place), swapped in whole.
     let from = version.join(".local/horizon-client").join(game_version);
     let to = game_files(root, game_version);
-    let fresh = to.with_extension("copying");
+    let fresh = staging(&to, "copying");
     let _ = fs::remove_dir_all(&fresh);
     copy_dir(&from, &fresh).map_err(|e| format!("copying the game files: {e}"))?;
-    let old = to.with_extension("old");
+    let old = staging(&to, "old");
     let _ = fs::remove_dir_all(&old);
-    if to.exists() {
+    let had_old = to.exists();
+    if had_old {
         fs::rename(&to, &old).map_err(|e| e.to_string())?;
     }
-    fs::rename(&fresh, &to).map_err(|e| e.to_string())?;
+    if let Err(e) = fs::rename(&fresh, &to) {
+        // Put the previous files back rather than stranding the server without any.
+        if had_old && fs::rename(&old, &to).is_err() {
+            return Err(crate::i18n::trf(
+                "{error} (the previous game files are in {path})",
+                &[
+                    ("error", &e.to_string()),
+                    ("path", &old.display().to_string()),
+                ],
+            ));
+        }
+        return Err(e.to_string());
+    }
     let _ = fs::remove_dir_all(&old);
     Ok(())
+}
+
+/// A sibling staging path that keeps the whole folder name: `26.3.copying`, not
+/// `26.copying`, which `with_extension` makes of a dotted version name and
+/// which another version would then share.
+fn staging(path: &Path, suffix: &str) -> PathBuf {
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    path.with_file_name(format!("{name}.{suffix}"))
 }
 
 /// The completion marker the game opens in the folder it runs from: an empty ordinary file, as the
@@ -362,6 +735,7 @@ fn point(link: &Path, target: &Path) -> std::io::Result<()> {
 
 /// `horizon-server --dir <dir> <args>`.
 pub fn command(dir: &Path, args: &[&str]) -> Result<Command, String> {
+    crate::instances::refuse_server_path_structural(dir)?;
     let program = program().ok_or(
         "The server programs aren't set up yet: create a server, or press Prepare on its page.",
     )?;
@@ -453,7 +827,6 @@ fn lease_engine(engine: &Command, data: &Path) -> Result<Vec<crate::run_leases::
 }
 
 fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(), Problem> {
-    use std::io::{BufRead, BufReader, Read};
     let since = log_length(dir);
     let mut child = command
         .stdin(Stdio::null())
@@ -462,18 +835,15 @@ fn stream(dir: &Path, mut command: Command, line: &dyn Fn(String)) -> Result<(),
         .spawn()
         .map_err(|e| Problem::plain(format!("Couldn't run horizon-server: {e}")))?;
     let (tx_err, rx_err) = std::sync::mpsc::channel();
-    let mut err = child.stderr.take();
+    let err = child.stderr.take();
     std::thread::spawn(move || {
-        let mut text = String::new();
-        if let Some(e) = &mut err {
-            let _ = e.read_to_string(&mut text);
-        }
+        let text = err.map(crate::process::output_text).unwrap_or_default();
         let _ = tx_err.send(text);
     });
     let (tx_line, rx_line) = std::sync::mpsc::channel();
     if let Some(stdout) = child.stdout.take() {
         std::thread::spawn(move || {
-            for l in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for l in crate::process::output_lines(stdout) {
                 if tx_line.send(l).is_err() {
                     break;
                 }
@@ -577,7 +947,10 @@ impl Problem {
                     "Port {port} is already used by another program (maybe another server). Use a free \
                      port instead: friends then add it to the address."
                 ),
-                fix: Some(Fix::UsePort(free_port(port + 1, &[]))),
+                // No verified free port (every candidate taken/unbindable): offer no
+                // suggestion rather than presenting an unverified port as free.
+                fix: free_port(port.checked_add(1).unwrap_or(1024), &ports_taken())
+                    .map(Fix::UsePort),
             };
         }
         if has("no prepared game files") || has("not found next to the resources") {
@@ -674,17 +1047,53 @@ impl Default for NewServer {
     }
 }
 
-/// A port nobody listens on, from `from` up, and not one of `taken`.
-pub fn free_port(from: u16, taken: &[u16]) -> u16 {
+/// A port nobody listens on, from `from` up, and not one of `taken`; `None` when
+/// no candidate in the searched range is verified free.
+pub fn free_port(from: u16, taken: &[u16]) -> Option<u16> {
     let bind = if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1")
     {
         "127.0.0.1"
     } else {
         "0.0.0.0"
     };
-    (from..u16::MAX)
-        .find(|p| !taken.contains(p) && std::net::TcpListener::bind((bind, *p)).is_ok())
-        .unwrap_or(from)
+    free_port_by(from, taken, &|p| {
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+/// The search `free_port` runs, with availability asked of `available` (so tests need
+/// no real sockets): from `from` to the top of the range, then from 1024.
+fn free_port_by(from: u16, taken: &[u16], available: &dyn Fn(u16) -> bool) -> Option<u16> {
+    (from..=u16::MAX)
+        .chain(1024..from)
+        .find(|p| !taken.contains(p) && available(*p))
+}
+
+/// The game and panel ports for a new server: distinct — the panel pick
+/// counts the just-chosen game port as taken (a panel scan that reaches it
+/// must not select it: `free_port` only probes by binding and dropping).
+fn create_ports(taken: &[u16]) -> (u16, u16) {
+    create_ports_with(taken, |p| {
+        let bind =
+            if cfg!(test) || std::env::var_os("HORIZON_TEST_LOOPBACK").is_some_and(|v| v == "1") {
+                "127.0.0.1"
+            } else {
+                "0.0.0.0"
+            };
+        std::net::TcpListener::bind((bind, p)).is_ok()
+    })
+}
+
+fn create_ports_with(taken: &[u16], bindable: impl Fn(u16) -> bool) -> (u16, u16) {
+    let pick = |from: u16, taken: &[u16]| {
+        (from..u16::MAX)
+            .find(|p| !taken.contains(p) && bindable(*p))
+            .unwrap_or(from)
+    };
+    let port = pick(25565, taken);
+    let mut taken = taken.to_vec();
+    taken.push(port);
+    (port, pick(8130, &taken))
 }
 
 /// The ports the launcher's other servers use: their game port and their web panel.
@@ -816,9 +1225,7 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
             world
         }
     };
-    let taken = ports_taken();
-    let port = free_port(25565, &taken);
-    let panel = free_port(8130, &taken);
+    let (port, panel) = create_ports(&ports_taken());
     let undo = |p: Problem| {
         let _ = fs::remove_dir_all(&dir);
         p
@@ -834,15 +1241,21 @@ pub fn create(spec: &NewServer, tag: Option<&str>, log: &dyn Fn(String)) -> Resu
     .map_err(undo)?;
     let entry = Entry {
         name,
-        dir,
+        dir: dir.clone(),
         host: None,
     };
-    add(entry.clone()).map_err(Problem::plain)?;
+    add(entry.clone()).map_err(|e| undo(Problem::plain(e)))?;
     Ok(entry)
 }
 
-/// A copy of a world folder, without the lock a running game holds.
-fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
+/// A copy of a world folder, holding its `session.lock` so the game cannot
+/// write it while it is read; the lock file itself stays out of the copy.
+fn copy_world(from: &Path, to: &Path) -> Result<(), String> {
+    let _lock = crate::worlds::lock_world(from).map_err(|e| format!("{}: {e}", from.display()))?;
+    copy_tree(from, to).map_err(|e| e.to_string())
+}
+
+fn copy_tree(from: &Path, to: &Path) -> std::io::Result<()> {
     fs::create_dir_all(to)?;
     for entry in fs::read_dir(from)? {
         let entry = entry?;
@@ -852,7 +1265,7 @@ fn copy_world(from: &Path, to: &Path) -> std::io::Result<()> {
         }
         let target = to.join(&name);
         if entry.file_type()?.is_dir() {
-            copy_world(&entry.path(), &target)?;
+            copy_tree(&entry.path(), &target)?;
         } else {
             fs::copy(entry.path(), target)?;
         }

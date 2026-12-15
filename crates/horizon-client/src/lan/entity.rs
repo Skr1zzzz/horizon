@@ -107,13 +107,13 @@ pub struct EntityState {
     /// A player a native mod hid (`native_hide_player`): only clients whose
     /// player has at least this permission level track it.
     pub hidden: Option<u8>,
+    /// A tracking range in blocks a mod gave the entity, in place of its type's
+    /// (`entity_set_tracking_range`). None: the type's.
+    pub tracking_range: Option<f64>,
 }
 
 impl EntityState {
-    /// The entity `id` of type `kind` as a fresh state has it: at the origin,
-    /// at rest, with no data, equipment or attributes. Keeps the allocations
-    /// of the strings and vectors it held.
-    pub fn reset(&mut self, id: i32, uuid: u128, kind: &str) {
+    fn reset_fields(&mut self, id: i32, uuid: u128, kind: &str) {
         self.id = id;
         self.uuid = uuid;
         self.kind.clear();
@@ -125,11 +125,7 @@ impl EntityState {
         self.acceleration_power = None;
         self.minecart_steps = None;
         self.data = 0;
-        self.meta.clear();
         self.forced_meta = [0; 4];
-        self.defaults.clear();
-        self.equipment.clear();
-        self.attributes.clear();
         self.precise = false;
         self.vertical_collision = false;
         self.horizontal_collision = false;
@@ -142,6 +138,31 @@ impl EntityState {
         self.spectator = false;
         self.watching = false;
         self.hidden = None;
+        self.tracking_range = None;
+    }
+
+    /// The entity `id` of type `kind` as a fresh state has it: at the origin,
+    /// at rest, with no data, equipment or attributes. Keeps the allocations
+    /// of the strings and vectors it held.
+    pub fn reset(&mut self, id: i32, uuid: u128, kind: &str) {
+        self.reset_fields(id, uuid, kind);
+        self.meta.clear();
+        self.defaults.clear();
+        self.equipment.clear();
+        self.attributes.clear();
+    }
+
+    /// Reset a state whose equipment and attributes will be overwritten in place.
+    /// Their existing entries stay alive so their nested allocations can be reused.
+    pub(crate) fn reset_reusing_equipment_and_attributes(
+        &mut self,
+        id: i32,
+        uuid: u128,
+        kind: &str,
+    ) {
+        self.reset_fields(id, uuid, kind);
+        self.meta.clear();
+        self.defaults.clear();
     }
 }
 
@@ -153,6 +174,12 @@ impl EntityState {
 pub struct States {
     list: Vec<EntityState>,
     len: usize,
+    /// For each slot, the entity id and the UUID last resolved for it by
+    /// [`States::resolve_uuids`]: an entity keeps its UUID while its id stays
+    /// the same, so the same slot's next state need not ask for it again.
+    /// None until the slot resolves; every `i32` (including `i32::MIN`) is a
+    /// valid entity id.
+    resolved: Vec<Option<(i32, u128)>>,
 }
 
 impl States {
@@ -165,9 +192,31 @@ impl States {
         if self.len == self.list.len() {
             self.list.push(EntityState::default());
         }
+        if self.len == self.resolved.len() {
+            self.resolved.push(None);
+        }
         let e = &mut self.list[self.len];
         self.len += 1;
         e.reset(id, uuid, kind);
+        e
+    }
+    /// The next state, retaining equipment and attribute entries for in-place replacement.
+    #[allow(dead_code)]
+    pub(crate) fn add_reusing_equipment_and_attributes(
+        &mut self,
+        id: i32,
+        uuid: u128,
+        kind: &str,
+    ) -> &mut EntityState {
+        if self.len == self.list.len() {
+            self.list.push(EntityState::default());
+        }
+        if self.len == self.resolved.len() {
+            self.resolved.push(None);
+        }
+        let e = &mut self.list[self.len];
+        self.len += 1;
+        e.reset_reusing_equipment_and_attributes(id, uuid, kind);
         e
     }
     pub fn push(&mut self, e: EntityState) {
@@ -175,7 +224,32 @@ impl States {
             Some(slot) => *slot = e,
             None => self.list.push(e),
         }
+        if self.len == self.resolved.len() {
+            self.resolved.push(None);
+        } else {
+            // A pushed state's UUID is not one `resolve_uuids` resolved.
+            self.resolved[self.len] = None;
+        }
         self.len += 1;
+    }
+    /// Sets each non-bare state's `uuid` to `resolve(id)`, reusing the UUID the
+    /// slot's previous occupant resolved when it was the same entity id.
+    pub fn resolve_uuids(&mut self, mut resolve: impl FnMut(u32) -> u128) {
+        for (slot, e) in self.list[..self.len].iter_mut().enumerate() {
+            if e.bare {
+                continue;
+            }
+            if let Some((id, uuid)) = self.resolved.get(slot).copied().flatten()
+                && id == e.id
+            {
+                e.uuid = uuid;
+                continue;
+            }
+            e.uuid = resolve(e.id as u32);
+            if let Some(entry) = self.resolved.get_mut(slot) {
+                *entry = Some((e.id, e.uuid));
+            }
+        }
     }
     pub fn as_slice(&self) -> &[EntityState] {
         &self.list[..self.len]
@@ -265,6 +339,8 @@ struct ServerEntity {
     /// whether velocity is tracked, whether it is an `AbstractArrow` and its
     /// `AbstractHurtingProjectile.accelerationPower`.
     range: i32,
+    /// A range in blocks a mod gave the entity (`EntityState::tracking_range`), whole blocks up.
+    range_override: Option<i32>,
     interval: u32,
     track_deltas: bool,
     arrow: bool,
@@ -378,7 +454,19 @@ fn full_precision_required(e: &EntityState, delta: [i64; 3]) -> bool {
     e.vertical_collision && vertical || e.horizontal_collision && horizontal
 }
 
+/// A mod's tracking range in whole blocks, rounded up; a range that is not finite or is negative
+/// counts as none.
+fn override_blocks(blocks: Option<f64>) -> Option<i32> {
+    blocks
+        .filter(|b| b.is_finite() && *b >= 0.0)
+        .map(|b| b.min(1_000_000.0).ceil() as i32)
+}
+
 impl ServerEntity {
+    /// The tracking range in blocks: a mod's, or the type's chunks.
+    fn range_blocks(&self) -> i32 {
+        self.range_override.unwrap_or(self.range * 16)
+    }
     /// `new ServerEntity`: the entity as it is when it joins the level.
     fn new(e: &EntityState, kind: Option<i32>, riding: &Riding) -> Self {
         let (range, interval, track_deltas) = tracking::settings(&e.kind);
@@ -389,6 +477,7 @@ impl ServerEntity {
             }),
             kind,
             range: i32::from(range),
+            range_override: override_blocks(e.tracking_range),
             interval,
             track_deltas,
             arrow: is_arrow(&e.kind),
@@ -852,9 +941,102 @@ pub struct Tracker {
     events: Vec<TrackEvent>,
     /// The cells this client tracks whole (`cells`).
     verified: crate::fast_hash::FxHashMap<(i32, i32), cells::Verified>,
+    /// Entities (by UUID) a native mod hid from this client alone
+    /// (`entity_set_visible_to`): never paired with it, whatever the other rules say.
+    hidden: crate::fast_hash::FxHashSet<u128>,
+    /// Entity data (by entity UUID) a native mod keeps for this client alone
+    /// (`player_watch_entity_data`): put over what the game sends it for that entity.
+    watches: crate::fast_hash::FxHashMap<u128, Vec<(u8, i32, Value)>>,
+    /// The fake entities a native mod showed this client alone (`player_spawn_client_entity`).
+    client_entities: crate::fast_hash::FxHashSet<i32>,
+    /// How many ids `player_spawn_client_entity` has handed out, for the next one.
+    client_entity_next: u32,
+    /// The entities (by UUID) hidden from this client since its last sweep: the cells that hold one are
+    /// dropped from `verified` at the start of the next sweep (`cells::drop_hidden`).
+    hide_added: Vec<u128>,
+    /// Players hidden by a permission node (`Hub::hidden` at `Hub::NODE_HIDDEN`, the game's
+    /// `player_hide_node`) whom this client's player is granted to see: the game sets it.
+    sees_hidden: crate::fast_hash::FxHashSet<u128>,
 }
 
+/// Where the ids of a client's fake entities start: far above any id the level hands out.
+pub const CLIENT_ENTITY_BASE: i32 = 1 << 30;
+/// The most fake entities one client may hold.
+pub const CLIENT_ENTITY_MAX: usize = 4096;
+/// The most entities hidden from one client between two of its sweeps that drop only their own cells
+/// (`Tracker::hide_added`); past it every cell is dropped.
+const HIDE_ADDED_MAX: usize = 1024;
+
 impl Tracker {
+    /// Keeps `values` over the data the game sends this client for the entity `uuid`, or lets go
+    /// of them (`None`). Whether this client had values kept for it.
+    pub fn watch_entity_data(&mut self, uuid: u128, values: Option<Vec<(u8, i32, Value)>>) -> bool {
+        match values {
+            Some(values) => self.watches.insert(uuid, values).is_some(),
+            None => self.watches.remove(&uuid).is_some(),
+        }
+    }
+    /// A new id for a fake entity of this client, or none while it holds the most it may.
+    pub fn client_entity_add(&mut self) -> Option<i32> {
+        if self.client_entities.len() >= CLIENT_ENTITY_MAX {
+            return None;
+        }
+        loop {
+            let id = CLIENT_ENTITY_BASE + (self.client_entity_next & ((1 << 29) - 1)) as i32;
+            self.client_entity_next = self.client_entity_next.wrapping_add(1);
+            if self.client_entities.insert(id) {
+                return Some(id);
+            }
+        }
+    }
+    /// Whether this client holds the fake entity `id`.
+    pub fn client_entity_held(&self, id: i32) -> bool {
+        self.client_entities.contains(&id)
+    }
+    /// Forgets the fake entity `id`; whether this client held it.
+    pub fn client_entity_drop(&mut self, id: i32) -> bool {
+        self.client_entities.remove(&id)
+    }
+    /// Sets the node-hidden players this client's player may see; true when that changed.
+    pub fn set_sees_hidden(&mut self, players: crate::fast_hash::FxHashSet<u128>) -> bool {
+        let changed = self.sees_hidden != players;
+        self.sees_hidden = players;
+        changed
+    }
+    /// Whether this client's player may see `uuid`, a player hidden by a permission node.
+    pub fn sees_hidden(&self, uuid: u128) -> bool {
+        self.sees_hidden.contains(&uuid)
+    }
+    /// Hides the entity `uuid` from this client (`false`: it already was), or shows it
+    /// again (`false`: it was not hidden). The next sweep pairs or unpairs it.
+    pub fn set_entity_hidden(&mut self, uuid: u128, hidden: bool) -> bool {
+        if hidden {
+            let added = self.hidden.insert(uuid);
+            if added {
+                self.note_hidden(uuid);
+            }
+            added
+        } else {
+            self.hidden.remove(&uuid)
+        }
+    }
+    /// Notes `uuid` as hidden since the last sweep; past [`HIDE_ADDED_MAX`] of them
+    /// (a cap that hides thousands at once, a client that is not swept) every cell is dropped instead.
+    fn note_hidden(&mut self, uuid: u128) {
+        if self.verified.is_empty() {
+            return;
+        }
+        if self.hide_added.len() >= HIDE_ADDED_MAX {
+            self.verified.clear();
+            self.hide_added.clear();
+        } else {
+            self.hide_added.push(uuid);
+        }
+    }
+    /// Whether a native mod hid the entity `uuid` from this client.
+    pub fn entity_hidden(&self, uuid: u128) -> bool {
+        self.hidden.contains(&uuid)
+    }
     /// The bytes of its tables, from their capacities.
     pub fn heap_bytes(&self) -> usize {
         use std::mem::size_of;
@@ -871,6 +1053,7 @@ impl Tracker {
     /// from the client.
     pub fn clear(&mut self) {
         self.verified.clear();
+        self.hide_added.clear();
         let events = &mut self.events;
         events.extend(self.seen.drain().map(|(entity, tracked)| TrackEvent {
             start: false,
@@ -898,6 +1081,10 @@ impl Tracker {
     pub fn is_empty(&self) -> bool {
         self.seen.is_empty()
     }
+    /// Whether [`Self::take_events`] has any starts or stops to give.
+    pub fn has_events(&self) -> bool {
+        !self.events.is_empty()
+    }
     /// The starts and stops since the last call, in order.
     pub fn take_events(&mut self) -> Vec<TrackEvent> {
         std::mem::take(&mut self.events)
@@ -913,8 +1100,7 @@ pub struct Viewer<'a> {
     /// Its player's permission level: players a native mod hid from lower
     /// levels are not tracked by it.
     pub permission: u8,
-    /// Its client is Horizon's (`Guest::is_horizon`): it may be sent a native
-    /// mod's particle.
+    /// Its client is Horizon's (`Guest::is_horizon`): it may receive Horizon-only data.
     pub horizon: bool,
     /// It accepted a move since the last tick (ChunkMap.move): every pair
     /// of it is checked again.
@@ -942,7 +1128,13 @@ struct Probe {
     x: f64,
     z: f64,
     id: i32,
+    uuid: u128,
     range: i32,
+    /// The type's tracking range is 0 chunks and no mod range replaces it:
+    /// `ChunkMap.addEntity` skips such an entity (`range != 0`), so it is
+    /// never paired however near a client stands (a marker; its own
+    /// `getAddEntityPacket` throws).
+    never: bool,
     chunk: u32,
     spectator: bool,
     watching: bool,
@@ -964,6 +1156,8 @@ pub struct Entities {
     /// vanilla's waits for the next tick.
     pub synced: Vec<(i32, i32)>,
     states: slab::ServerEntities,
+    /// The states a region's tracker gave back, until the server's pass takes them in ([`Entities::unpark`]).
+    parked: Vec<(i32, ServerEntity)>,
     /// The level tick, stamped on every entity still in the level.
     tick: u32,
     /// This tick's entities as the range checks read them, the chunks they
@@ -977,6 +1171,8 @@ pub struct Entities {
     /// that moved checks only the chunks within its view distance.
     chunk_members: Vec<Vec<u32>>,
     flags: Vec<Vec<u8>>,
+    /// Per-viewer entity indices newly paired this tick, kept between ticks.
+    starts_scratch: Vec<Vec<usize>>,
     /// Whether a client starts tracking each entity this tick.
     pairs: Vec<bool>,
     /// The entities that appeared or moved to another section this tick
@@ -997,6 +1193,9 @@ pub struct Entities {
     /// Tests: force the send strategy.
     #[cfg(test)]
     send_apart_always: Option<bool>,
+    /// Tests: one body for each packet, not ranges of shared chunks.
+    #[cfg(test)]
+    runs_off: bool,
 }
 
 /// The isolated send benchmark regresses at 120 viewers, but consistently improves
@@ -1008,41 +1207,119 @@ const SEND_APART_ENTITIES: usize = 400;
 const SEES: u8 = 1;
 const TRACKS: u8 = 2;
 
-/// Entity data naming a native mod's particle (`Particle::horizon_only`).
-fn names_mod_particle(packet: &play::Clientbound) -> bool {
-    let play::Clientbound::SetEntityData(data) = packet else {
-        return false;
-    };
-    (data.values.iter()).any(|(_, _, value)| {
-        matches!(value, Value::Particles(list) if list.iter().any(Particle::horizon_only))
+/// Synched entity data with no counterpart a vanilla client can decode.
+fn names_horizon_data(data: &SetEntityData) -> bool {
+    data.values.iter().any(|(_, _, value)| match value {
+        Value::VillagerType(_) => true,
+        Value::Particles(list) => list.iter().any(Particle::horizon_only),
+        _ => false,
     })
 }
 
-/// `packet` as a client that isn't Horizon's may read it: a particle list
-/// without the native mods' particles. The list still goes out, so a client
-/// shown the swirls that a mod's particle replaced loses them too.
-fn vanilla_body(packet: &play::Clientbound) -> Vec<u8> {
-    let play::Clientbound::SetEntityData(data) = packet else {
-        return packet.encode();
-    };
-    let mut values = data.values.clone();
-    for (_, _, value) in &mut values {
-        if let Value::Particles(list) = value {
-            list.retain(|p| !p.horizon_only());
-        }
-    }
-    play::Clientbound::SetEntityData(SetEntityData {
-        id: data.id,
-        values,
+/// Omit a Horizon-only outfit name. An effect particle list still goes out,
+/// so a vanilla client loses the swirls that a mod's particle replaced.
+fn vanilla_metadata(data: &SetEntityData) -> Option<super::Body> {
+    let values: Vec<_> = data
+        .values
+        .iter()
+        .filter_map(|(index, kind, value)| {
+            let value = match value {
+                Value::VillagerType(_) => return None,
+                Value::Particles(list) => {
+                    Value::Particles(list.iter().filter(|p| !p.horizon_only()).cloned().collect())
+                }
+                _ => value.clone(),
+            };
+            Some((*index, *kind, value))
+        })
+        .collect();
+    (!values.is_empty()).then(|| {
+        super::Body::shared(
+            play::Clientbound::SetEntityData(SetEntityData {
+                id: data.id,
+                values,
+            })
+            .encode(),
+        )
     })
-    .encode()
+}
+
+/// Puts the data a native mod keeps for this client (`Tracker::watches`) over what the tick
+/// sent it from `from` on: each `SetEntityData` of a watched entity gets the kept entries
+/// (replacing the same index), and a pairing that sent none gets one after its `AddEntity`.
+fn apply_watches(v: &mut Viewer, from: usize) {
+    use horizon_protocol::{buf::Reader, ids::play::clientbound as ids};
+    // A run is several packets: the watches below rule on one packet at a time, so this
+    // client's tail (almost no client has watches) takes its packets as bodies of their own.
+    let tail: Vec<super::Body> = v
+        .out
+        .split_off(from.min(v.out.len()))
+        .into_iter()
+        .flat_map(|b| b.unpack())
+        .collect();
+    let mut pending: Option<(i32, u128)> = None;
+    let flush = |v: &mut Viewer, pending: &mut Option<(i32, u128)>| {
+        if let Some((id, uuid)) = pending.take() {
+            let values = v.tracker.watches[&uuid].clone();
+            let packet = play::Clientbound::SetEntityData(SetEntityData { id, values });
+            v.out.push(super::Body::from(packet.encode()));
+        }
+    };
+    for body in tail {
+        let mut r = Reader::new(&body);
+        let Ok(packet_id) = r.varint() else {
+            flush(v, &mut pending);
+            v.out.push(body);
+            continue;
+        };
+        let watched = |v: &Viewer, id: i32| {
+            v.tracker
+                .seen
+                .get(&id)
+                .map(|t| t.uuid)
+                .filter(|u| v.tracker.watches.contains_key(u))
+        };
+        if packet_id == ids::SET_ENTITY_DATA {
+            if let Ok(play::Clientbound::SetEntityData(mut data)) =
+                play::Clientbound::decode(packet_id, &body[r.position()..])
+                && let Some(uuid) = watched(v, data.id)
+            {
+                for kept in &v.tracker.watches[&uuid] {
+                    match data.values.iter_mut().find(|m| m.0 == kept.0) {
+                        Some(slot) => *slot = kept.clone(),
+                        None => data.values.push(kept.clone()),
+                    }
+                }
+                if pending.is_some_and(|p| p.0 == data.id) {
+                    pending = None;
+                }
+                flush(v, &mut pending);
+                v.out.push(super::Body::from(
+                    play::Clientbound::SetEntityData(data).encode(),
+                ));
+                continue;
+            }
+        } else if packet_id == ids::ADD_ENTITY
+            && let Ok(play::Clientbound::AddEntity(add)) =
+                play::Clientbound::decode(packet_id, &body[r.position()..])
+        {
+            flush(v, &mut pending);
+            let uuid = watched(v, add.id);
+            v.out.push(body);
+            pending = uuid.map(|u| (add.id, u));
+            continue;
+        }
+        flush(v, &mut pending);
+        v.out.push(body);
+    }
+    flush(v, &mut pending);
 }
 
 /// One entity's packets, encoded once for all the clients they go to.
 #[derive(Default)]
 struct Bodies {
     all: Vec<super::Body>,
-    /// What other clients get instead, when a native mod's particle is among them.
+    /// What vanilla clients get instead when the packets contain Horizon-only data.
     vanilla: Option<Vec<super::Body>>,
 }
 
@@ -1051,12 +1328,23 @@ impl Bodies {
         self.all.clear();
         self.all
             .extend(packets.iter().map(|p| super::Body::shared(p.encode())));
-        self.vanilla = (packets.iter().any(names_mod_particle)).then(|| {
-            packets
-                .iter()
-                .map(|p| super::Body::shared(vanilla_body(p)))
-                .collect()
-        });
+        self.vanilla = packets
+            .iter()
+            .any(
+                |p| matches!(p, play::Clientbound::SetEntityData(data) if names_horizon_data(data)),
+            )
+            .then(|| {
+                packets
+                    .iter()
+                    .zip(&self.all)
+                    .filter_map(|(packet, body)| match packet {
+                        play::Clientbound::SetEntityData(data) if names_horizon_data(data) => {
+                            vanilla_metadata(data)
+                        }
+                        _ => Some(body.clone()),
+                    })
+                    .collect()
+            });
     }
 
     fn of(packets: &[play::Clientbound]) -> Self {
@@ -1074,6 +1362,33 @@ impl Bodies {
 }
 
 impl Entities {
+    /// Sends the entities `uuids` to the clients that track them again, because what they are
+    /// shown as changed (`entity_set_disguise`): each such client loses them, with their
+    /// tracking stopping, and the next pass pairs them as they are now.
+    pub fn repair(&mut self, uuids: &[u128], viewers: &mut [Viewer]) {
+        for v in viewers {
+            let ids: Vec<i32> = v
+                .tracker
+                .seen
+                .iter()
+                .filter(|(_, t)| uuids.contains(&t.uuid))
+                .map(|(id, _)| *id)
+                .collect();
+            if ids.is_empty() {
+                continue;
+            }
+            for &id in &ids {
+                v.tracker.forget(id);
+            }
+            v.out.push(
+                play::Clientbound::RemoveEntities(play::RemoveEntities { ids })
+                    .encode()
+                    .into(),
+            );
+        }
+        self.states.retain(|s| !uuids.contains(&s.tracked.uuid));
+    }
+
     /// `ChunkMap.addEntity` after this tick's tracking pass: pair now without
     /// running sendChanges or advancing either clock. The first sendChanges
     /// belongs to the next pass, including for an arrow that lands meanwhile.
@@ -1092,13 +1407,16 @@ impl Entities {
             s.seen = self.tick;
             // Pairing has already happened by the time the next pass runs.
             s.added = false;
-            let mut range = s.range;
+            let mut range = s.range_blocks();
             let mut pending = riding.passengers(e.id).to_vec();
             while let Some(id) = pending.pop() {
                 if let Some(passenger) = self.states.get(&id) {
-                    range = range.max(passenger.range);
+                    range = range.max(passenger.range_blocks());
                 } else if let Some(passenger) = entities.iter().find(|p| p.id == id) {
-                    range = range.max(i32::from(tracking::settings(&passenger.kind).0));
+                    range = range.max(
+                        override_blocks(passenger.tracking_range)
+                            .unwrap_or(i32::from(tracking::settings(&passenger.kind).0) * 16),
+                    );
                 }
                 pending.extend_from_slice(riding.passengers(id));
             }
@@ -1106,9 +1424,9 @@ impl Entities {
                 x: e.position[0],
                 z: e.position[2],
                 id: e.id,
-                range: self
-                    .range_percent
-                    .map_or(range * 16, |p| p * (range * 16) / 100),
+                uuid: e.uuid,
+                range: self.range_percent.map_or(range, |p| p * range / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk: 0,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1122,7 +1440,7 @@ impl Entities {
             for v in &mut *viewers {
                 if v.entity_id == e.id
                     || v.tracker.is_tracking(e.id)
-                    || !sees(v, &probe, &chunks, &mut [0])
+                    || !sees(v, &probe, &chunks, &mut [0], None)
                 {
                     continue;
                 }
@@ -1151,6 +1469,48 @@ impl Entities {
     }
     pub fn is_empty(&self) -> bool {
         self.states.len() == 0
+    }
+
+    /// One tracker for each of `regions`, holding the states of the entities last seen in its chunks
+    /// (`region_of` a chunk's region); what no region owns stays.
+    pub fn lend(
+        &mut self,
+        regions: usize,
+        region_of: impl Fn((i32, i32)) -> Option<usize>,
+    ) -> Vec<Entities> {
+        let mut out: Vec<Entities> = (0..regions)
+            .map(|_| Entities {
+                range_percent: self.range_percent,
+                tick: self.tick,
+                ..Default::default()
+            })
+            .collect();
+        let chunk = |s: &ServerEntity| (s.section[0], s.section[2]);
+        for (id, s) in std::mem::take(&mut self.parked) {
+            match region_of(chunk(&s)) {
+                Some(r) => out[r].states.set(id, s),
+                None => self.states.set(id, s),
+            }
+        }
+        for (id, s) in self.states.extract_if(|s| region_of(chunk(s)).is_some()) {
+            if let Some(r) = region_of(chunk(&s)) {
+                out[r].states.set(id, s);
+            }
+        }
+        out
+    }
+
+    /// A region's tracker back: its states parked, its pass count kept.
+    pub fn park(&mut self, mut region: Entities) {
+        self.tick = self.tick.max(region.tick);
+        self.parked.extend(region.states.extract_if(|_| true));
+    }
+
+    /// The parked states among this tracker's own again: they are the newer.
+    pub fn unpark(&mut self) {
+        for (id, s) in std::mem::take(&mut self.parked) {
+            self.states.set(id, s);
+        }
     }
 
     /// How many passes the level's tracking has run.
@@ -1221,6 +1581,32 @@ impl Entities {
         entities: &[&EntityState],
         riding: &Riding,
         viewers: &mut [Viewer],
+        kind: impl FnMut(&str) -> Option<i32>,
+    ) {
+        // Where each client's output stood, for the ones with data a mod keeps (almost none).
+        let marks: Vec<usize> = viewers
+            .iter()
+            .map(|v| {
+                if v.tracker.watches.is_empty() {
+                    usize::MAX
+                } else {
+                    v.out.len()
+                }
+            })
+            .collect();
+        self.track(entities, riding, viewers, kind);
+        for (v, mark) in viewers.iter_mut().zip(marks) {
+            if mark != usize::MAX {
+                apply_watches(v, mark);
+            }
+        }
+    }
+
+    fn track(
+        &mut self,
+        entities: &[&EntityState],
+        riding: &Riding,
+        viewers: &mut [Viewer],
         mut kind: impl FnMut(&str) -> Option<i32>,
     ) {
         self.tick = self.tick.wrapping_add(1);
@@ -1276,7 +1662,9 @@ impl Entities {
                 || e.spectator != s.spectator
                 || e.watching != s.watching
                 || e.hidden != s.hidden
+                || override_blocks(e.tracking_range) != s.range_override
             {
+                s.range_override = override_blocks(e.tracking_range);
                 s.section = section;
                 s.spectator = e.spectator;
                 s.watching = e.watching;
@@ -1303,9 +1691,11 @@ impl Entities {
                 x: e.position[0],
                 z: e.position[2],
                 id: e.id,
+                uuid: e.uuid,
                 range: self
                     .range_percent
-                    .map_or(s.range * 16, |p| p * (s.range * 16) / 100),
+                    .map_or(s.range_blocks(), |p| p * s.range_blocks() / 100),
+                never: s.range == 0 && s.range_override.is_none(),
                 chunk,
                 spectator: e.spectator,
                 watching: e.watching,
@@ -1319,17 +1709,15 @@ impl Entities {
             let Some(own) = self.states.get(&vehicle).filter(|s| s.seen == now) else {
                 continue;
             };
-            let (index, mut range) = (own.index, own.range);
+            let (index, mut range) = (own.index, own.range_blocks());
             let mut pending = passengers.clone();
             while let Some(id) = pending.pop() {
                 if let Some(s) = self.states.get(&id).filter(|s| s.seen == now) {
-                    range = range.max(s.range);
+                    range = range.max(s.range_blocks());
                 }
                 pending.extend_from_slice(riding.passengers(id));
             }
-            self.probes[index].range = self
-                .range_percent
-                .map_or(range * 16, |p| p * (range * 16) / 100);
+            self.probes[index].range = self.range_percent.map_or(range, |p| p * range / 100);
         }
         self.cells.update(
             now,
@@ -1348,7 +1736,8 @@ impl Entities {
         // player's packets keep their order, as vanilla's do.
         let mut flags = std::mem::take(&mut self.flags);
         flags.resize_with(viewers.len(), Vec::new);
-        let mut starts: Vec<Vec<usize>> = vec![Vec::new(); viewers.len()];
+        let mut starts = std::mem::take(&mut self.starts_scratch);
+        starts.resize_with(viewers.len(), Vec::new);
         let mut players: Vec<(&mut Viewer, &mut Vec<u8>, &mut Vec<usize>)> = viewers
             .iter_mut()
             .zip(&mut flags)
@@ -1366,10 +1755,18 @@ impl Entities {
             );
             let (cells_on, stats) = (self.cells.on(), self.cells.stats());
             crate::parallel::par_chunks_mut(&mut players, 16, |players| {
+                let mut held: Vec<u8> = Vec::new();
+                let mut touched: Vec<usize> = Vec::new();
+                held.resize(chunks.len(), 0);
                 for (v, flags, starts) in players {
                     flags.clear();
-                    let mut held = vec![0; chunks.len()];
-                    let (chunks, held) = (&**chunks, &mut held);
+                    starts.clear();
+                    // A cell that holds an entity hidden from it since its last
+                    // sweep is no longer one this client tracks whole.
+                    if !v.tracker.hide_added.is_empty() {
+                        cells::drop_hidden(v, probes, chunks);
+                    }
+                    let (chunks, held) = (&**chunks, &mut *held);
                     let mut kept = 0;
                     let room = horizon_protocol::viewed_levels::MAX_ENTITIES;
                     // A client that moved (ChunkMap.move), or whose own entity
@@ -1407,7 +1804,9 @@ impl Entities {
                             for &index in members {
                                 let index = index as usize;
                                 let p = &probes[index];
-                                if p.id == v.entity_id || !sees(v, p, chunks, held) {
+                                if p.id == v.entity_id
+                                    || !sees(v, p, chunks, held, Some(&mut touched))
+                                {
                                     continue;
                                 }
                                 if v.tracker.seen.contains_key(&p.id) {
@@ -1433,7 +1832,7 @@ impl Entities {
                         for (index, (p, &entity_moved)) in probes.iter().zip(is_moved).enumerate() {
                             let tracks = v.tracker.seen.contains_key(&p.id);
                             let flag = if p.id == v.entity_id
-                                || (entity_moved && !sees(v, p, chunks, held))
+                                || (entity_moved && !sees(v, p, chunks, held, Some(&mut touched)))
                             {
                                 0
                             } else if tracks {
@@ -1459,7 +1858,7 @@ impl Entities {
                         for &index in moved {
                             let p = &probes[index];
                             let tracks = flags[index] & TRACKS != 0;
-                            if p.id != v.entity_id && sees(v, p, chunks, held) {
+                            if p.id != v.entity_id && sees(v, p, chunks, held, Some(&mut touched)) {
                                 if !tracks {
                                     flags[index] = SEES;
                                     starts.push(index);
@@ -1470,6 +1869,14 @@ impl Entities {
                             }
                         }
                     }
+                    for &idx in &touched {
+                        held[idx] = 0;
+                    }
+                    touched.clear();
+                    debug_assert!(
+                        held.iter().all(|&v| v == 0),
+                        "sparse held reset must leave all chunk entries zeroed"
+                    );
                     // Usually the client still sees all it tracks.
                     let mut removed = Vec::new();
                     if kept != v.tracker.seen.len() {
@@ -1516,13 +1923,17 @@ impl Entities {
                 self.pairs[index] = true;
             }
         }
+        self.starts_scratch = starts;
         // The entities with something to send or someone to pair with: an unchanged leash
         // is all the pass below would do with the rest, which is nothing.
         let active: Vec<usize> = (0..entities.len())
             .filter(|&index| !self.quiet[index] || self.pairs[index])
             .collect();
-        if self.send_apart(viewers.len(), active.len()) {
-            self.send_on_threads(entities, riding, viewers, &active);
+        let apart = self.send_apart(viewers.len(), active.len());
+        if self.send_runs() {
+            self.send_two_phase(entities, riding, viewers, &active, apart, true);
+        } else if apart {
+            self.send_two_phase(entities, riding, viewers, &active, true, false);
         } else {
             self.send_in_order(entities, riding, viewers, &active);
         }
@@ -1626,118 +2037,14 @@ impl Entities {
             }
         }
     }
-
-    /// [`Self::send_in_order`] in two steps on several threads, the same bytes in the same
-    /// order for each client: each entity's packets made and encoded once (an entity's state
-    /// is its own), then each client's packets, entity by entity (a client's list and tracker
-    /// are its own).
-    fn send_on_threads(
-        &mut self,
-        entities: &[&EntityState],
-        riding: &Riding,
-        viewers: &mut [Viewer],
-        active: &[usize],
-    ) {
-        /// One entity's part of the tick: its changes and its pairing, encoded.
-        struct Made<'s> {
-            index: usize,
-            state: &'s mut ServerEntity,
-            changes: Bodies,
-            pairing: Option<Bodies>,
-            synced: bool,
-        }
-        let Self {
-            states,
-            pairs,
-            is_moved,
-            synced: synced_ranges,
-            flags,
-            ..
-        } = self;
-        let mut made: Vec<Made> = states
-            .of_indices_mut(active)
-            .into_iter()
-            .zip(active)
-            .map(|(state, &index)| Made {
-                index,
-                state,
-                changes: Bodies::default(),
-                pairing: None,
-                synced: false,
-            })
-            .collect();
-        let (pairs, is_moved, synced_ranges) = (&*pairs, &*is_moved, &*synced_ranges);
-        horizon_threads::par_chunks_mut(&mut made, 64, |part| {
-            let mut packets = Vec::new();
-            for m in part {
-                let (s, e) = (&mut *m.state, entities[m.index]);
-                packets.clear();
-                // As in `send_in_order`: paired as it joined, its first changes go out with
-                // the pairing; an idle one sends only its leash.
-                m.synced = s.added
-                    && e.kind != "minecraft:player"
-                    && !s.arrow
-                    && synced_ranges
-                        .iter()
-                        .any(|&(after, through)| e.id > after && e.id <= through);
-                if !s.added || m.synced {
-                    if e.idle && !is_moved[m.index] && !e.needs_sync {
-                        s.send_leash(e, &mut packets);
-                    } else {
-                        s.send_changes(e, riding, &mut packets);
-                    }
-                }
-                s.added = false;
-                m.changes.encode(&packets);
-                if pairs[m.index]
-                    && !e.bare
-                    && let Some(kind) = s.kind
-                {
-                    packets.clear();
-                    s.pairing(e, kind, riding, &mut packets);
-                    m.pairing = Some(Bodies::of(&packets));
-                }
-            }
-        });
-        // Nothing to send and nobody to pair with.
-        made.retain(|m| !m.changes.all.is_empty() || m.pairing.is_some());
-        let made = &made;
-        let mut clients: Vec<(&mut Viewer, &Vec<u8>)> = viewers.iter_mut().zip(&*flags).collect();
-        horizon_threads::par_chunks_mut(&mut clients, 4, |part| {
-            for (v, flags) in part {
-                for m in made {
-                    let f = flags[m.index];
-                    if f & TRACKS != 0 {
-                        v.out.extend(m.changes.to(v).iter().cloned());
-                    } else if f & SEES != 0
-                        && let Some(pairing) = &m.pairing
-                    {
-                        v.out.extend(pairing.to(v).iter().cloned());
-                        if m.synced {
-                            v.out.extend(m.changes.to(v).iter().cloned());
-                        }
-                        let id = entities[m.index].id;
-                        if v.tracker
-                            .seen
-                            .insert(id, Arc::clone(&m.state.tracked))
-                            .is_none()
-                        {
-                            v.tracker.events.push(TrackEvent {
-                                start: true,
-                                entity: id,
-                                tracked: Arc::clone(&m.state.tracked),
-                            });
-                        }
-                    }
-                }
-            }
-        });
-    }
 }
 
 mod cells;
 #[cfg(test)]
 mod late_pair_tests;
+mod runs;
+#[cfg(test)]
+mod runs_tests;
 use cells::sees;
 #[cfg(test)]
 mod cells_tests;
@@ -1788,6 +2095,7 @@ mod tests {
             spectator: false,
             watching: false,
             hidden: None,
+            tracking_range: None,
         }
     }
 
@@ -1943,6 +2251,93 @@ mod tests {
         assert_eq!(states.as_slice(), std::slice::from_ref(&fresh));
         states.extend([state(5.0), state(6.0)]);
         assert_eq!(states.as_slice(), [fresh, state(5.0), state(6.0)]);
+    }
+
+    /// `add_reusing_equipment_and_attributes`: the slot's equipment and attribute entries stay
+    /// alive for the next guest's in-place rewrite (and their allocations with them), while its
+    /// meta and everything else is reset; the plain `add` still clears them.
+    #[test]
+    fn reusing_reset_keeps_equipment_and_attributes_for_the_next_guest() {
+        let mut states = States::default();
+        let e = states.add(1, 1, "minecraft:player");
+        e.equipment.push((0, None));
+        e.attributes.push(AttributeSnapshot {
+            attribute: 1,
+            base: 20.0,
+            modifiers: Vec::new(),
+        });
+        e.meta.push((9, serializer::FLOAT, Value::Float(20.0)));
+        let (equipment, attributes) = (e.equipment.as_ptr(), e.attributes.as_ptr());
+        states.clear();
+        let e = states.add_reusing_equipment_and_attributes(2, 7, "minecraft:player");
+        assert_eq!((e.id, e.uuid, e.kind.as_str()), (2, 7, "minecraft:player"));
+        assert_eq!(
+            e.equipment,
+            [(0, None)],
+            "the entries the next fill rewrites in place"
+        );
+        assert_eq!(e.attributes.len(), 1);
+        assert_eq!(e.attributes[0].attribute, 1);
+        assert!(e.meta.is_empty(), "meta is still reset");
+        assert_eq!(
+            (e.equipment.as_ptr(), e.attributes.as_ptr()),
+            (equipment, attributes),
+            "their allocations are kept"
+        );
+        states.clear();
+        let e = states.add(3, 3, "minecraft:zombie");
+        assert!(
+            e.equipment.is_empty() && e.attributes.is_empty(),
+            "the plain reset clears them"
+        );
+        assert_eq!(
+            e.equipment.as_ptr(),
+            equipment,
+            "clearing keeps the allocation"
+        );
+    }
+
+    #[test]
+    fn resolve_uuids_reuses_a_slots_uuid_for_the_same_entity_id() {
+        let mut states = States::default();
+        let mut resolved = Vec::new();
+        let mut resolve = |id: u32| {
+            resolved.push(id);
+            100 + u128::from(id)
+        };
+        for _ in 0..2 {
+            states.clear();
+            states.add(7, 0, "minecraft:zombie");
+            states.add(9, 0, "minecraft:cow");
+            states.resolve_uuids(&mut resolve);
+            assert_eq!(states.as_slice()[0].uuid, 107);
+            assert_eq!(states.as_slice()[1].uuid, 109);
+        }
+        // Same ids in the same slots resolve once; a new id in a slot resolves
+        // again, a pushed state resolves even with its slot's id, and a bare
+        // state is never resolved (its UUID is never read).
+        states.clear();
+        states.add(8, 0, "minecraft:pig");
+        states.resolve_uuids(&mut resolve);
+        assert_eq!(states.as_slice()[0].uuid, 108);
+        states.clear();
+        let mut pushed = state(0.0);
+        pushed.id = 8;
+        pushed.uuid = 0;
+        states.push(pushed);
+        states.resolve_uuids(&mut resolve);
+        assert_eq!(states.as_slice()[0].uuid, 108);
+        states.clear();
+        states.add(10, 0, "minecraft:zombie").bare = true;
+        states.resolve_uuids(&mut resolve);
+        assert_eq!(states.as_slice()[0].uuid, 0);
+        // `i32::MIN` is a valid entity id (u32 2^31), not an empty cache slot.
+        states.clear();
+        states.add(i32::MIN, 0, "minecraft:zombie");
+        states.resolve_uuids(&mut resolve);
+        assert_eq!(states.as_slice()[0].uuid, 100 + u128::from(1u32 << 31));
+        drop(resolve);
+        assert_eq!(resolved, [7, 9, 8, 8, 1 << 31]);
     }
 
     /// The entity as added this tick, then its updates (one a tick).
@@ -2370,6 +2765,45 @@ mod tests {
         );
     }
 
+    /// `ServerEntity.handleMinecartPosRot`: the steps the server cart
+    /// recorded this tick (drained into the state by `lan_entities`) go out
+    /// as one `MoveMinecartAlongTrack` to every client tracking the cart —
+    /// the integrated host window is a tracking client like any guest, so
+    /// its rider camera plays the same curve a remote client's does.
+    #[test]
+    fn a_minecarts_recorded_steps_go_out_as_move_minecart_along_track() {
+        let mut e = state(0.0);
+        e.kind = "minecraft:minecart".into();
+        let mut s = added(&e);
+        let step = play::MinecartStep {
+            position: [1.0, 64.0, 0.0],
+            movement: [0.0; 3],
+            yaw: 0,
+            pitch: 0,
+            weight: 1.0,
+        };
+        e.needs_sync = true;
+        e.minecart_steps = Some(vec![step.clone(), step]);
+        let out = changes(&mut s, &e);
+        let sent = out.iter().find_map(|p| match p {
+            play::Clientbound::MoveMinecartAlongTrack(m) => Some(m),
+            _ => None,
+        });
+        let sent = sent.expect("the recorded steps are sent");
+        assert_eq!(sent.id, 7);
+        assert_eq!(sent.steps.len(), 2);
+        assert_eq!(sent.steps[0].position, [1.0, 64.0, 0.0]);
+        assert!(
+            !out.iter().any(|p| matches!(
+                p,
+                play::Clientbound::MoveEntityPos(_)
+                    | play::Clientbound::MoveEntityPosRot(_)
+                    | play::Clientbound::EntityPositionSync(_)
+            )),
+            "a new-behavior cart moves by its steps alone: {out:?}"
+        );
+    }
+
     #[test]
     fn a_minecart_wobble_reset_to_zero_is_sent() {
         let mut e = state(0.0);
@@ -2535,6 +2969,15 @@ mod tests {
             }
         }
         fn tick(&mut self, level: &mut Entities, entities: &[&EntityState]) {
+            self.tick_repairing(level, entities, &[]);
+        }
+        /// A tick that first sends the entities `repair` names to their trackers again.
+        fn tick_repairing(
+            &mut self,
+            level: &mut Entities,
+            entities: &[&EntityState],
+            repair: &[u128],
+        ) {
             for sent in &mut self.sent {
                 sent.clear();
             }
@@ -2570,9 +3013,12 @@ mod tests {
                     gone: None,
                 },
             ];
+            if !repair.is_empty() {
+                level.repair(repair, &mut viewers);
+            }
             level.tick(entities, &Riding::default(), &mut viewers, |_| Some(100));
             for (out, sent) in self.out.iter_mut().zip(&self.sent) {
-                *out = sent.iter().map(|b| b.to_vec()).collect();
+                *out = super::super::Body::flatten(sent);
             }
         }
     }
@@ -2709,9 +3155,15 @@ mod tests {
     fn clients_share_the_bytes_of_what_they_are_both_sent() {
         let shared = |c: &Clients| {
             assert_eq!(c.sent[0].len(), c.sent[1].len());
-            c.sent[0].iter().zip(&c.sent[1]).all(|pair| {
-                matches!(pair, (super::super::Body::Shared(a), super::super::Body::Shared(b))
-                    if Arc::ptr_eq(a, b))
+            // One copy: the same allocation (a body for a packet), or ranges of the same
+            // chunk, the same packets of it (`Body::Run`).
+            c.sent[0].iter().zip(&c.sent[1]).all(|pair| match pair {
+                (super::super::Body::Shared(a), super::super::Body::Shared(b)) => Arc::ptr_eq(a, b),
+                (super::super::Body::Run(a), super::super::Body::Run(b)) => {
+                    let ((x, from, to), (y, from2, to2)) = (a.parts(), b.parts());
+                    Arc::ptr_eq(x, y) && (from, to) == (from2, to2)
+                }
+                _ => false,
             })
         };
         let mut level = Entities::default();
@@ -2934,6 +3386,69 @@ mod tests {
         assert_eq!(level.len(), 1);
     }
 
+    /// A tracking range a mod gave an entity (`EntityState::tracking_range`, in blocks) replaces
+    /// its type's 8 chunks, and a change is met on the next tick though nothing moved: a zombie
+    /// 50 blocks away is lost at 20, tracked again at 60 and at the type's own range.
+    #[test]
+    fn a_range_a_mod_gave_replaces_the_types_and_a_change_is_met_at_once() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut me = state(0.0);
+        me.id = 1;
+        me.kind = "minecraft:player".into();
+        let mut e = state(50.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7), "the type's range");
+        e.tracking_range = Some(20.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+        e.tracking_range = Some(60.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7) && c.trackers[1].is_tracking(7));
+        e.tracking_range = Some(f64::NAN);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(
+            c.trackers[0].is_tracking(7),
+            "a range that is no number counts as none"
+        );
+        e.tracking_range = Some(20.0);
+        c.tick(&mut level, &[&me, &e]);
+        assert!(!c.trackers[0].is_tracking(7));
+        e.tracking_range = None;
+        c.tick(&mut level, &[&me, &e]);
+        assert!(c.trackers[0].is_tracking(7), "the type's range again");
+    }
+
+    /// `ChunkMap.addEntity` registers only range-bearing types: a marker
+    /// (tracking range 0) is never paired, even by a client standing exactly
+    /// on it, where a 0-range distance test would pass. Its passengers are
+    /// tracked on their own ranges, as before.
+    #[test]
+    fn a_marker_is_never_paired_even_under_the_client() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut marker = state(0.0);
+        marker.kind = "minecraft:marker".into();
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+        assert!(c.out[0].is_empty() && c.out[1].is_empty(), "{:?}", c.out);
+        // Not paired on a later tick either.
+        c.tick(&mut level, &[&marker]);
+        assert!(!c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+    }
+
+    /// The blocks a range rounds to: up, none for a range that cannot be used, capped.
+    #[test]
+    fn a_tracking_range_rounds_up_and_a_bad_one_is_none() {
+        assert_eq!(override_blocks(None), None);
+        assert_eq!(override_blocks(Some(0.0)), Some(0));
+        assert_eq!(override_blocks(Some(20.2)), Some(21));
+        assert_eq!(override_blocks(Some(-1.0)), None);
+        assert_eq!(override_blocks(Some(f64::NAN)), None);
+        assert_eq!(override_blocks(Some(f64::INFINITY)), None);
+        assert_eq!(override_blocks(Some(1e30)), Some(1_000_000));
+    }
+
     #[test]
     fn entities_in_chunks_a_client_lacks_wait_for_them() {
         let mut level = Entities::default();
@@ -3069,6 +3584,143 @@ mod tests {
         assert!(c.trackers[0].is_tracking(9) && !c.trackers[1].is_tracking(9));
     }
 
+    /// A player hidden by a permission node (the hub's level `u8::MAX - 1`) is tracked by a viewer
+    /// the node grants; a profile refresh (`u8::MAX`, `Hub::tracker_hidden`) takes it out of that
+    /// viewer's world too, so the viewer gets it again with the new profile.
+    #[test]
+    fn a_profile_refresh_unpairs_a_node_granted_viewer_too() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut hidden = state(0.0);
+        (hidden.id, hidden.uuid, hidden.kind) = (9, 9, "minecraft:player".into());
+        hidden.hidden = Some(u8::MAX - 1);
+        c.trackers[1].set_sees_hidden([9].into_iter().collect());
+        c.tick(&mut level, &[&hidden]);
+        c.tick(&mut level, &[&hidden]);
+        assert!(!c.trackers[0].is_tracking(9) && c.trackers[1].is_tracking(9));
+        hidden.hidden = Some(u8::MAX);
+        c.tick(&mut level, &[&hidden]);
+        assert!(
+            !c.trackers[1].is_tracking(9),
+            "the refresh unpairs the granted viewer"
+        );
+        hidden.hidden = Some(u8::MAX - 1);
+        c.tick(&mut level, &[&hidden]);
+        assert!(c.trackers[1].is_tracking(9), "and pairs it again after");
+    }
+
+    /// `entity_set_visible_to`: an entity hidden from one client is tracked by the other and
+    /// by that client again once shown, whether it was hidden before or after being paired, and
+    /// whether the sweep skips whole cells or not.
+    #[test]
+    fn an_entity_hidden_from_one_client_is_tracked_by_the_others() {
+        for cells in [false, true] {
+            let mut level = Entities::default();
+            let mut c = Clients::new();
+            level.cells.off = !cells;
+            let zombie = state(0.0);
+            // Hidden before the first pass: only the second client is paired with it.
+            assert!(c.trackers[0].set_entity_hidden(1, true));
+            assert!(!c.trackers[0].set_entity_hidden(1, true), "already hidden");
+            c.moved = [true, true];
+            c.tick(&mut level, &[&zombie]);
+            c.tick(&mut level, &[&zombie]);
+            assert!(!c.trackers[0].is_tracking(7), "cells: {cells}");
+            assert!(c.trackers[1].is_tracking(7));
+            // Shown: the first client pairs with it on its next check.
+            assert!(c.trackers[0].set_entity_hidden(1, false));
+            c.moved = [true, false];
+            c.tick(&mut level, &[&zombie]);
+            assert!(c.trackers[0].is_tracking(7) && c.trackers[1].is_tracking(7));
+            // Hidden while tracked: removed from that client alone.
+            assert!(c.trackers[1].set_entity_hidden(1, true));
+            c.moved = [false, true];
+            c.tick(&mut level, &[&zombie]);
+            assert!(c.trackers[0].is_tracking(7) && !c.trackers[1].is_tracking(7));
+            assert!(c.trackers[1].entity_hidden(1) && !c.trackers[0].entity_hidden(1));
+            // Another entity is not affected.
+            let mut pig = state(0.0);
+            (pig.id, pig.uuid) = (8, 2);
+            c.tick(&mut level, &[&zombie, &pig]);
+            assert!(c.trackers[1].is_tracking(8));
+        }
+    }
+
+    /// `player_watch_entity_data`: the data kept for one client is put over what the game sends
+    /// that client (its pairing, which sent no data, and a later change), while the other
+    /// client gets the real values; letting go gives them back at the next change.
+    #[test]
+    fn data_kept_for_one_client_is_put_over_the_games_own() {
+        let data = |out: &[Vec<u8>]| -> Vec<Vec<(u8, i32, Value)>> {
+            out.iter()
+                .filter_map(|b| {
+                    let mut r = horizon_protocol::buf::Reader::new(b);
+                    let id = r.varint().ok()?;
+                    match play::Clientbound::decode(id, &b[r.position()..]).ok()? {
+                        play::Clientbound::SetEntityData(d) => Some(d.values),
+                        _ => None,
+                    }
+                })
+                .collect()
+        };
+        let kept = (0, serializer::BYTE, Value::Byte(0x40));
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let mut zombie = state(0.0);
+        assert!(!c.trackers[0].watch_entity_data(1, Some(vec![kept.clone()])));
+        c.moved = [true, true];
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(data(&c.out[0]), vec![vec![kept.clone()]], "pairing");
+        assert!(data(&c.out[1]).is_empty());
+        c.moved = [false; 2];
+        c.tick(&mut level, &[&zombie]);
+        // A change of the flags byte and another entry: the kept byte stays, the rest is real.
+        zombie.meta = vec![
+            (0, serializer::BYTE, Value::Byte(2)),
+            (9, serializer::FLOAT, Value::Float(3.0)),
+        ];
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(
+            data(&c.out[0]),
+            vec![vec![
+                kept.clone(),
+                (9, serializer::FLOAT, Value::Float(3.0))
+            ]]
+        );
+        assert_eq!(
+            data(&c.out[1]),
+            vec![vec![
+                (0, serializer::BYTE, Value::Byte(2)),
+                (9, serializer::FLOAT, Value::Float(3.0))
+            ]]
+        );
+        // Let go: the next change is the real one again.
+        assert!(c.trackers[0].watch_entity_data(1, None));
+        assert!(!c.trackers[0].watch_entity_data(1, None));
+        zombie.meta[0].2 = Value::Byte(0);
+        c.tick(&mut level, &[&zombie]);
+        assert_eq!(
+            data(&c.out[0]),
+            vec![vec![(0, serializer::BYTE, Value::Byte(0))]]
+        );
+    }
+
+    /// A client's fake entity ids are far above the level's, each one is its own, the client
+    /// holds a limited number, and a dropped one can be told apart from one never held.
+    #[test]
+    fn fake_entity_ids_are_apart_and_limited() {
+        let mut t = Tracker::default();
+        let first = t.client_entity_add().unwrap();
+        let second = t.client_entity_add().unwrap();
+        assert!(first >= CLIENT_ENTITY_BASE && second != first);
+        assert!(t.client_entity_held(first) && !t.client_entity_held(first + 100));
+        assert!(t.client_entity_drop(first) && !t.client_entity_drop(first));
+        while t.client_entity_add().is_some() {}
+        assert_eq!(t.client_entities.len(), CLIENT_ENTITY_MAX);
+        assert!(t.client_entity_drop(second));
+        assert!(t.client_entity_add().is_some());
+    }
+
     #[test]
     fn pairing_and_unpairing_are_kept_for_the_game() {
         let mut level = Entities::default();
@@ -3132,5 +3784,252 @@ mod tests {
             matches!(paired, Some(play::Clientbound::AddEntity(ref a)) if a.id == 1),
             "{paired:?}"
         );
+    }
+    /// `entity_set_disguise`: the clients tracking an entity lose it and are paired with it again,
+    /// their tracking stopping and starting, and another entity is left alone.
+    #[test]
+    fn a_changed_disguise_sends_the_entity_to_its_trackers_again() {
+        let mut level = Entities::default();
+        let mut c = Clients::new();
+        let zombie = state(0.0);
+        let mut pig = state(0.0);
+        (pig.id, pig.uuid) = (8, 2);
+        c.tick(&mut level, &[&zombie, &pig]);
+        c.tick(&mut level, &[&zombie, &pig]);
+        for t in &mut c.trackers {
+            t.take_events();
+        }
+        c.tick_repairing(&mut level, &[&zombie, &pig], &[1]);
+        let decoded = |bytes: &Vec<u8>| play::Clientbound::decode(i32::from(bytes[0]), &bytes[1..]);
+        for (i, t) in c.trackers.iter_mut().enumerate() {
+            assert!(t.is_tracking(7) && t.is_tracking(8));
+            let events: Vec<_> = t
+                .take_events()
+                .iter()
+                .map(|e| (e.start, e.entity))
+                .collect();
+            assert_eq!(events, [(false, 7), (true, 7)], "client {i}");
+            let packets: Vec<_> = c.out[i].iter().map(decoded).collect();
+            assert!(
+                matches!(&packets[0], Ok(play::Clientbound::RemoveEntities(r)) if r.ids == [7]),
+                "{packets:?}"
+            );
+            assert!(
+                packets
+                    .iter()
+                    .any(|p| matches!(p, Ok(play::Clientbound::AddEntity(a)) if a.id == 7)),
+                "{packets:?}"
+            );
+            assert!(
+                !packets
+                    .iter()
+                    .any(|p| matches!(p, Ok(play::Clientbound::AddEntity(a)) if a.id == 8)),
+                "the pig was not touched"
+            );
+        }
+    }
+
+    #[test]
+    fn sparse_held_reset_prevents_chunk_leakage_across_viewers_in_same_worker_chunk() {
+        // 8 viewers all processed in a single 16-viewer `par_chunks_mut` worker chunk:
+        // overlapping, disjoint, and empty chunk sets so any leaked `1` (not held) or
+        // `2` (held) from viewer `i` to viewer `i + 1` causes an immediate mismatch.
+        let entity_chunks = [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (2, 0)];
+        let mut all: Vec<EntityState> = entity_chunks
+            .iter()
+            .enumerate()
+            .flat_map(|(ci, &(cx, cz))| {
+                (0..3).map(move |j| {
+                    let id = 100 + (ci as i32) * 10 + j;
+                    let mut e = state(f64::from(cx * 16 + 4 + j * 2));
+                    e.id = id;
+                    e.uuid = id as u128;
+                    e.position[2] = f64::from(cz * 16 + 8);
+                    e
+                })
+            })
+            .collect();
+
+        // Include each viewer's own stationary entity in `all` so after tick 0 `states`
+        // finds `v.entity_id` with `!is_moved[s.index]`, making `all == false` on tick 2 and
+        // exercising both incremental branches (dense `seen.len() * 4 > probes.len()` and sparse
+        // `seen.len() * 4 <= probes.len()`) with `Some(&mut touched)`.
+        for k in 0..8 {
+            let id = 1 + k;
+            let mut e = state(8.0);
+            e.id = id;
+            e.uuid = id as u128;
+            e.position[2] = 8.0;
+            all.push(e);
+        }
+
+        let viewer_chunk_sets: Vec<crate::fast_hash::FxHashSet<(i32, i32)>> = vec![
+            [(0, 0), (1, 0)].into_iter().collect(),
+            [(-1, 0), (0, 1)].into_iter().collect(), // disjoint from viewer 0
+            [(0, 0), (-1, 0), (2, 0)].into_iter().collect(), // overlaps 0 and 1
+            crate::fast_hash::FxHashSet::default(),  // empty
+            [(0, 0), (1, 0), (-1, 0), (0, 1), (0, -1), (2, 0)]
+                .into_iter()
+                .collect(), // all chunks (dense incremental branch)
+            [(0, -1)].into_iter().collect(), // single chunk after full-set viewer (sparse incremental branch)
+            [(1, 0), (2, 0)].into_iter().collect(),
+            [(0, 0)].into_iter().collect(),
+        ];
+
+        let mut level = Entities::default();
+        let mut trackers: Vec<Tracker> = (0..viewer_chunk_sets.len())
+            .map(|_| Tracker::default())
+            .collect();
+        let mut outs: Vec<Vec<crate::lan::Body>> = vec![Vec::new(); viewer_chunk_sets.len()];
+
+        for tick in 0..4 {
+            // Move one entity into a different chunk on tick 2 to exercise both incremental paths.
+            if tick == 2 {
+                all[0].position[0] = 36.0; // moves from (0, 0) to (2, 0)
+            }
+            let refs: Vec<&EntityState> = all.iter().collect();
+            for out in &mut outs {
+                out.clear();
+            }
+            let mut viewers: Vec<Viewer> = trackers
+                .iter_mut()
+                .zip(outs.iter_mut())
+                .zip(&viewer_chunk_sets)
+                .enumerate()
+                .map(|(k, ((tracker, out), chunks))| Viewer {
+                    entity_id: 1 + k as i32,
+                    horizon: true,
+                    sources: None,
+                    spectator: false,
+                    permission: 0,
+                    moved: tick == 0 || (tick == 1 && k % 2 == 0),
+                    position: [8.0, 64.0, 8.0],
+                    view_distance: 8,
+                    chunks,
+                    tracker,
+                    out,
+                    gone: None,
+                })
+                .collect();
+            level.tick(&refs, &Riding::default(), &mut viewers, |_| Some(5));
+
+            // Compare each viewer's tracked set against the fresh-per-viewer oracle.
+            for (k, (tracker, chunks)) in trackers.iter().zip(&viewer_chunk_sets).enumerate() {
+                let viewer_id = 1 + k as i32;
+                let mut expected: Vec<i32> = all
+                    .iter()
+                    .filter(|e| {
+                        if e.id == viewer_id {
+                            return false;
+                        }
+                        let c = (
+                            (e.position[0].floor() as i32) >> 4,
+                            (e.position[2].floor() as i32) >> 4,
+                        );
+                        chunks.contains(&c)
+                    })
+                    .map(|e| e.id)
+                    .collect();
+                expected.sort_unstable();
+                let mut actual: Vec<i32> = tracker.seen.keys().copied().collect();
+                actual.sort_unstable();
+                assert_eq!(actual, expected, "tick {tick}, viewer {k}");
+            }
+        }
+    }
+
+    #[test]
+    fn starts_scratch_does_not_leak_when_viewer_is_removed_between_ticks() {
+        let chunks_a: crate::fast_hash::FxHashSet<(i32, i32)> = [(0, 0)].into_iter().collect();
+        let chunks_b: crate::fast_hash::FxHashSet<(i32, i32)> = [(2, 0)].into_iter().collect();
+        let mut level = Entities::default();
+        let mut trackers = [Tracker::default(), Tracker::default()];
+        let mut outs: [Vec<crate::lan::Body>; 2] = [Vec::new(), Vec::new()];
+
+        let mut entities: Vec<EntityState> = (0..4)
+            .map(|i| {
+                let mut e = state(4.0 + f64::from(i));
+                e.id = 10 + i;
+                e.uuid = (10 + i) as u128;
+                e
+            })
+            .collect();
+        let mut far = state(36.0);
+        far.id = 50;
+        far.uuid = 50;
+        entities.push(far);
+
+        // Tick 1: viewer 0 sees chunk (0, 0) (ids 10..=13); viewer 1 sees chunk (2, 0) (id 50).
+        {
+            let refs: Vec<&EntityState> = entities.iter().collect();
+            let (t0, t1) = trackers.split_at_mut(1);
+            let (o0, o1) = outs.split_at_mut(1);
+            let mut viewers = vec![
+                Viewer {
+                    entity_id: 1,
+                    horizon: true,
+                    sources: None,
+                    spectator: false,
+                    permission: 0,
+                    moved: true,
+                    position: [8.0, 64.0, 8.0],
+                    view_distance: 4,
+                    chunks: &chunks_a,
+                    tracker: &mut t0[0],
+                    out: &mut o0[0],
+                    gone: None,
+                },
+                Viewer {
+                    entity_id: 2,
+                    horizon: true,
+                    sources: None,
+                    spectator: false,
+                    permission: 0,
+                    moved: true,
+                    position: [36.0, 64.0, 8.0],
+                    view_distance: 4,
+                    chunks: &chunks_b,
+                    tracker: &mut t1[0],
+                    out: &mut o1[0],
+                    gone: None,
+                },
+            ];
+            level.tick(&refs, &Riding::default(), &mut viewers, |_| Some(5));
+        }
+        assert_eq!(trackers[0].seen.len(), 4);
+        assert_eq!(
+            trackers[1].seen.keys().copied().collect::<Vec<_>>(),
+            vec![50]
+        );
+
+        // Tick 2: remove viewer 0 so viewer 1 shifts into slot 0 of `starts_scratch`, and add a
+        // new entity in chunk (2, 0). Viewer 1 must track only (2, 0) entities (50 and 99), with
+        // no stale starts leaked from viewer 0's previous slot-0 entries.
+        let mut extra = state(38.0);
+        extra.id = 99;
+        extra.uuid = 99;
+        entities.push(extra);
+        outs[1].clear();
+        {
+            let refs: Vec<&EntityState> = entities.iter().collect();
+            let mut viewers = vec![Viewer {
+                entity_id: 2,
+                horizon: true,
+                sources: None,
+                spectator: false,
+                permission: 0,
+                moved: true,
+                position: [36.0, 64.0, 8.0],
+                view_distance: 4,
+                chunks: &chunks_b,
+                tracker: &mut trackers[1],
+                out: &mut outs[1],
+                gone: None,
+            }];
+            level.tick(&refs, &Riding::default(), &mut viewers, |_| Some(5));
+        }
+        let mut actual: Vec<i32> = trackers[1].seen.keys().copied().collect();
+        actual.sort_unstable();
+        assert_eq!(actual, vec![50, 99]);
     }
 }

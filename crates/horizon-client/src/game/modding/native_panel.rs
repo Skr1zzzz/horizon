@@ -37,6 +37,7 @@ pub(super) enum BrowserTooltip {
     Text(String),
     Stack(ItemStack),
     Fluid(mod_api::FluidStack),
+    Lines(Vec<(horizon_client::text::Text, u32)>),
 }
 
 /// Whose panel it is: a native mod's id.
@@ -94,6 +95,24 @@ impl Panel {
             PanelStyle::RecipeBook => self.styles.remove(mod_id),
             _ => self.styles.insert(mod_id.to_owned(), style),
         };
+    }
+    /// `panel_search`: replaces the search box text (cut to 50 chars) if `mod_id` owns the panel.
+    pub(super) fn set_search(&mut self, mod_id: &str, text: &str) {
+        let owned = self
+            .native
+            .as_ref()
+            .is_some_and(|s| s.owner.native_id() == mod_id);
+        if !owned {
+            return;
+        }
+        let search = self.search.get_or_insert_with(|| {
+            let mut edit = EditBox::new(0.0, 0.0, 0.0, 0.0);
+            edit.max_length = 50;
+            edit.focused = false;
+            edit
+        });
+        let truncated: String = text.chars().take(50).collect();
+        search.set_value(&truncated);
     }
     /// How `owner`'s panel looks: Horizon's own Recipes panel is the viewer's.
     fn style(&self, owner: &Owner) -> PanelStyle {
@@ -223,6 +242,21 @@ impl Layout {
             (self.grid.0 + self.width() - 12.0, self.arrows_y),
         ]
     }
+    #[cfg(test)]
+    pub(super) fn for_test(columns: usize, search_y: f32) -> Self {
+        let width = columns as f32 * SLOT;
+        Self {
+            area: [0.0, 0.0, width, search_y + 20.0],
+            grid: (0.0, 20.0),
+            columns,
+            rows: 8,
+            arrows_y: 0.0,
+            search: [0.0, search_y, width, 16.0],
+            settings: None,
+            classic: false,
+            nav: (0.0, width),
+        }
+    }
 }
 
 /// The classic look's parts (`PanelStyle::Classic`, JEI 1.12's
@@ -326,6 +360,26 @@ impl Game<'_> {
     pub(in crate::game) fn panel_style(&mut self, mod_id: &str, style: PanelStyle) {
         self.panel.set_style(mod_id, style);
     }
+    /// Replaces mod `mod_id`'s item panel search box text (cut to 50 chars). Only the panel's
+    /// current owner may set it; the owning mod hears `panel_event Search(text)` on the next draw.
+    pub(in crate::game) fn panel_search(&mut self, mod_id: &str, text: &str) {
+        self.panel.set_search(mod_id, text);
+    }
+    /// Shows these recipes in mod `mod_id`'s panel instead of its items
+    /// (`RecipesClientHost::panel_recipes`), as `native_panel_recipes` does
+    /// for a mixin bundle: the same page, cut to the same limits.
+    pub(in crate::game) fn panel_recipes(
+        &mut self,
+        mod_id: &str,
+        title: &str,
+        tabs: Vec<BrowserStack>,
+        tab: u32,
+        views: Vec<mod_api::RecipeView>,
+    ) {
+        let views = views.into_iter().map(Into::into).collect();
+        let page = RecipePage::new(title, tabs, tab, views);
+        self.panel.show_recipes(mod_id, page);
+    }
     fn browser_batch(&self) -> Option<HudBatch> {
         let r = self.renderer.as_ref()?;
         Some(HudBatch::new(
@@ -360,9 +414,17 @@ impl Game<'_> {
             self.panel.stacks = stacks;
             // The same title again (the mod updating its buttons) keeps the page.
             let old = self.panel.recipes.take();
-            self.panel.recipes = shown
-                .as_ref()
-                .map(|shown| super::native_panel_recipes::Pages::new(items, shown, old));
+            let atlas = &self.gui.atlas;
+            let names = &self.pack.names;
+            self.panel.recipes = shown.as_ref().map(|shown| {
+                super::native_panel_recipes::Pages::new(
+                    items,
+                    shown,
+                    old,
+                    |id| names.display_item(id),
+                    |text| atlas.font.width(text),
+                )
+            });
             self.panel.of = Some(of.clone());
         }
         Some(of.0)
@@ -470,8 +532,7 @@ impl Game<'_> {
             if let Some((_, sent, stack)) = self.recipe_tab_hovered(layout) {
                 return Some((sent, stack));
             }
-            let (_, _, sent, stack) = self.recipe_slot_hovered(layout)?;
-            return Some((sent, stack));
+            return self.recipe_pointed_stack(layout);
         }
         let (index, stack) = self.browser_hovered(layout)?;
         let items = &self.panel_shown()?.items;
@@ -640,6 +701,8 @@ impl Game<'_> {
     /// overlay phase. The carried stack belongs to the enclosing screen.
     pub(super) fn draw_mod_browser(&mut self, batch: &mut HudBatch) -> Option<BrowserTooltip> {
         self.browser_sync()?;
+        self.browser_searched();
+        self.browser_sync()?;
         let layout = self.browser_layout(batch)?;
         let cursor = self.cursor;
         if self.panel.recipes.is_some() {
@@ -669,7 +732,12 @@ impl Game<'_> {
             rgba(224, 224, 224, 255)
         };
         let mut search = search.clone();
-        search.draw_with_skin(batch, &self.gui.atlas, None, skin);
+        // The classic layout overlaps the search box and the settings button
+        // by a pixel, and the press handles settings first there: the button
+        // must not read as editable text.
+        let hovered = search.hovered_at(cursor)
+            && layout.settings.is_none_or(|rect| !inside(cursor, rect));
+        search.draw_with_skin_hovered(batch, &self.gui.atlas, None, skin, hovered);
         self.panel.search = Some(search);
         if let Some(rect @ [x, y, width, height]) = layout.settings {
             let hovered = inside(cursor, rect);
@@ -709,11 +777,12 @@ impl Game<'_> {
         }
         if self.carried.is_some() {
             None
+        } else if self.panel.recipes.is_some() {
+            self.recipe_panel_tooltip(&layout)
         } else if let Some(stack) = self.browser_pointed_stack(&layout) {
             Some(BrowserTooltip::Stack(stack.1))
         } else {
-            self.recipe_fluid_hovered(&layout)
-                .map(BrowserTooltip::Fluid)
+            None
         }
     }
 
@@ -731,6 +800,9 @@ impl Game<'_> {
             }
             BrowserTooltip::Fluid(fluid) => {
                 self.draw_fluid_tooltip(batch, &fluid, self.cursor.0, self.cursor.1);
+            }
+            BrowserTooltip::Lines(lines) => {
+                self.draw_tooltip_lines(batch, &lines, self.cursor.0, self.cursor.1);
             }
         }
     }
@@ -962,6 +1034,7 @@ pub(super) fn browser_stack(
         })
     };
     Some(ItemStack {
+        stack_id: horizon_core::provenance::StackId::NONE,
         item: item.into(),
         count: s.count.clamp(1, 99),
         damage,
@@ -1016,6 +1089,24 @@ mod tests {
                 .collect(),
             fluid_inputs: vec![fluid("minecraft:water", 1000); 10],
             fluid_outputs: vec![fluid("minecraft:lava", 250)],
+            extra_inputs: vec![
+                mod_api::RecipeWell::new(
+                    mod_api::WellIcon::Sprite {
+                        name: "test:energy".into(),
+                        tint: 0xFF00CCFF,
+                    },
+                    1000,
+                )
+                .with_unit("FE");
+                10
+            ],
+            extra_outputs: vec![mod_api::RecipeWell::new(
+                mod_api::WellIcon::Sprite {
+                    name: "test:gas".into(),
+                    tint: 0xFF88FF44,
+                },
+                50,
+            )],
             note: String::new(),
             action: Some(true),
         }
@@ -1151,6 +1242,7 @@ mod tests {
             [(1, None), (1, Some(100.0)), (1, None), (1, None)]
         );
         assert_eq!((r.fluid_inputs.len(), r.fluid_outputs.len()), (8, 1));
+        assert_eq!((r.extra_inputs.len(), r.extra_outputs.len()), (8, 1));
 
         // Another mod clearing its own (empty) panel leaves this one.
         panel.show_items("other", Vec::new());
@@ -1210,5 +1302,33 @@ mod tests {
             panel.shown(|_| true).is_none(),
             "an empty list cannot take ownership"
         );
+    }
+
+    #[test]
+    fn panel_search_updates_only_for_owner_and_truncates_to_fifty_chars() {
+        keys();
+        let mut panel = Panel::default();
+        // No owner yet: ignored.
+        panel.set_search("recipes", "iron");
+        assert!(panel.search.is_none());
+
+        panel.show_items("recipes", vec![stack("minecraft:stone")]);
+        // Non-owner cannot overwrite the panel's search text.
+        panel.set_search("other", "gold");
+        assert!(panel.search.is_none());
+
+        // Owner sets the search text and leaves it pending for the next draw (`value != sent`).
+        panel.set_search("recipes", "iron");
+        assert_eq!(panel.search.as_ref().unwrap().value, "iron");
+        assert_ne!(panel.search.as_ref().unwrap().value, panel.sent);
+
+        // Overlong queries are truncated to 50 characters.
+        let long_query = "a".repeat(65);
+        panel.set_search("recipes", &long_query);
+        assert_eq!(panel.search.as_ref().unwrap().value, "a".repeat(50));
+
+        // Non-owner still cannot overwrite an existing search box.
+        panel.set_search("other", "diamond");
+        assert_eq!(panel.search.as_ref().unwrap().value, "a".repeat(50));
     }
 }

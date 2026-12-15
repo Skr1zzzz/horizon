@@ -12,7 +12,7 @@ use horizon_client::{
     snbt,
     text::{self, ClickEvent, InlineObject, Style, Text},
 };
-use horizon_core::nbt::{JavaString, Tag};
+use horizon_core::{identifier::Identifier, nbt::Tag};
 use horizon_gameplay::commands::profiler::filename_date_time;
 use horizon_protocol::packets::{
     Empty,
@@ -32,9 +32,8 @@ pub(in crate::game) struct ProfileFetch {
 
 /// `ResolvableProfile.CODEC` of a resolved profile as NBT (`id` as an int
 /// array, `name`, and `properties` only when there are some, each with its
-/// `signature` only when signed), and the same as the JSON a head object
-/// draws from.
-fn encode_profile(profile: &ResolvedProfile) -> (Tag, serde_json::Value) {
+/// `signature` only when signed).
+fn encode_profile(profile: &ResolvedProfile) -> Tag {
     let ints = [
         (profile.id >> 96) as i32,
         (profile.id >> 64) as i32,
@@ -45,27 +44,32 @@ fn encode_profile(profile: &ResolvedProfile) -> (Tag, serde_json::Value) {
         ("id", Tag::IntArray(ints.to_vec())),
         ("name", Tag::String(profile.name.as_str().into())),
     ];
-    let mut json = serde_json::json!({ "id": ints, "name": profile.name });
     if !profile.properties.is_empty() {
-        let mut list = Vec::new();
-        let mut json_list = Vec::new();
-        for (name, value, signature) in &profile.properties {
-            let mut entry = vec![
-                ("name", Tag::String(name.as_str().into())),
-                ("value", Tag::String(value.as_str().into())),
-            ];
-            let mut j = serde_json::json!({ "name": name, "value": value });
-            if let Some(signature) = signature {
-                entry.push(("signature", Tag::String(signature.as_str().into())));
-                j["signature"] = signature.clone().into();
-            }
-            list.push(Tag::compound(entry));
-            json_list.push(j);
-        }
+        let list = profile
+            .properties
+            .iter()
+            .map(|(name, value, signature)| {
+                let mut entry = vec![
+                    ("name", Tag::String(name.as_str().into())),
+                    ("value", Tag::String(value.as_str().into())),
+                ];
+                if let Some(signature) = signature {
+                    entry.push(("signature", Tag::String(signature.as_str().into())));
+                }
+                Tag::compound(entry)
+            })
+            .collect();
         fields.push(("properties", Tag::List(list)));
-        json["properties"] = json_list.into();
     }
-    (Tag::compound(fields), json)
+    Tag::compound(fields)
+}
+/// `PlayerSprite.defaultFallback`: `[<name> head]`, or `[unknown player head]`
+/// for a profile with no name.
+fn head_fallback(profile: &Tag) -> String {
+    match profile.get("name") {
+        Some(Tag::String(name)) => format!("[{} head]", name.to_string_lossy()),
+        _ => "[unknown player head]".to_owned(),
+    }
 }
 #[cfg(test)]
 mod fetchprofile_tests {
@@ -77,9 +81,8 @@ mod fetchprofile_tests {
             name: "Steve".into(),
             properties: Vec::new(),
         };
-        let (tag, json) = encode_profile(&profile);
+        let tag = encode_profile(&profile);
         assert_eq!(snbt::to_snbt(&tag), "{id:[I;1,2,3,4],name:\"Steve\"}");
-        assert!(json.get("properties").is_none());
     }
     #[test]
     fn properties_keep_the_signature_only_when_signed() {
@@ -91,7 +94,7 @@ mod fetchprofile_tests {
                 ("other".into(), "w".into(), None),
             ],
         };
-        let (tag, _) = encode_profile(&profile);
+        let tag = encode_profile(&profile);
         assert_eq!(
             snbt::to_snbt(&tag),
             "{id:[I;0,0,0,1],name:\"Alex\",properties:[{name:\"textures\",signature:\"s\",value:\"v\"},{name:\"other\",value:\"w\"}]}"
@@ -109,6 +112,9 @@ pub(in crate::game) struct CommandExtras {
     /// `/spectate` for a guest: connection and the camera's network id
     /// (None to stop), taken in the guests' tick.
     pub camera_requests: Vec<(u32, Option<i32>)>,
+    /// The spectators of entities that went through a portal, taken along in
+    /// the guests' tick (`Entity.teleportSpectators`).
+    pub camera_travels: Vec<super::super::server_travel::CameraTravel>,
     /// ServerPlayer.postEffects, in insertion order.
     pub post_effects: Vec<String>,
     /// MinecraftServer's tick profiler (`/debug start`): when it started and
@@ -120,7 +126,7 @@ pub(in crate::game) struct CommandExtras {
     pub profile_fetches: Vec<ProfileFetch>,
     /// The `/jfr start` recording: when it started and the tick count then.
     pub jfr: Option<(Instant, u64, String)>,
-    /// Waypoint icons changed by `/waypoint modify`.
+    /// Local player and entity icons. Guests carry their own across region transfers.
     pub waypoint_icons: HashMap<Target, Icon>,
     /// `/datapack disable vanilla` took the built-in pack out of the selection.
     pub vanilla_disabled: bool,
@@ -180,7 +186,7 @@ impl Game<'_> {
         if target == Some(player) {
             return Err(err("commands.spectate.self", &[]));
         }
-        if !self.spectator() {
+        if !self.target_spectator(player) {
             return Err(tr_error(
                 "commands.spectate.not_spectator",
                 &[self.target_name(player)],
@@ -355,17 +361,12 @@ impl Game<'_> {
         }
     }
     pub(in crate::game) fn waypoint_icon(&self, t: Target) -> Icon {
-        self.cmds
-            .waypoint_icons
-            .get(&self.waypoint_target(t))
-            .cloned()
-            // The player's own icon comes back from their saved `locator_bar_icon`.
-            .or_else(|| {
-                (t == Target::Player)
-                    .then(|| Self::waypoint_icon_from_saved(self.level.player_extra.as_ref()))
-                    .flatten()
-            })
-            .unwrap_or_default()
+        match self.waypoint_target(t) {
+            Target::Guest(conn) => self.command_guest(conn).map(|g| &g.waypoint_icon),
+            other => self.cmds.waypoint_icons.get(&other),
+        }
+        .cloned()
+        .unwrap_or_default()
     }
     /// `WaypointArgument.getWaypoint`.
     fn waypoint_arg(&mut self, ctx: &Context) -> R<Target> {
@@ -442,12 +443,12 @@ impl Game<'_> {
         let style_literal = ctx.literals.iter().any(|l| l == "style");
         let message = if style_literal {
             icon.style = if ctx.literals.iter().any(|l| l == "reset") {
-                "minecraft:default".into()
+                Icon::default().style
             } else {
-                match ctx.get("style") {
-                    Some(Arg::Resource(s)) => s.clone(),
-                    _ => "minecraft:default".into(),
-                }
+                let Some(Arg::Resource(style)) = ctx.get("style") else {
+                    return Err(err("argument.id.invalid", &[]));
+                };
+                Identifier::parse(style).map_err(|_| err("argument.id.invalid", &[]))?
             };
             Text::translate("commands.waypoint.modify.style", &[])
         } else if ctx.literals.iter().any(|l| l == "reset") {
@@ -482,11 +483,19 @@ impl Game<'_> {
     }
     /// `WaypointCommand.mutateIcon`: untrack, change, track again.
     pub(in crate::game) fn set_waypoint_icon(&mut self, t: Target, icon: Icon) {
-        if t == Target::Player {
-            Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
-        }
         let t = self.waypoint_target(t);
-        self.cmds.waypoint_icons.insert(t, icon);
+        if let Target::Guest(conn) = t {
+            // The guest's saved compound is lent out during a turn. Project the live
+            // icon when saving the guest, not into whichever compound is here now.
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.update_guest(conn, |g| g.waypoint_icon = icon);
+            }
+        } else {
+            if t == Target::Player {
+                Self::save_waypoint_icon(&icon, &mut self.level.player_extra);
+            }
+            self.cmds.waypoint_icons.insert(t, icon);
+        }
         self.waypoint_transmitters();
         if let Some(tracked) = self.cmds.waypoints.as_mut() {
             tracked.retain(|x| *x != t);
@@ -705,33 +714,39 @@ impl Game<'_> {
 
     // ---- /kick ----------------------------------------------------------
 
-    /// `KickCommand.kickPlayers`: only guests of a published world can be
-    /// kicked; the owner never.
+    /// `KickCommand.kickPlayers`: the players the selector finds, only on a
+    /// published world, and the owner never.
     pub(super) fn cmd_kick(&mut self, ctx: &Context) -> R<i32> {
         let selector = match ctx.get("targets") {
             Some(Arg::Entity(s)) => Some(s.clone()),
             _ => None,
         };
-        // EntityArgument.getPlayers runs before the published check.
-        let host = self.entities(ctx, "targets", true).unwrap_or_default();
-        let guests: Vec<(u32, String)> = match (&self.lan, &selector) {
-            (Some(lan), Some(s)) => lan
-                .hub
-                .guests
-                .iter()
-                .filter(|g| {
-                    (g.participates_online() || g.is_fake())
-                        && lan.hub.singleplayer_owner != Some(g.uuid)
-                })
-                .filter(|g| match &s.player_name {
-                    Some(name) => g.name.eq_ignore_ascii_case(name),
-                    None => s.kind == 'a' || s.kind == 'e',
-                })
-                .map(|g| (g.conn, g.name.clone()))
-                .collect(),
-            _ => Vec::new(),
-        };
-        if host.is_empty() && guests.is_empty() {
+        // EntityArgument.getPlayers, and its not-found error, run before the
+        // published check.
+        let mut targets = self.entities(ctx, "targets", true).unwrap_or_default();
+        // A connectionless player a mod made (`Host::fake_player`) is no
+        // selector's player (`PlayerList`), though `/kick` reaches it as it
+        // reaches a guest. For a named target this is only a fallback: when
+        // the selector already found a real player of that name, a fake
+        // sharing the name is a different identity and is not kicked too.
+        let named_hit = selector
+            .as_ref()
+            .is_some_and(|s| s.player_name.is_some())
+            && !targets.is_empty();
+        if let (Some(s), false) = (&selector, named_hit) {
+            targets.extend(
+                self.lan
+                    .iter()
+                    .flat_map(|lan| lan.hub.guests.iter())
+                    .filter(|g| g.is_fake())
+                    .filter(|g| match &s.player_name {
+                        Some(name) => g.name.eq_ignore_ascii_case(name),
+                        None => s.kind == 'a' || s.kind == 'e',
+                    })
+                    .map(|g| Target::Guest(g.conn)),
+            );
+        }
+        if targets.is_empty() {
             return Err(err("argument.entity.notfound.player", &[]));
         }
         if self.lan.is_none() || (self.serving() && self.published_port().is_none()) {
@@ -753,13 +768,40 @@ impl Game<'_> {
             )]),
         };
         let mut count = 0;
-        for (conn, name) in guests {
-            if let Some(lan) = self.lan.as_mut() {
+        for target in targets {
+            // A target is a guest of the hub: the one whose turn it is for the
+            // player in place, and none while the host's own player is in
+            // place (a LAN world's is the singleplayer owner).
+            let conn = match target {
+                Target::Guest(conn) => Some(conn),
+                Target::Player => self.lan_acting,
+                _ => None,
+            };
+            let Some(conn) = conn else { continue };
+            let Some((name, uuid)) = self.command_guest(conn).map(|g| (g.name.clone(), g.uuid))
+            else {
+                continue;
+            };
+            // KickCommand.kickPlayers: `isSingleplayerOwner` is never kicked,
+            // and a selector that found only them fails as if it found nobody.
+            if self
+                .lan
+                .as_ref()
+                .is_some_and(|l| l.hub.singleplayer_owner == Some(uuid))
+            {
+                continue;
+            }
+            if self.is_dedicated_server() {
+                // The dedicated server's kick event, as its console recorded
+                // it (`Game::kick_conn`).
+                self.kick_conn(conn, tag.clone());
+            } else if let Some(lan) = self.lan.as_mut() {
                 lan.hub.kick(conn, tag.clone());
             }
+            // `KickCommand.kickPlayers` names them by `Player.getDisplayName`.
             self.feedback(Text::translate(
                 "commands.kick.success",
-                &[Text::literal(name), reason.clone()],
+                &[self.player_text(&name, uuid), reason.clone()],
             ));
             count += 1;
         }
@@ -774,7 +816,7 @@ impl Game<'_> {
     /// `FetchProfileCommand.resolveName` and `resolveId`: the lookup runs on
     /// background threads (`Util.nonCriticalIoPool`, here the cached profile
     /// resolver's), and the answer is reported by a later tick;
-    /// `printForEntity` reports the player's own profile at once.
+    /// `printForEntity` reports an avatar's own profile at once.
     pub(super) fn cmd_fetchprofile(&mut self, ctx: &Context) -> R<i32> {
         if ctx.literals.iter().any(|l| l == "name") {
             let name = match ctx.get("name") {
@@ -805,25 +847,79 @@ impl Game<'_> {
             return Ok(1);
         }
         let t = self.one_entity(ctx, "entity", false)?;
-        if t != Target::Player {
+        self.print_for_entity(t)
+    }
+    /// `FetchProfileCommand.printForEntity`: an avatar (a player or a
+    /// mannequin) reports its own profile; any other entity has none.
+    fn print_for_entity(&mut self, t: Target) -> R<i32> {
+        if !self.print_for_avatar(t) {
             return Err(tr_error(
                 "commands.fetchprofile.no_profile",
                 &[self.target_name(t)],
             ));
         }
-        // The player in place: a guest's own profile while their command runs.
-        let id = horizon_client::lan::playerdata::ints_uuid(self.acting_uuid());
-        let name = self.acting_player_name().to_owned();
-        self.report_resolved_profile(
-            "commands.fetchprofile.entity.success",
-            Text::literal(&name),
-            &ResolvedProfile {
-                id,
-                name,
-                properties: Vec::new(),
-            },
-        );
         Ok(1)
+    }
+    /// `Avatar.getProfile` as `ResolvableProfile.CODEC` encodes it, or None for
+    /// an entity that is no avatar. A player's is its resolved login profile
+    /// (`ResolvableProfile.createResolved(getGameProfile())`: id, name and the
+    /// skin's signed properties); a mannequin's is the `DATA_PROFILE` it was
+    /// given, as it saves it (`{}` for `DEFAULT_PROFILE`).
+    pub(super) fn avatar_profile(&self, t: Target) -> Option<Tag> {
+        // A guest's `getGameProfile`: the properties its player list entry publishes, which
+        // for the integrated server's owner (who logs in with none) are the signed-in
+        // account's, with a mod's overrides by name.
+        let guest_profile = |conn: u32| {
+            let host = self.lan.as_ref()?;
+            let i = host.hub.guests.iter().position(|g| g.conn == conn)?;
+            let g = &host.hub.guests[i];
+            Some(ResolvedProfile {
+                id: g.uuid,
+                name: g.name.clone(),
+                properties: host
+                    .hub
+                    .listed_profile_properties(i)
+                    .into_iter()
+                    .map(|p| (p.name, p.value, p.signature))
+                    .collect(),
+            })
+        };
+        let profile = match t {
+            // The player in place: a guest's own login profile while their
+            // command runs.
+            Target::Player => match self.lan_acting.and_then(guest_profile) {
+                Some(profile) => profile,
+                None => ResolvedProfile {
+                    id: horizon_client::lan::playerdata::ints_uuid(self.acting_uuid()),
+                    name: self.acting_player_name().to_owned(),
+                    properties: Vec::new(),
+                },
+            },
+            Target::Guest(conn) => guest_profile(conn)?,
+            Target::Mob(id) => {
+                let m = self.mobs.iter().find(|m| m.id == id)?;
+                if m.species() != horizon_client::mobs::Species::Mannequin {
+                    return None;
+                }
+                return Some(m.profile.as_ref().map_or_else(
+                    || Tag::Compound(Default::default()),
+                    horizon_client::entity_nbt::profile_nbt,
+                ));
+            }
+            _ => return None,
+        };
+        Some(encode_profile(&profile))
+    }
+    /// `FetchProfileCommand.printForAvatar`: an avatar's own profile under its
+    /// display name (`Avatar.getDisplayName`), reported as
+    /// `reportResolvedProfile` does. False for an entity that is no avatar.
+    pub(super) fn print_for_avatar(&mut self, t: Target) -> bool {
+        let Some(profile) = self.avatar_profile(t) else {
+            return false;
+        };
+        let name = self.target_name(t);
+        self.report_resolved_profile("commands.fetchprofile.entity.success", name, profile);
+        true
     }
     /// The answers of the profile lookups that have come in
     /// (`server.execute(() -> result.ifPresentOrElse(...))`).
@@ -834,12 +930,12 @@ impl Game<'_> {
         self.cmds
             .profile_fetches
             .iter()
-            .any(|f| matches!(resolver.state(&f.key), Resolve::Pending))
+            .any(|f| matches!(resolver.state_for_game(&f.key), Resolve::Pending))
     }
     fn tick_profile_fetches(&mut self) {
         let fetches = std::mem::take(&mut self.cmds.profile_fetches);
         for fetch in fetches {
-            let state = self.skin_profiles.borrow_mut().state(&fetch.key);
+            let state = self.skin_profiles.borrow_mut().state_for_game(&fetch.key);
             match state {
                 Resolve::Pending => self.cmds.profile_fetches.push(fetch),
                 Resolve::Done(result) => {
@@ -848,7 +944,7 @@ impl Game<'_> {
                         Some(profile) => self.report_resolved_profile(
                             &format!("commands.fetchprofile.{}.success", fetch.kind),
                             fetch.argument,
-                            &profile,
+                            encode_profile(&profile),
                         ),
                         None => self.command_failure(Text::translate(
                             &format!("commands.fetchprofile.{}.failure", fetch.kind),
@@ -860,17 +956,18 @@ impl Game<'_> {
             }
         }
     }
+    /// The profile of the guest `conn`, a player an operator picked with
+    /// `include_data` (`handlePickItemFromEntity` calls `printForAvatar`).
+    pub(in crate::game) fn report_guest_avatar_profile(&mut self, conn: u32) {
+        self.print_for_avatar(Target::Guest(conn));
+    }
     /// `FetchProfileCommand.reportResolvedProfile`: the profile as
     /// `ResolvableProfile.CODEC` encodes it (`id`, `name`, and `properties`
     /// only when there are some), four clickable actions and the head object,
     /// sent with `sendSuccess(..., false)`.
-    fn report_resolved_profile(
-        &mut self,
-        message_id: &str,
-        argument: Text,
-        profile: &ResolvedProfile,
-    ) {
-        let (profile_tag, json) = encode_profile(profile);
+    fn report_resolved_profile(&mut self, message_id: &str, argument: Text, profile_tag: Tag) {
+        let json = horizon_client::scoreboard::tag_to_json(&profile_tag);
+        let fallback = head_fallback(&profile_tag);
         let encoded_profile = snbt::to_snbt(&profile_tag);
         // `Component.object(new PlayerSprite(profile, true))`, encoded: `hat`
         // is left out at its default.
@@ -881,7 +978,7 @@ impl Game<'_> {
                 inline_object: Some(InlineObject::Player {
                     profile: json.into(),
                     hat: true,
-                    fallback: format!("[{} head]", profile.name),
+                    fallback,
                 }),
                 ..Style::default()
             },
@@ -1106,7 +1203,11 @@ impl Game<'_> {
                 .ok()
                 .map(DialogHolder::Direct);
         }
-        // A registry id, written with or without its namespace.
+        self.registry_dialog(text)
+    }
+    /// An entry of the `minecraft:dialog` registry, by its id written with or
+    /// without its namespace.
+    pub(in crate::game) fn registry_dialog(&self, text: &str) -> Option<DialogHolder> {
         let id = if text.contains(':') {
             text.to_owned()
         } else {
@@ -1127,40 +1228,23 @@ impl Game<'_> {
         }
     }
 }
+
 impl Game<'_> {
-    /// `LivingEntity.readAdditionalSaveData`'s `locator_bar_icon`
-    /// (`Waypoint.Icon.CODEC`: a required `style` and an optional int `color`).
-    /// None when the key is missing or does not decode, which is the default icon.
-    fn waypoint_icon_from_saved(entity: Option<&Tag>) -> Option<Icon> {
-        let icon = entity?.get("locator_bar_icon")?;
-        let Some(Tag::String(style)) = icon.get("style") else {
-            return None;
-        };
-        let color = match icon.get("color") {
-            Some(Tag::Int(rgb)) => Some(*rgb),
-            _ => None,
-        };
-        Some(Icon {
-            style: style.to_string_lossy(),
-            color,
-        })
+    /// `LivingEntity.readAdditionalSaveData`: a missing or invalid icon leaves the default.
+    pub(in crate::game) fn waypoint_icon_from_saved(entity: Option<&Tag>) -> Option<Icon> {
+        Icon::from_nbt(entity?.get(Icon::SAVE_KEY)?)
     }
-    /// `LivingEntity.addAdditionalSaveData`'s `locator_bar_icon`: written only
-    /// when the icon `hasData`, so any other icon takes the key out.
+
+    /// `LivingEntity.addAdditionalSaveData`: resetting the owner's icon removes the
+    /// key without creating a player compound just to hold the default.
     fn save_waypoint_icon(icon: &Icon, entity: &mut Option<Tag>) {
-        if icon.style == "minecraft:default" && icon.color.is_none() {
-            if let Some(Tag::Compound(map)) = entity {
-                map.remove(&JavaString::from("locator_bar_icon"));
+        if let Some(value) = icon.to_nbt() {
+            let tag = entity.get_or_insert_with(|| Tag::Compound(Default::default()));
+            if let Tag::Compound(map) = tag {
+                map.insert(Icon::SAVE_KEY.into(), value);
             }
-            return;
-        }
-        let mut fields = vec![("style", Tag::String(icon.style.as_str().into()))];
-        if let Some(rgb) = icon.color {
-            fields.push(("color", Tag::Int(rgb)));
-        }
-        if let Tag::Compound(map) = entity.get_or_insert_with(|| Tag::Compound(Default::default()))
-        {
-            map.insert("locator_bar_icon".into(), Tag::compound(fields));
+        } else if let Some(Tag::Compound(map)) = entity {
+            map.remove(&Icon::SAVE_KEY.into());
         }
     }
 }
@@ -1172,7 +1256,7 @@ mod waypoint_icon_save_tests {
 
     fn icon(style: &str, color: Option<i32>) -> Icon {
         Icon {
-            style: style.into(),
+            style: Identifier::parse(style).unwrap(),
             color,
         }
     }
@@ -1243,5 +1327,36 @@ mod waypoint_icon_save_tests {
         let no_style =
             Tag::compound([("locator_bar_icon", Tag::compound([("color", Tag::Int(5))]))]);
         assert_eq!(Game::waypoint_icon_from_saved(Some(&no_style)), None);
+        // Invalid saved style text fails decode so loading falls back to the default icon.
+        for bad_style in ["minecraft:UPPER", "..:default", "bad style"] {
+            let bad = Tag::compound([(
+                "locator_bar_icon",
+                Tag::compound([
+                    ("style", Tag::String(bad_style.into())),
+                    ("color", Tag::Int(5)),
+                ]),
+            )]);
+            assert_eq!(
+                Game::waypoint_icon_from_saved(Some(&bad)),
+                None,
+                "invalid saved style {bad_style:?} should fall back to default"
+            );
+        }
+        // Unqualified saved style normalizes to the default namespace.
+        let unqualified = Tag::compound([(
+            "locator_bar_icon",
+            Tag::compound([("style", Tag::String("bowtie".into()))]),
+        )]);
+        assert_eq!(
+            Game::waypoint_icon_from_saved(Some(&unqualified)),
+            Some(icon("minecraft:bowtie", None))
+        );
     }
 }
+
+#[cfg(test)]
+#[path = "spectate_tests.rs"]
+mod spectate_tests;
+
+#[cfg(test)]
+mod kick_selector_tests;

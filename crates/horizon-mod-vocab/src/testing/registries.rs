@@ -10,6 +10,7 @@ use std::collections::{HashMap, HashSet};
 pub struct FakeRegistries {
     components: HashMap<(String, String), Tag>,
     containers: HashMap<String, usize>,
+    enchantment_effects: HashSet<(String, String)>,
     loaded: HashSet<String>,
     fluid_sounds: HashMap<String, (&'static str, &'static str)>,
 }
@@ -53,6 +54,13 @@ impl FakeRegistries {
             .insert((item.to_owned(), component.to_owned()), value);
         self
     }
+    /// Marks item `item` as having enchantment effect `effect`, as
+    /// `ItemResource::has_enchantment_effect` asks.
+    pub fn item_enchantment_effect(&mut self, item: &str, effect: &str) -> &mut Self {
+        self.enchantment_effects
+            .insert((item.to_owned(), effect.to_owned()));
+        self
+    }
     /// Gives item `item` `slots` slots of the game's own, as `item_container` answers for a
     /// mod's backpack; they read empty.
     pub fn item_slots(&mut self, item: &str, slots: usize) -> &mut Self {
@@ -93,6 +101,12 @@ impl FakeRegistries {
             _ => 64,
         }
     }
+    pub(super) fn has_enchantment_effect(&self, stack: &ItemStack, effect: &str) -> bool {
+        Self::resolved_item_id(stack.item()).is_some_and(|item| {
+            self.enchantment_effects
+                .contains(&(item.to_owned(), effect.to_owned()))
+        })
+    }
     /// The slots `stack` holds, when its item has any.
     pub(super) fn container_slots(&self, stack: &ItemStack) -> Option<Vec<Option<ItemStack>>> {
         self.containers
@@ -114,6 +128,9 @@ impl crate::Tags for FakeRegistries {
     fn key(&self, id: &crate::Identifier) -> Option<crate::TagKey> {
         crate::world::tags::tag_key(id)
     }
+    fn name(&self, tag: crate::TagKey) -> Option<crate::Identifier> {
+        crate::world::tags::with_tag_name(tag, |name| crate::Identifier::parse(name?).ok())
+    }
     fn is_in_tag(&self, item: crate::ItemKey, _: crate::TagKey) -> Option<bool> {
         Self::resolved_item_id(item)?;
         Some(false)
@@ -128,6 +145,30 @@ impl crate::Tags for FakeRegistries {
     }
     fn blocks(&self, _: crate::TagKey) -> Option<Vec<crate::BlockKey>> {
         crate::parts::installed()?.resolved_blocks.get()?;
+        Some(Vec::new())
+    }
+    fn item_tags(&self, item: crate::ItemKey) -> Option<Vec<crate::TagKey>> {
+        Self::resolved_item_id(item)?;
+        Some(Vec::new())
+    }
+    fn block_tags(&self, _: crate::BlockKey) -> Option<Vec<crate::TagKey>> {
+        crate::parts::installed()?.resolved_blocks.get()?;
+        Some(Vec::new())
+    }
+    fn fluid_tags(&self, _: crate::FluidKey) -> Option<Vec<crate::TagKey>> {
+        crate::parts::resolved_fluids().get()?;
+        Some(Vec::new())
+    }
+    fn item_tag_names(&self) -> Option<Vec<crate::Identifier>> {
+        crate::parts::installed()?.resolved_items.get()?;
+        Some(Vec::new())
+    }
+    fn block_tag_names(&self) -> Option<Vec<crate::Identifier>> {
+        crate::parts::installed()?.resolved_blocks.get()?;
+        Some(Vec::new())
+    }
+    fn fluid_tag_names(&self) -> Option<Vec<crate::Identifier>> {
+        crate::parts::resolved_fluids().get()?;
         Some(Vec::new())
     }
 }

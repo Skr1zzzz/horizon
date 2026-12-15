@@ -43,9 +43,71 @@ fn corners(b: Aabb) -> [[f64; 3]; 2] {
 
 impl Game<'_> {
     /// The simulated entity (one of the shared entity walk's lists) with `id`.
+    /// The resident table already knows which list holds the id and the entity's join number, so the
+    /// list is searched by that number (a binary search) instead of every list being walked: a mod
+    /// that asks `velocity()` of each of 300 projectiles walked every entity 300 times a tick. An id
+    /// the table does not place in a list of the walk (another level, a kind the walk does not hold,
+    /// a lifted or extracted list, a table that is busy) takes the walk, so the answer is the same.
     pub(super) fn native_walk_entity(&self, id: u32) -> Option<EntityHandle> {
+        if let Some(h) = self.indexed_walk_entity(id) {
+            debug_assert_eq!(Some(h), self.linear_walk_entity(id));
+            return Some(h);
+        }
+        self.linear_walk_entity(id)
+    }
+    /// [`Self::native_walk_entity`] the long way: a walk over every list.
+    pub(super) fn linear_walk_entity(&self, id: u32) -> Option<EntityHandle> {
         self.entity_handles()
             .find(|h| with_entity!(self, *h, e => e.id() == id))
+    }
+    /// The handle of the entity `id` through the resident table, or None when the table cannot say (the walk
+    /// then decides). Only the list the table names is searched, and the id found there must be `id`. The table is
+    /// only read (`EntityTable::peek_location`): a place that does not hold sends the caller to the walk and retires
+    /// nothing, so a read through a mod's `EntityRef` changes no row of the table (the walk it replaces changed none).
+    pub(in crate::game) fn indexed_walk_entity(&self, id: u32) -> Option<EntityHandle> {
+        let at = self
+            .resident_entities
+            .table
+            .try_borrow_mut()
+            .ok()?
+            .peek_location(id)?;
+        // Another level's entity, or a kind the walk does not hold: the walk answers.
+        if at.owner.dimension != self.dim.key() {
+            return None;
+        }
+        self.resident_handle_at(at, id)
+    }
+    /// The handle of entity `id` at the place the resident table files it (`at`, in the level in place): the owning
+    /// list's join search, and the id found there must be `id`. None for a kind the walk does not hold, and for a place
+    /// that does not hold it. Reads the lists only, never the table.
+    pub(in crate::game) fn resident_handle_at(
+        &self,
+        at: horizon_client::join_seq::residency::table::Location,
+        id: u32,
+    ) -> Option<EntityHandle> {
+        use horizon_client::join_seq::residency::Kind;
+        let join = at.join;
+        macro_rules! in_list {
+            ($list:expr, $kind:ident) => {{
+                let i = $list.locate(join)?;
+                ($list[i].id == id).then_some(EntityHandle::$kind(i))
+            }};
+        }
+        match at.owner.kind {
+            Kind::Mob => in_list!(self.mobs, Mob),
+            Kind::Item => in_list!(self.dropped, Item),
+            Kind::Boat => in_list!(self.boats, Boat),
+            Kind::Cart => in_list!(self.carts, Cart),
+            Kind::Stand => in_list!(self.armor_stands, ArmorStand),
+            Kind::Tnt => in_list!(self.tnts, Tnt),
+            Kind::Falling => in_list!(self.falling, Falling),
+            Kind::Orb => in_list!(self.orbs, Orb),
+            Kind::Projectile => in_list!(self.creatures.projectiles, Projectile),
+            Kind::Rocket => in_list!(self.rockets, Rocket),
+            Kind::Trident => in_list!(self.tridents, Trident),
+            Kind::General => in_list!(self.resident_entities.general.rows, General),
+            _ => None,
+        }
     }
     /// This window's own player, when a client's target names it.
     fn native_client_player(&self, t: Target) -> Option<&horizon_client::motion::PlayerMotion> {
@@ -70,6 +132,12 @@ impl Game<'_> {
     /// zero. On a client, another entity's is the motion the server last
     /// sent it (`Entity.lerpMotion`). API 379.
     pub(super) fn entity_velocity(&self, entity: EntityRef) -> Option<[f64; 3]> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some([write.velocity.x, write.velocity.y, write.velocity.z]);
+        }
         let t = self.native_entity_read_target(entity)?;
         if !self.is_logical_server() {
             // The client's copy: its own player's motion, and the motion the
@@ -195,10 +263,67 @@ impl Game<'_> {
         with_entity_mut!(self, h, e => e.reset_fall_distance());
         true
     }
+    /// Sets whether a server player or guest is swimming (`Entity.setSwimming`): the flag
+    /// the next water update reads, as `Player` keeps it. False for a mob or another kind,
+    /// and for a stale handle.
+    pub(super) fn entity_set_swimming(&mut self, entity: EntityRef, swimming: bool) -> bool {
+        let Some(target) = self.native_entity_target(entity) else {
+            return false;
+        };
+        let motion = match target {
+            Target::Player => self.player.as_mut(),
+            Target::Guest(conn) => self
+                .lan
+                .as_mut()
+                .and_then(|host| host.hub.guests.motion_mut(conn)),
+            _ => None,
+        };
+        let Some(motion) = motion else {
+            return false;
+        };
+        motion.swimming = swimming;
+        true
+    }
+
+    /// Sets `Entity.fallDistance` of a server player, guest or mob, as Paper's
+    /// `Entity#setFallDistance` does. False for another kind, a client, a stale handle, or a
+    /// value that is not finite.
+    pub(super) fn entity_set_fall_distance(&mut self, entity: EntityRef, distance: f64) -> bool {
+        if !distance.is_finite() {
+            return false;
+        }
+        match self.native_entity_target(entity) {
+            Some(Target::Mob(id)) => self.mobs.iter_mut().find(|m| m.id == id).is_some_and(|m| {
+                m.fall_distance = distance;
+                true
+            }),
+            Some(target @ (Target::Player | Target::Guest(_))) => {
+                let motion = match target {
+                    Target::Player => self.player.as_mut(),
+                    Target::Guest(conn) => self
+                        .lan
+                        .as_mut()
+                        .and_then(|host| host.hub.guests.motion_mut(conn)),
+                    _ => None,
+                };
+                motion.is_some_and(|motion| {
+                    motion.fall_distance = distance;
+                    true
+                })
+            }
+            _ => false,
+        }
+    }
     /// Whether the entity stands on a block (`Entity.onGround`).
     /// Whether the entity stands on a block (`Entity.onGround`). API
     /// 379.
     pub(super) fn entity_on_ground(&self, entity: EntityRef) -> Option<bool> {
+        if let Some((id, write)) = self.native_lifecycle.entity_sections.player_write
+            && id == entity.id()
+            && self.native_lifecycle.epoch() == Some(entity.epoch())
+        {
+            return Some(write.on_ground);
+        }
         let t = self.native_entity_target(entity)?;
         if let Some(p) = self.native_client_player(t) {
             return Some(p.ground.on_ground);
@@ -212,11 +337,22 @@ impl Game<'_> {
         )
     }
     /// The entity's box (`Entity.getBoundingBox`): its lowest and highest
-    /// corner. None for the kinds whose box Horizon doesn't keep (displays,
-    /// markers, End crystals, the dragon); a dragon part's is its own. API 379.
+    /// corner. A display's corners both equal its position. None for the kinds
+    /// whose box Horizon doesn't keep (markers, End crystals, the dragon); a
+    /// dragon part's is its own. API 379.
     pub(super) fn entity_bounding_box(&self, entity: EntityRef) -> Option<[[f64; 3]; 2]> {
+        if !self.is_logical_server()
+            && let Some(bounds) = self.native_client_display_bounds(entity)
+        {
+            return Some(corners(bounds));
+        }
         let t = self.native_entity_read_target(entity)?;
-        if let Some(p) = self.native_client_player(t) {
+        // The player in place: a client's own, or on the server the player whose turn runs. That
+        // player's body is in `self.player` for the turn, so its guest record holds none and would
+        // give a standing box at scale 1 whatever its pose and scale.
+        if t == Target::Player
+            && let Some(p) = &self.player
+        {
             return Some(corners(p.bounds()));
         }
         if let Some(g) = self.native_target_guest(t) {
@@ -226,6 +362,10 @@ impl Game<'_> {
             return Some(corners(with_entity!(self, h, e => e.bounds())));
         }
         let (lo, hi) = match t {
+            Target::Other(id) => {
+                let entity = self.others.iter().find(|entity| entity.id == id)?;
+                return entity.display_bounds().map(corners);
+            }
             Target::DragonPart(id) => {
                 let (dragon, part) = self.resident_dragon_part(id)?;
                 return Some(corners(dragon.part_geometry(part).1));
@@ -260,37 +400,58 @@ impl Game<'_> {
         let [yaw, pitch] = self.entity_rotation(entity)?;
         Some(turned_view_vector(yaw, pitch, -90.0))
     }
-    /// `Entity.mainSupportingBlockPos` of an entity on the ground: the player's own, kept
-    /// as it moved, or the one `Entity.checkSupportingBlock` finds under the box of any
-    /// other that stands.
+    /// `Entity.mainSupportingBlockPos` of an entity on the ground: a player's own retained
+    /// support (never rescanning collisions), or the one `Entity.checkSupportingBlock` finds
+    /// under the box of any other standing entity.
     fn native_supporting_block(&self, entity: EntityRef, t: Target) -> Option<BlockPos> {
         if t == Target::Player
             && let Some(player) = &self.player
         {
             return player.ground.supporting_block;
         }
+        if let Some(g) = self.native_target_guest(t) {
+            return g.motion.as_deref().and_then(|m| m.ground.supporting_block);
+        }
         if !self.entity_on_ground(entity)? {
             return None;
         }
-        let (position, bounds) = match self.native_target_guest(t) {
-            Some(g) => (
-                Vec3::new(g.position[0], g.position[1], g.position[2]),
-                g.bounds(),
-            ),
-            None => {
-                with_entity!(self, self.native_walk_entity(entity.id())?, e => (e.position(), e.bounds()))
-            }
-        };
+        let (position, bounds) = with_entity!(
+            self,
+            self.native_walk_entity(entity.id())?,
+            e => (e.position(), e.bounds())
+        );
         self.supporting_block(position, bounds)
     }
     /// The block the entity stands on (`Entity.getOnPos`). API 379.
     pub(super) fn entity_on_block(&self, entity: EntityRef) -> Option<[i32; 3]> {
-        let t = self.native_entity_target(entity)?;
-        let [x, y, z] = self.entity_position(entity)?;
-        Some(on_block_position(
-            self.native_supporting_block(entity, t),
-            Vec3::new(x, y, z),
-        ))
+        if let Some(t) = self.native_entity_target(entity) {
+            let [x, y, z] = self.entity_position(entity)?;
+            return Some(on_block_position(
+                self.native_supporting_block(entity, t),
+                Vec3::new(x, y, z),
+            ));
+        }
+        // A player body (the integrated host, or the acting guest swapped into
+        // it) and hub guests also answer through their retained motion, as
+        // `PlayerRef::on_block` reads them, when no resident row names the
+        // handle. The epoch and entity id must name that body.
+        if self.native_lifecycle.epoch() == Some(entity.epoch()) {
+            if let Some(p) = &self.player
+                && u32::try_from(p.entity_id).ok() == Some(entity.id())
+            {
+                return Some(on_block_position(p.ground.supporting_block, p.position));
+            }
+            if let Some(host) = &self.lan
+                && let Ok(id) = i32::try_from(entity.id())
+                && let Some(g) = host.hub.guests.iter().find(|g| g.entity_id == id)
+            {
+                return Some(on_block_position(
+                    g.motion.as_deref().and_then(|m| m.ground.supporting_block),
+                    Vec3::new(g.position[0], g.position[1], g.position[2]),
+                ));
+            }
+        }
+        None
     }
     /// What the entity looks at within `distance` blocks of its eyes: `Entity.pick`'s block
     /// ray along the view vector, outlines and no fluids.
@@ -300,13 +461,15 @@ impl Game<'_> {
         }
         let from = self.entity_eye_position(entity)?;
         let to = ray_end(from, self.entity_view_vector(entity)?, distance);
-        self.level_clip(
+        let outcome = self.level_clip_typed(
             self.entity_level(entity)?,
             from,
             to,
             ClipBlock::Outline,
             ClipFluid::None,
-        )
+            mod_api::CollisionContext::Entity(entity),
+        );
+        Self::clip_outcome_to_legacy_hit(outcome, from, to)
     }
     /// The square of the distance from the entity's feet to `pos`
     /// (`Entity.distanceToSqr`). API 379.
@@ -484,6 +647,43 @@ mod tests {
         assert_eq!(super::corners(b), [[1.0, 2.0, 3.0], [4.0, 5.0, 6.0]]);
     }
 
+    /// `/attribute @s minecraft:scale base set 2` makes a player's box 1.2 wide and 3.6 high
+    /// (`Avatar.POSES` standing, 0.6 x 1.8, times the scale). The server reads that box
+    /// during the player's own turn too, when the body is out of the guest record.
+    #[test]
+    #[ignore = "daily"]
+    fn the_server_reads_the_acting_players_own_box() {
+        use horizon_client::motion::PlayerMotion;
+        fn size(game: &super::super::Game<'_>, player: EntityRef) -> [f64; 3] {
+            let [lo, hi] = game.entity_bounding_box(player).unwrap();
+            std::array::from_fn(|i| hi[i] - lo[i])
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let player = super::super::native_player_death::tests::add_guest(game).entity();
+            let mut motion = PlayerMotion::new(game.motion, Vec3::new(0.5, 64.0, 0.5)).unwrap();
+            let k = motion.attributes.key("minecraft:scale").unwrap();
+            let h = motion.attributes.get_instance(Some(k)).unwrap().unwrap();
+            motion
+                .attributes
+                .edit(&h, |a, o| a.set_base_value(2.0, o))
+                .unwrap();
+            motion.refresh_dimensions().unwrap();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(1, |g| g.motion = Some(Box::new(motion)))
+                .unwrap();
+
+            assert_near(size(game, player), [1.2, 3.6, 1.2]);
+            game.as_guest(1, |game| {
+                assert_eq!(
+                    game.native_entity_target(player),
+                    Some(super::super::commands::Target::Player)
+                );
+                assert_near(size(game, player), [1.2, 3.6, 1.2]);
+            })
+            .unwrap();
+        });
+    }
+
     #[test]
     #[ignore = "daily"]
     fn reset_fall_distance_forgets_a_fall_for_mobs_carts_and_players() {
@@ -528,6 +728,136 @@ mod tests {
             // An entity that is gone: nothing.
             game.mobs.clear();
             assert!(!game.entity_reset_fall_distance(zombie));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_set_swimming_writes_a_players_flag_and_refuses_a_mob() {
+        fn fake_swimming<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut bool {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .swimming
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            use horizon_client::mobs::Mob;
+            game.mobs.push(Mob::new(40, kind, Vec3::ZERO, 0.0));
+            // A mob refuses: its swim is its own AI's.
+            assert!(!game.entity_set_swimming(game.entity(40).unwrap(), true));
+            // A fake guest takes the flag, then gives it up.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap().entity();
+            assert!(game.entity_set_swimming(fake, true));
+            assert!(*fake_swimming(game));
+            assert!(game.entity_set_swimming(fake, false));
+            assert!(!*fake_swimming(game));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_set_fall_distance_writes_a_mob_or_guest_and_refuses_the_rest() {
+        fn fake_fall<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut f64 {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .fall_distance
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:zombie")
+                .unwrap()
+                .clone();
+            use horizon_client::mobs::Mob;
+            game.mobs.push(Mob::new(40, kind, Vec3::ZERO, 0.0));
+            let zombie = game.entity(40).unwrap();
+            assert!(game.entity_set_fall_distance(zombie, 3.5));
+            assert_eq!(game.mobs[0].fall_distance, 3.5);
+            // A value that is not finite is refused and changes nothing.
+            assert!(!game.entity_set_fall_distance(zombie, f64::NAN));
+            assert_eq!(game.mobs[0].fall_distance, 3.5);
+            // A fake guest's own motion takes the value.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap().entity();
+            assert!(game.entity_set_fall_distance(fake, 9.0));
+            assert_eq!(*fake_fall(game), 9.0);
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
+    fn player_set_sneaking_sets_a_guests_shift_key() {
+        fn fake_shift<'a>(game: &'a mut super::super::Game<'_>) -> &'a mut bool {
+            let host = game.lan.as_mut().unwrap();
+            let conn = host.hub.guests.iter().find(|g| g.uuid == 2).unwrap().conn;
+            &mut host
+                .hub
+                .guests
+                .motion_mut(conn)
+                .expect("a fake has a motion")
+                .shift_key_down
+        }
+        super::super::native_entity_refs::tests::with_game(|game| {
+            super::super::bossbars::audience_tests::add_real_and_fake(game);
+            game.options.dedicated = Some(Vec::new());
+            // A fake guest crouches, then stands.
+            let level = game.level(game.dim.id()).unwrap();
+            let fake = game.fake_player(level, 2, "fake").unwrap();
+            let guest_sneaking = |game: &mut super::super::Game<'_>| {
+                let host = game.lan.as_mut().unwrap();
+                host.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == 2)
+                    .unwrap()
+                    .sneaking
+            };
+            assert!(game.player_set_sneaking(fake, true));
+            assert!(*fake_shift(game));
+            assert!(guest_sneaking(game));
+            assert!(game.player_set_sneaking(fake, false));
+            assert!(!*fake_shift(game));
+            assert!(!guest_sneaking(game));
+            // The acting guest (swapped in) moves its record too, not only the body.
+            let conn = game
+                .lan
+                .as_ref()
+                .unwrap()
+                .hub
+                .guests
+                .iter()
+                .find(|g| g.uuid == 2)
+                .unwrap()
+                .conn;
+            assert!(
+                game.as_guest(conn, |g| {
+                    assert!(g.player_set_sneaking(fake, true));
+                    guest_sneaking(g)
+                })
+                .unwrap()
+            );
+            assert!(guest_sneaking(game), "the record keeps the acting guest's sneak");
         });
     }
 

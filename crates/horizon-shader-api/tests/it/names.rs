@@ -353,6 +353,28 @@ reads = [\"r\"]
     }
 }
 
+#[test]
+fn opaque_post_inputs_require_the_manifest_opt_in() {
+    let shader = "fn post(input: PostInput) -> vec4<f32> {
+        let texel = vec2<i32>(input.uv * vec2<f32>(textureDimensions(opaque_color)));
+        return vec4<f32>(textureLoad(opaque_color, texel, 0).rgb, textureLoad(opaque_depth, texel, 0));
+    }";
+    let ordinary = pack(Some(("post.wgsl", shader)));
+    assert!(check(&ordinary).is_err());
+
+    let mut files = ordinary.files;
+    files
+        .get_mut(MANIFEST)
+        .unwrap()
+        .splice(..0, *b"post_opaque = true\n");
+    assert!(check(&Pack::from_files(files).unwrap()).is_ok());
+
+    // The old name remains available to a pack that didn't declare the opt-in.
+    let own = "const opaque_color = vec4<f32>(0.5);
+        fn post(input: PostInput) -> vec4<f32> { return input.color * opaque_color; }";
+    assert!(check(&pack(Some(("post.wgsl", own)))).is_ok());
+}
+
 /// `[motion]` brings the post stage the motion guide's names, `post_motion.txt`, and no others.
 #[test]
 fn motion_brings_the_post_stage_only_the_motion_names() {
@@ -373,6 +395,80 @@ fn motion_brings_the_post_stage_only_the_motion_names() {
         assert_eq!(have, expected, "{kind:?}");
     }
     check(&pack).unwrap();
+}
+
+/// `[entity] surface = true` brings the entity stage `set_surface`, `entity_surface.txt`, and no
+/// other stage anything; without the key an entity stage that calls it doesn't compile.
+#[test]
+fn entity_surface_brings_the_entity_stage_only_set_surface() {
+    let surfaced = pack_with("surface = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&surfaced, kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Entity {
+            expected.extend(listed("entity_surface"));
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    check(&surfaced).unwrap();
+    let calls = (
+        "entity.wgsl",
+        "fn entity(input: EntityInput) -> Surface {\n    \
+         set_surface(input.normal, 0.5, 1.0);\n    return Surface(input.albedo);\n}\n",
+    );
+    check(&pack_with("surface = true\n", Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems.iter().any(|p| p.message.contains("set_surface")),
+        "{problems:?}"
+    );
+}
+
+/// `[entity] entity_maps = true` brings the entity stage `entity_normal_map` and
+/// `entity_specular_map`, `entity_maps.txt`, and no other stage anything; without the key an
+/// entity stage that calls one doesn't compile, and a pack's own definition of the name stands.
+#[test]
+fn entity_maps_brings_the_entity_stage_only_the_atlas_maps() {
+    let mapped = pack_with("entity_maps = true\n", None);
+    for kind in StageKind::ALL {
+        let composed = compose(&mapped, kind, &format!("{}.wgsl", kind.name()));
+        let have: BTreeSet<String> = declared(&composed.text[composed.parts[0].1.clone()])
+            .into_iter()
+            .filter(|n| !n.starts_with("horizon_"))
+            .collect();
+        let mut expected = listed(kind.name());
+        if kind == StageKind::Entity {
+            expected.extend(listed("entity_maps"));
+        }
+        assert_eq!(have, expected, "{kind:?}");
+    }
+    check(&mapped).unwrap();
+    let calls = (
+        "entity.wgsl",
+        "fn entity(input: EntityInput) -> Surface {\n    \
+         let n = entity_normal_map(input.uv);\n    \
+         return Surface(input.albedo * entity_specular_map(input.uv).r * n.b);\n}\n",
+    );
+    check(&pack_with("entity_maps = true\n", Some(calls))).unwrap();
+    let problems = check(&pack(Some(calls))).unwrap_err();
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.message.contains("entity_normal_map")),
+        "{problems:?}"
+    );
+    let own = (
+        "entity.wgsl",
+        "fn entity_normal_map(uv: vec2<f32>) -> vec4<f32> {\n    \
+         return vec4<f32>(0.5, 0.5, 1.0, 1.0); }\n\
+         fn entity(input: EntityInput) -> Surface {\n    \
+         return Surface(entity_normal_map(input.uv));\n}\n",
+    );
+    check(&pack(Some(own))).unwrap();
 }
 
 /// `[[resource]]` brings the frame's epochs and the reasons' constants to every stage of the pack

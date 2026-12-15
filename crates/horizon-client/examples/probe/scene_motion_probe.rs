@@ -286,17 +286,19 @@ pub fn main() -> Result<()> {
             .collect::<Vec<_>>()
             .into_iter();
         let count = instances.len();
-        let used = std::rc::Rc::new(std::cell::Cell::new(0));
+        let used = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let counter = used.clone();
         let mut player = PlayerMotion::with_attribute_identities(
             &resources,
             vector(&f["position"]),
             &hashes,
             Box::new(move || {
-                counter.set(counter.get() + 1);
+                counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 instances.next().expect("unexpected instance allocation")
             }),
         )?;
+        // VanillaSceneMotionOracle gives each actor a stream distinct from the level.
+        player.random.set_seed(!0);
         // The oracle runs block-inside effects only in "snow_tick".
         player.block_effects = false;
         // Entity.portalCooldown and portalProcess, and the entry of the last
@@ -446,7 +448,11 @@ pub fn main() -> Result<()> {
                         amount,
                     )?;
                 }
-                "seed" => world.scene.random.set_seed(op["value"].as_i64().unwrap()),
+                "seed" => {
+                    let seed = op["value"].as_i64().unwrap();
+                    world.scene.random.set_seed(seed);
+                    world.player.random.set_seed(!seed);
+                }
                 "impulse" => world.player.impulse.set_ignore_fall_damage(
                     op["ignore"].as_bool().unwrap(),
                     if op["value"].is_null() {
@@ -744,7 +750,7 @@ pub fn main() -> Result<()> {
             )?;
         }
         writeln!(out, "end")?;
-        if used.get() != count {
+        if used.load(std::sync::atomic::Ordering::Relaxed) != count {
             return Err("reference instance allocation count differs".into());
         }
     }

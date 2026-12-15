@@ -11,11 +11,29 @@ pub trait LootTags {
             .iter()
             .any(|member| member == id)
     }
+    /// Every tag name of a registry these reads know, for a member's reverse read
+    /// (`Holder.tags()`): each one `contains` answers for. None when this source can't list
+    /// them, so a reverse read answers "unavailable" rather than a partial list.
+    fn tag_names(&self, _registry: &str) -> Option<Vec<String>> {
+        None
+    }
+    /// Whether `damage_type` is in the damage type tag `tag`. `Some(true)` or `Some(false)` for
+    /// a known damage type (`Some(false)` for an undefined tag); `None` when `damage_type` is
+    /// not in the bound damage type registry or no damage type registry is bound.
+    fn damage_type_in_tag(&self, _damage_type: &str, _tag: &str) -> Option<bool> {
+        None
+    }
 }
 
 impl LootTags for super::LootData {
     fn members(&self, registry: &str, tag: &str) -> Vec<String> {
         self.tag(registry, tag)
+    }
+    fn tag_names(&self, registry: &str) -> Option<Vec<String>> {
+        Some(self.tag_names_of(registry))
+    }
+    fn damage_type_in_tag(&self, damage_type: &str, tag: &str) -> Option<bool> {
+        self.damage_type_in_tag(damage_type, tag)
     }
 }
 

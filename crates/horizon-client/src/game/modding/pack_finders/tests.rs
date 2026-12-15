@@ -74,7 +74,9 @@ impl Fixture {
         ModsState {
             selected: vec![horizon_mod_package::selection::SelectedPackage {
                 path: self.package.clone(),
-                package: horizon_mod_package::Package::read(&self.package).unwrap(),
+                package: horizon_mod_package::Package::read(&self.package)
+                    .unwrap()
+                    .into(),
             }]
             .into(),
             ..Default::default()
@@ -220,7 +222,11 @@ fn contributed_packs_are_discoverable_and_only_selected_resources_apply() {
             let world = fixture.root.join("world");
             fs::create_dir(&world).unwrap();
             let repository = data_repository(&world, &fixture.root, &data);
-            assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+            assert!(horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            ).is_empty());
             fs::write(
                 world.join("datapacks.json"),
                 serde_json::json!({
@@ -380,7 +386,11 @@ fn required_packs_keep_their_priority_and_cannot_be_cleared() {
         let world = fixture.root.join("world");
         let repository = data_repository(&world, &fixture.root, &data);
         assert!(
-            horizon_client::datapack::enabled_ids(&world, &repository, &[])
+            horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            )
                 .contains(&fixture.data_id())
         );
     });
@@ -618,7 +628,11 @@ fn hidden_optional_data_pack_is_command_selectable_and_loads_its_function() {
                 .iter()
                 .any(|p| p.id == "mod/packmod:data/packmod/datapacks/optional")
         );
-        assert!(horizon_client::datapack::enabled_ids(&world, &repository, &[]).is_empty());
+        assert!(horizon_client::datapack::enabled_ids(
+                horizon_client::save::data_pack_selection(&world).as_ref(),
+                &repository,
+                &[],
+            ).is_empty());
         fs::write(
             world.join("datapacks.json"),
             r#"{"enabled":["mod/packmod:data/packmod/datapacks/optional"],"disabled":[]}"#,
@@ -666,4 +680,70 @@ fn a_bundled_pack_entry_past_the_end_count_is_not_mounted() {
         mod_api::Text::translate("packmod.optional.title", vec![]),
     ));
     assert!(found.is_err());
+}
+
+/// A package replaced on disk after it was loaded is checked again before a reload mounts it, and
+/// the archive mounted is the one checked: an entry name the package's checks refuse (here a `\`
+/// separator) leaves the repository without the pack, though the archive still lists every entry
+/// its END record counts.
+#[test]
+fn a_replaced_package_the_package_checks_refuse_is_not_mounted() {
+    let mut fixture = Fixture::new(true);
+    let sources = fixture.sources();
+    let registration = || {
+        PackRegistration::new(
+            Identifier::parse(&format!("packmod:{DATA_PACK}")).unwrap(),
+            PackType::ServerData,
+            mod_api::Text::translate("packmod.optional.title", vec![]),
+        )
+    };
+    let mut loaded = Registry::new(PackType::ServerData, sources.clone());
+    loaded.add_pack_finders(registration()).unwrap();
+    assert_eq!(loaded.packs.len(), 1);
+    assert_eq!(
+        loaded.packs[0]
+            .source
+            .open()
+            .unwrap()
+            .read("data/packmod/function/probe.mcfunction")
+            .unwrap(),
+        b"say from-optional\n"
+    );
+
+    fixture.files.push((
+        format!("{DATA_PACK}/data\\packmod\\function\\hidden.mcfunction"),
+        b"say hidden\n".to_vec(),
+    ));
+    fixture.publish();
+    // The package's own checks refuse what the path holds now, and it is still the loaded one.
+    assert!(horizon_mod_package::Package::read(&fixture.package).is_err());
+    let mut reloaded = Registry::new(PackType::ServerData, sources);
+    assert!(reloaded.add_pack_finders(registration()).is_err());
+    assert!(reloaded.packs.is_empty());
+}
+
+/// A file put in a package's place is refused before it is mounted when its manifest names another
+/// mod: the package itself passes the checks, so only the id the location names can refuse it.
+#[test]
+fn a_replaced_package_that_names_another_mod_is_not_mounted() {
+    let mut fixture = Fixture::new(true);
+    let sources = fixture.sources();
+    let manifest = fixture
+        .files
+        .iter_mut()
+        .find(|(name, _)| name == "horizon-mod.toml")
+        .unwrap();
+    manifest.1 = b"id='thief'\nname='Pack mod'\nversion='1'\napi='0.2'\ncapabilities=['registries']\nnamespaces=['packmod']\n"
+        .to_vec();
+    fixture.publish();
+    // A valid package, declaring the namespace its files sit in: only its id tells it apart.
+    assert!(horizon_mod_package::Package::read(&fixture.package).is_ok());
+    let mut reloaded = Registry::new(PackType::ServerData, sources);
+    let found = reloaded.add_pack_finders(PackRegistration::new(
+        Identifier::parse(&format!("packmod:{DATA_PACK}")).unwrap(),
+        PackType::ServerData,
+        mod_api::Text::translate("packmod.optional.title", vec![]),
+    ));
+    assert!(found.is_err());
+    assert!(reloaded.packs.is_empty());
 }

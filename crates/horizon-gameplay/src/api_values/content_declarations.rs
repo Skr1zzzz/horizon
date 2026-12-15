@@ -19,6 +19,39 @@ pub fn push_reaction(
     }
 }
 
+fn note_instrument(value: mod_api::NoteInstrument) -> Result<engine::NoteInstrument, String> {
+    Ok(match value {
+        mod_api::NoteInstrument::Harp => engine::NoteInstrument::Harp,
+        mod_api::NoteInstrument::Basedrum => engine::NoteInstrument::Basedrum,
+        mod_api::NoteInstrument::Snare => engine::NoteInstrument::Snare,
+        mod_api::NoteInstrument::Hat => engine::NoteInstrument::Hat,
+        mod_api::NoteInstrument::Bass => engine::NoteInstrument::Bass,
+        mod_api::NoteInstrument::Flute => engine::NoteInstrument::Flute,
+        mod_api::NoteInstrument::Bell => engine::NoteInstrument::Bell,
+        mod_api::NoteInstrument::Guitar => engine::NoteInstrument::Guitar,
+        mod_api::NoteInstrument::Chime => engine::NoteInstrument::Chime,
+        mod_api::NoteInstrument::Xylophone => engine::NoteInstrument::Xylophone,
+        mod_api::NoteInstrument::IronXylophone => engine::NoteInstrument::IronXylophone,
+        mod_api::NoteInstrument::CowBell => engine::NoteInstrument::CowBell,
+        mod_api::NoteInstrument::Didgeridoo => engine::NoteInstrument::Didgeridoo,
+        mod_api::NoteInstrument::Bit => engine::NoteInstrument::Bit,
+        mod_api::NoteInstrument::Banjo => engine::NoteInstrument::Banjo,
+        mod_api::NoteInstrument::Pling => engine::NoteInstrument::Pling,
+        mod_api::NoteInstrument::Trumpet => engine::NoteInstrument::Trumpet,
+        mod_api::NoteInstrument::TrumpetExposed => engine::NoteInstrument::TrumpetExposed,
+        mod_api::NoteInstrument::TrumpetOxidized => engine::NoteInstrument::TrumpetOxidized,
+        mod_api::NoteInstrument::TrumpetWeathered => engine::NoteInstrument::TrumpetWeathered,
+        mod_api::NoteInstrument::Zombie => engine::NoteInstrument::Zombie,
+        mod_api::NoteInstrument::Skeleton => engine::NoteInstrument::Skeleton,
+        mod_api::NoteInstrument::Creeper => engine::NoteInstrument::Creeper,
+        mod_api::NoteInstrument::Dragon => engine::NoteInstrument::Dragon,
+        mod_api::NoteInstrument::WitherSkeleton => engine::NoteInstrument::WitherSkeleton,
+        mod_api::NoteInstrument::Piglin => engine::NoteInstrument::Piglin,
+        mod_api::NoteInstrument::CustomHead => engine::NoteInstrument::CustomHead,
+        _ => return Err(format!("unknown note instrument: {value:?}")),
+    })
+}
+
 impl TryIntoEngine<()> for mod_api::BlockProperties {
     type Engine = engine::BlockProperties;
     type Error = String;
@@ -52,6 +85,10 @@ impl TryIntoEngine<()> for mod_api::BlockProperties {
                 .map(|value| push_reaction(value).0),
             occludes: self.occludes,
             destroy_overlay: self.destroy_overlay,
+            instrument: self.instrument.map(note_instrument).transpose()?,
+            ignited_by_lava: self.ignited_by_lava,
+            replaceable: self.replaceable,
+            skip_same_block_faces: self.skip_same_block_faces,
         })
     }
 }
@@ -79,6 +116,35 @@ impl TryIntoEngine<()> for mod_api::ShapeEntityKind {
         })
     }
 }
+impl TryIntoEngine<()> for mod_api::VanillaShape {
+    type Engine = engine::VanillaShape;
+    type Error = String;
+    fn try_into_engine(&self, _: &()) -> Result<Self::Engine, Self::Error> {
+        Ok(match self {
+            Self::Clip(bounds) => engine::VanillaShape::Clip(*bounds),
+            Self::Table(table) => engine::VanillaShape::Table(table.try_into_engine(&())?),
+        })
+    }
+}
+impl TryIntoEngine<()> for mod_api::VanillaBlockShapes {
+    type Engine = engine::VanillaBlockShapes;
+    type Error = String;
+    fn try_into_engine(&self, _: &()) -> Result<Self::Engine, Self::Error> {
+        let channel = |shapes: &std::collections::BTreeMap<_, mod_api::VanillaShape>| {
+            shapes
+                .iter()
+                .map(|(kind, shape): (&mod_api::ShapeEntityKind, _)| {
+                    Ok((kind.try_into_engine(&())?, shape.try_into_engine(&())?))
+                })
+                .collect::<Result<_, String>>()
+        };
+        Ok(engine::VanillaBlockShapes {
+            blocks: self.blocks.clone(),
+            outline_context_shapes: channel(&self.outline_context_shapes)?,
+            collision_context_shapes: channel(&self.collision_context_shapes)?,
+        })
+    }
+}
 impl TryIntoEngine<()> for mod_api::Block {
     type Engine = engine::Block;
     type Error = String;
@@ -92,6 +158,9 @@ impl TryIntoEngine<()> for mod_api::Block {
             }),
             id: self.id.clone(),
             template: self.template.clone(),
+            // A native mod opens a container through `block_entity_container`, not a menu file.
+            menu: None,
+            growing_plant: None,
             pick_item: self.pick_item.clone(),
             properties: self.properties.try_into_engine(&())?,
             shapes: self
@@ -138,6 +207,7 @@ impl TryIntoEngine<()> for mod_api::Block {
                 .collect(),
             default_state: self.default_state.clone(),
             item: self.item,
+            own_item_name: !self.use_block_description_prefix,
             open_sound: self.open_sound.clone(),
             close_sound: self.close_sound.clone(),
             block_item: self.block_item.clone(),
@@ -146,9 +216,19 @@ impl TryIntoEngine<()> for mod_api::Block {
             thickness: self.thickness,
             wood_type: self.wood_type.clone(),
             wall_block: self.wall_block.clone(),
+            attachment_direction: self.attachment_direction.clone(),
             sign_text_color: self.sign_text_color.clone(),
             sign_text_glow: self.sign_text_glow,
             base_block: self.base_block.clone(),
+            scaffolding_collision: self.scaffolding_collision,
+            suspicious_stew_effects: self
+                .suspicious_stew_effects
+                .iter()
+                .map(|effect| engine::SuspiciousStewEffect {
+                    id: effect.id.clone(),
+                    duration: effect.duration,
+                })
+                .collect(),
         })
     }
 }

@@ -23,7 +23,9 @@ impl Game<'_> {
             return false;
         }
         // `SmithingScreen.containerTick`: the icons of the empty slots follow the template.
-        let (now, partial) = (self.visual_ticks(), self.clock.camera_fraction() as f32);
+        // `CyclingSlotBackground.extractRenderState`'s `a` is the screen's
+        // `getGameTimeDeltaTicks`, not the camera residual.
+        let (now, delta_ticks) = (self.visual_ticks(), self.clock.game_time_delta_ticks());
         if let Some(s) = self.station.as_mut().filter(|s| s.kind == Kind::Smithing) {
             let template = s.inputs[0].as_ref().map(|t| t.item.clone());
             let (base, base_len, additions, additions_len) =
@@ -55,13 +57,13 @@ impl Game<'_> {
             let (fuel, total_fuel, brew, total_brew) =
                 (b.fuel, b.total_fuel, b.brew_time, b.total_brew_time);
             let atlas = &self.gui.atlas;
-            Self::part(
-                batch,
+            // `BrewingStandScreen.extractBackground`: the panel is not a GUI atlas sprite.
+            batch.texture_blit_baked(
                 atlas,
                 "gui/container/brewing_stand",
-                (0.0, 0.0),
-                (176.0, 166.0),
-                (ox, oy),
+                [ox, oy, 176.0, 166.0],
+                [0.0; 2],
+                [256.0; 2],
             );
             self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
             let fuel_len = if total_fuel > 0 {
@@ -129,8 +131,9 @@ impl Game<'_> {
                 (302, "potion"),
                 (304, "brewing_fuel"),
             ] {
-                if self.slot_mut(i).is_none() {
-                    let (sx, sy) = self.station_slot_position(i).unwrap_or_default();
+                if self.slot_mut(i).is_none()
+                    && let Some((sx, sy)) = self.slot_position_any(i)
+                {
                     batch.sprite(
                         &self.gui.atlas,
                         &format!("gui/sprites/container/slot/{icon}"),
@@ -147,13 +150,12 @@ impl Game<'_> {
             crate::game::screen_info::name_container(|| title.plain());
             {
                 let atlas = &self.gui.atlas;
-                Self::part(
-                    batch,
+                batch.texture_blit_baked(
                     atlas,
                     kind.texture(),
-                    (0.0, 0.0),
-                    (176.0, 166.0),
-                    (ox, oy),
+                    [ox, oy, 176.0, 166.0],
+                    [0.0; 2],
+                    [256.0; 2],
                 );
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Background);
                 let (tx, ty) = kind.title_pos();
@@ -181,12 +183,14 @@ impl Game<'_> {
                         open,
                         flip,
                     );
-                    if s.inputs[1].is_none() {
+                    if s.inputs[1].is_none()
+                        && let Some((sx, sy)) = self.slot_position_any(INPUT + 1)
+                    {
                         batch.sprite(
                             atlas,
                             "gui/sprites/container/slot/lapis_lazuli",
-                            ox + 35.0,
-                            oy + 47.0,
+                            ox + sx,
+                            oy + sy,
                         );
                     }
                     let mut names = LegacyRandom::new(i64::from(self.level.xp_seed));
@@ -449,8 +453,10 @@ impl Game<'_> {
                         if s.inputs[i].is_some() {
                             continue;
                         }
-                        let (sx, sy) = kind.input_pos(i);
-                        for (icon, alpha) in cycling.shown(partial) {
+                        let Some((sx, sy)) = self.slot_position_any(INPUT + i) else {
+                            continue;
+                        };
+                        for (icon, alpha) in cycling.shown(delta_ticks) {
                             batch.sprite_scaled(
                                 atlas,
                                 &format!("gui/sprites/container/slot/{icon}"),
@@ -482,8 +488,8 @@ impl Game<'_> {
                     // what the template wants there.
                     let hovered = (0..3).find(|&i| {
                         // AbstractContainerScreen.isHovering: a pixel round the slot.
-                        let (sx, sy) = kind.input_pos(i);
-                        inside(local, sx - 1.0, sy - 1.0, 18.0, 18.0)
+                        self.slot_position_any(INPUT + i)
+                            .is_some_and(|(sx, sy)| inside(local, sx - 1.0, sy - 1.0, 18.0, 18.0))
                     });
                     match (hovered, &s.inputs[0]) {
                         (Some(0), None) => {
@@ -545,16 +551,15 @@ impl Game<'_> {
                         // graphics.item: the icon only, without the count.
                         let shown: Vec<(usize, ItemStack)> = (start
                             ..(start + 12).min(s.stone.recipes.len()))
-                            .map(|i| {
-                                (
+                            .filter_map(|i| {
+                                let recipe = s.stone.recipes.get(i)?;
+                                Some((
                                     i,
                                     ItemStack {
                                         count: 1,
-                                        ..self.stations().recipes.stonecutting[s.stone.recipes[i]]
-                                            .result
-                                            .clone()
+                                        ..recipe.result.clone()
                                     },
-                                )
+                                ))
                             })
                             .collect();
                         for (index, result) in shown {

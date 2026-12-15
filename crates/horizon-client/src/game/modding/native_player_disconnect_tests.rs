@@ -166,6 +166,91 @@ fn disconnect_refuses_the_owner_stale_and_offline_players() {
     });
 }
 
+/// With regions on, a disconnect called from another region or the global server forwards to the
+/// player's owning region with the exact reason text, and refuses offline or mismatched handles.
+#[test]
+#[ignore = "daily"]
+fn disconnect_forwards_to_the_players_owning_region() {
+    super::region_teleport_tests::on_server_stack(|| {
+        super::regions::tests::region_of_two_far_players(|a, spare, _shared, spares| {
+            spares.give(spare);
+            a.lan.as_ref().unwrap().hub.publish_roster();
+            let mut b = a.region_topology().born.into_iter().next().unwrap().game;
+            let mut global = super::regions::tests::spare_game(a);
+            global.copy_world_settings_from(a);
+            global.lan = Some(a.lan.as_ref().unwrap().region_shell());
+            global.regions.worker = false;
+
+            let to_a = listen(a, 12);
+            let to_b = listen(&mut b, 13);
+
+            // Region A disconnects a player held by Region B.
+            let p13 = a.player(13).expect("far player held by region B");
+            assert!(a.lan.as_ref().unwrap().hub.guest(13).is_none());
+            assert!(
+                p13.disconnect(a, Text::literal("Kicked from region A"))
+                    .unwrap()
+            );
+            a.run_region_tasks();
+            assert!(
+                disconnects(&to_b).is_empty(),
+                "region A must not consume a task for region B's player"
+            );
+            b.run_region_tasks();
+            assert_eq!(left_reason(&b, 13), "Kicked from region A");
+            assert!(b.lan.as_ref().unwrap().hub.guest(13).unwrap().disconnect_pending);
+            let sent_b = disconnects(&to_b);
+            assert_eq!(sent_b.len(), 1);
+            assert_eq!(
+                horizon_protocol::text::plain(&sent_b[0], &Default::default()),
+                "Kicked from region A"
+            );
+            assert_eq!(left_reason(a, 12), "");
+            assert!(disconnects(&to_a).is_empty());
+
+            // Global server game disconnects a player held by Region A with a translatable reason.
+            let p12 = global.player(12).expect("far player held by region A");
+            assert!(global.lan.as_ref().unwrap().hub.guest(12).is_none());
+            assert!(
+                p12.disconnect(
+                    &mut *global,
+                    Text::translate("multiplayer.disconnect.kicked", vec![]),
+                )
+                .unwrap()
+            );
+            b.run_region_tasks();
+            assert!(disconnects(&to_a).is_empty());
+            a.run_region_tasks();
+            assert_eq!(
+                disconnects(&to_a),
+                [translatable("multiplayer.disconnect.kicked", &[])]
+            );
+            assert!(a.lan.as_ref().unwrap().hub.guest(12).unwrap().disconnect_pending);
+
+            // Offline, stale and mismatched handles are refused without queueing tasks.
+            let offline = mod_api::__private::game::player_ref(p13.entity(), 999);
+            let wrong_entity = mod_api::__private::game::player_ref(p12.entity(), 13);
+            let stale = mod_api::__private::game::player_ref(
+                mod_api::EntityRef::new(
+                    mod_api::WorldEpoch::new(p13.entity().epoch().get() + 1),
+                    p13.entity().id(),
+                ),
+                p13.uuid(),
+            );
+            for invalid in [offline, wrong_entity, stale] {
+                assert!(!invalid.disconnect(a, Text::literal("nope")).unwrap());
+                assert!(
+                    !invalid
+                        .disconnect(&mut *global, Text::literal("nope"))
+                        .unwrap()
+                );
+            }
+            assert_eq!(a.regions.tasks.entity_len(999), 0);
+            assert_eq!(a.regions.tasks.entity_len(13), 0);
+        });
+    });
+}
+
 /// A wasm listener reaches the same method through its generated forwarder: the reason
 /// crosses the wire and the answers come back encoded (checked inside the guest, which
 /// traps on a mismatch and then leaves the tick phase unanswered).
@@ -272,4 +357,94 @@ fn wasm_disconnect_crosses_the_generated_forwarder() {
             assert_eq!(left_reason(game, 13), "");
         });
     });
+}
+
+mod leaving {
+    use super::*;
+    use mod_api::{Hooks, ModEntry, PlayerLeavingEvent, ServerHost};
+    use std::sync::Mutex;
+
+    /// What `player_leaving` heard, and whether a disconnect asked for inside it was taken.
+    #[derive(Default)]
+    struct Heard {
+        leaving: Mutex<Vec<u128>>,
+        kicked_inside: Mutex<Vec<bool>>,
+    }
+    struct Probe(Arc<Heard>);
+    #[mod_api::__subscriptions]
+    impl Hooks for Probe {
+        fn player_leaving(&self, host: &mut dyn ServerHost, event: &mut PlayerLeavingEvent<'_>) {
+            self.0.leaving.lock().unwrap().push(event.player);
+            let player = host
+                .players()
+                .server_players()
+                .into_iter()
+                .find(|p| p.uuid() == event.player)
+                .unwrap();
+            let taken = player
+                .disconnect(host, Text::literal("From the hook"))
+                .unwrap();
+            self.0.kicked_inside.lock().unwrap().push(taken);
+        }
+    }
+
+    fn with_probe(test: impl FnOnce(&mut super::super::Game<'_>, &Heard)) {
+        let heard = Arc::new(Heard::default());
+        let mods = vec![ModEntry::new(
+            "leaving_probe",
+            Box::new(Probe(heard.clone())),
+        )];
+        mod_platform::testing::with_mods(mods.into(), || {
+            with_guests(|game| test(game, &heard));
+        });
+    }
+
+    /// A guest a proxy transfer released is not told of: the destination owns their state.
+    #[test]
+    #[ignore = "daily"]
+    fn a_released_guest_does_not_fire_player_leaving() {
+        with_probe(|game, heard| {
+            let uuid = game.players().server_players()[0].uuid();
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| g.released = true);
+            game.announce_player_leaving(12, uuid, "Guest12", "moved to another server");
+            assert!(heard.leaving.lock().unwrap().is_empty());
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| g.released = false);
+            // An export whose freeze ran out is still unsettled: the destination may own them.
+            hub.update_guest(12, |g| g.transfer_unresolved = vec![1]);
+            game.announce_player_leaving(12, uuid, "Guest12", "Disconnected");
+            assert!(heard.leaving.lock().unwrap().is_empty());
+            let hub = &mut game.lan.as_mut().unwrap().hub;
+            hub.update_guest(12, |g| g.transfer_unresolved.clear());
+            // Freeze, abort, then an ordinary leave: the aborted transfer is settled and the
+            // player stayed, so the leave is heard.
+            let i = hub.guests.iter().position(|g| g.conn == 12).unwrap();
+            let record =
+                horizon_client::lan::arrivals::export_record(hub, i, true, Default::default())
+                    .unwrap();
+            let h = record["handover"].as_str().unwrap().to_owned();
+            let reply = horizon_client::lan::arrivals::release_request(
+                hub,
+                &format!("{:032x} {h} abort", hub.guests[i].uuid),
+            );
+            assert_eq!(reply["released"], "abort", "{reply}");
+            game.announce_player_leaving(12, uuid, "Guest12", "Disconnected");
+            assert_eq!(*heard.leaving.lock().unwrap(), [uuid]);
+        });
+    }
+
+    /// Inside the hook a disconnect of the leaving player is refused though none is pending.
+    #[test]
+    #[ignore = "daily"]
+    fn a_disconnect_inside_player_leaving_is_refused() {
+        with_probe(|game, heard| {
+            let uuid = game.players().server_players()[0].uuid();
+            game.announce_player_leaving(12, uuid, "Guest12", "Disconnected");
+            assert_eq!(*heard.kicked_inside.lock().unwrap(), [false]);
+            let guest = game.lan.as_ref().unwrap().hub.guest(12).unwrap();
+            assert!(!guest.disconnect_pending && !guest.leaving);
+            assert_eq!(left_reason(game, 12), "");
+        });
+    }
 }

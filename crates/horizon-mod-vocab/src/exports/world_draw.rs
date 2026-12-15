@@ -1,3 +1,7 @@
 pub use client::world_draw::{
-    DrawError, RenderLevelStage, WorldDepth, WorldDrawUsage, WorldLine, WorldQuad, WorldRenderView,
+    DrawError, RenderLevelStage, WorldBeam, WorldDepth, WorldDrawUsage, WorldLine, WorldQuad,
+    WorldRenderView, WorldText,
+};
+pub use client::world_draw::{
+    PreparedWorldTextBounds, PreparedWorldTextError, PreparedWorldTextRef, WorldTextPlacement,
 };

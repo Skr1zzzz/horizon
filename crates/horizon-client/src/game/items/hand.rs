@@ -17,12 +17,19 @@ use horizon_client::{
 /// (`CLICK_QUEUES`).
 pub(super) const ATTACK_CLICKS: ClickQueue = click_queue(Button::Attack);
 pub(super) const USE_CLICKS: ClickQueue = click_queue(Button::Use);
-/// The bounds of `Game::hotbar_presses`: each selection from the queue takes 64 number keys, oldest
-/// first, and 1024 wait at most. A player presses a few a tick.
+/// The bounds of `Game::hotbar_presses` (mod `ClientHost::click_mapping`): each drain takes 64
+/// number keys, FIFO, and 1024 wait at most.
 pub(super) const HOTBAR_PRESSES: QueueLimits = QueueLimits {
     name: "number keys",
     max_len: 1024,
     per_tick: 64,
+};
+/// The bounds of each slot in `Game::physical_hotbar_presses`: each tick consumes at most one
+/// click per key in ascending slot order (`0..9`), and each slot holds 1024 clicks at most.
+pub(super) const PHYSICAL_HOTBAR_PRESSES: QueueLimits = QueueLimits {
+    name: "number keys",
+    max_len: 1024,
+    per_tick: 1,
 };
 use horizon_core::geometry::{Aabb, Vec3};
 
@@ -153,7 +160,7 @@ impl Game<'_> {
     /// A stack's `minecraft:attack_range` component, falling back to the spear's
     /// default reach (`spear::REACH`) for spear items unless explicitly removed.
     fn attack_range_component(&self, stack: &ItemStack) -> Option<serde_json::Value> {
-        let view_stack = horizon_client::item_render::stack_view(stack);
+        let view_stack = horizon_client::item_render::stack_view_shared(stack);
         let view = self.pack.item_renderer.models.components_view(&view_stack);
         if let Some(val) = view.get("minecraft:attack_range") {
             return Some(val.clone());
@@ -203,7 +210,7 @@ impl Game<'_> {
             self.pack
                 .item_renderer
                 .models
-                .components_view(&horizon_client::item_render::stack_view(stack))
+                .components_view(&horizon_client::item_render::stack_view_shared(stack))
                 .get("minecraft:attack_range")
                 .cloned()
         });
@@ -304,6 +311,9 @@ impl Game<'_> {
     }
     /// `swing(hand)` for the hand that acts, with the default animation.
     pub(super) fn swing_arm(&mut self) {
+        if self.fake_action.suppress_swing() {
+            return;
+        }
         self.swing_hand(self.hand, SwingAnimation::DEFAULT);
     }
     /// `swing_arm` for a use whose result is `SwingSource.PREDICTED`: the
@@ -325,8 +335,26 @@ impl Game<'_> {
     /// spear's 4.5 blocks), with the item the keys select (attribute
     /// swapping a spear's reach onto a mace).
     pub(super) fn pick_tick_targets(&mut self) {
-        self.tick_hit.set(Some(self.pick()));
+        let hit = self.pick();
+        self.tick_hit.set(Some(hit));
         self.tick_mob = None;
+        // GameRenderer.pick: the entity ray runs to the block hit (out to the larger range), and
+        // filterHitResult turns an entity past the entity range into a miss. An entity between
+        // the crosshair and a block in reach but out of reach itself hides that block: the
+        // click neither uses nor mines it.
+        if hit.is_some() && self.block_reach > self.entity_reach {
+            let reach = self.entity_reach;
+            self.entity_reach = self.block_reach;
+            let far = [true, false]
+                .into_iter()
+                .filter_map(|attacking| self.crosshair_entity(attacking))
+                .map(|p| p.distance)
+                .reduce(f64::min);
+            self.entity_reach = reach;
+            if far.is_some_and(|d| d > reach) {
+                self.tick_hit.set(Some(None));
+            }
+        }
         let mob = match self.active_attack_range() {
             Some(range) => self.attack_range_pick(&range),
             None => None,
@@ -335,8 +363,21 @@ impl Game<'_> {
         self.select_queued_hotbar();
     }
     /// `handleKeybinds`' number keys (`keyHotbarSlots[i].consumeClick`).
+    ///
+    /// Keep the arrival positions of physical presses among FIFO mod clicks, but
+    /// assign physical slots in ascending order. Only the final selection is observable.
     pub(super) fn select_queued_hotbar(&mut self) {
-        for slot in self.hotbar_presses.take_tick() {
+        let physical = self.physical_hotbar_presses.take_tick();
+        let mods = self.hotbar_presses.take_tick();
+        let physical_at = physical
+            .iter()
+            .filter_map(|&slot| self.physical_hotbar_stamps[slot].pop_front())
+            .max();
+        if let Some(&(stamp, slot)) = mods.last()
+            && Some(stamp) > physical_at
+        {
+            self.selected = slot;
+        } else if let Some(&slot) = physical.last() {
             self.selected = slot;
         }
     }
@@ -344,6 +385,7 @@ impl Game<'_> {
     pub(super) fn release_tick_targets(&mut self) {
         self.tick_hit.set(None);
         self.tick_mob = None;
+        self.physical_hotbar_presses.end_tick();
     }
     /// `Minecraft.startAttack` on an entity: a main-hand item with an
     /// `attack_range` attacks only a hit inside it.
@@ -375,9 +417,20 @@ impl Game<'_> {
         let eye = v3(self.eye_position()?);
         let look = v3(super::view_vector(self.yaw, self.pitch));
         let reach = attack_reach(range, self.creative);
-        let camera = self.remote_camera_id();
+        // The camera root vehicle and the passenger links are resolved once
+        // for the whole filter, not once per mob.
+        let parents = self.vehicle_parents();
+        let camera_root = self.camera_root_vehicle();
         let boxes: Vec<(usize, Aabb)> = (self.mobs.iter().enumerate())
-            .filter(|(_, m)| !m.removed && Some(m.id) != self.riding && Some(m.id) != camera)
+            .filter(|(_, m)| {
+                !m.removed
+                    && !m.extra.spectator
+                    && !camera_root.is_some_and(|root| {
+                        super::pick_entity::root_with_parents(m.id, &|id| {
+                            parents.get(&id).copied()
+                        }) == root
+                    })
+            })
             .map(|(i, m)| (i, m.bounds()))
             .collect();
         let clip = |from: Vec3, to: Vec3| {
@@ -413,17 +466,50 @@ impl Game<'_> {
     pub(super) fn tick_local_hand(&mut self) -> Result<()> {
         if self.screen == Screen::Playing && self.title.is_none() && self.sleeping.is_none() {
             // Up to each queue's bound; the rest act on the next ticks.
-            let attack_clicks = self.attack_clicks.take_tick();
-            let use_clicks = self.use_clicks.take_tick();
             let mut clicks = std::mem::take(&mut self.clicks);
             // keyAttack.isDown(); playing implies the grabbed mouse here
             // (scripts under --control hold buttons without grabbing it).
-            let down = self.left;
+            let mut down = self.left;
             let ticks = self.clicks.destroying.ticks;
             // Minecraft.hitResult is picked once per tick, before the number
             // keys: a creative break does not move the use that follows it
             // past the broken block.
             self.pick_tick_targets();
+            // A native mod may inspect or replace this tick's click input
+            // (delays, queued clicks, held attack button) before it is consumed;
+            // held use repeats are handled in phase 2 (`held_repeat = true`)
+            // in `Game::tick`.
+            let vanilla = mod_api::ClickInput {
+                miss_time: clicks.miss_time,
+                right_click_delay: clicks.right_click_delay,
+                use_delay: self.use_delay,
+                attack_clicks: self.attack_clicks.count(),
+                use_clicks: self.use_clicks.count(),
+                attack_down: down,
+                use_down: self.right,
+            };
+            let mut input = None;
+            self.native_client_click_input(mod_api::__private::ClientClickInputCall {
+                held_repeat: false,
+                vanilla,
+                input: &mut input,
+            });
+            if let Some(input) = input {
+                let (miss_time, use_delay, right_click_delay) =
+                    crate::game::resolve_click_delays(vanilla, input);
+                clicks.miss_time = miss_time;
+                self.use_delay = use_delay;
+                clicks.right_click_delay = right_click_delay;
+                if input.attack_clicks != vanilla.attack_clicks {
+                    self.attack_clicks.set_count(input.attack_clicks);
+                }
+                if input.use_clicks != vanilla.use_clicks {
+                    self.use_clicks.set_count(input.use_clicks);
+                }
+                down = input.attack_down;
+            }
+            let attack_clicks = self.attack_clicks.take_tick();
+            let use_clicks = self.use_clicks.take_tick();
             let mut world = GameHands {
                 game: self,
                 error: None,
@@ -471,6 +557,10 @@ impl Game<'_> {
             self.attack_clicks.clear();
             self.use_clicks.clear();
             self.hotbar_presses.clear();
+            self.physical_hotbar_presses.clear();
+            self.physical_hotbar_stamps
+                .iter_mut()
+                .for_each(std::collections::VecDeque::clear);
         }
         let d = &self.clicks.destroying;
         self.mining = d.active.then_some(Mining {
@@ -505,9 +595,55 @@ impl Game<'_> {
     }
     /// `BlockBehaviour.getDestroyProgress` with `Player.getDestroySpeed`, whose
     /// end asks the mods' `native_player_break_speed`. Every dig's progress comes from
-    /// here: single player's, a host's for each guest, a remote client's own.
+    /// here: single player's, a host's for each guest, a remote client's own. A block's
+    /// part may answer first (`native_destroy_progress`), as a block overriding
+    /// `getDestroyProgress` replaces the whole rule; it is told vanilla's answer, the
+    /// override's `super.getDestroyProgress(...)`.
     pub(super) fn destroy_progress(&mut self, pos: [i32; 3]) -> f32 {
+        self.destroy_progress_parts(pos).0
+    }
+    /// The part's answer alone, when it answers: `tick_mining` must tell an answered
+    /// dig on an unbreakable block (the answer replaces the whole rule, hardness
+    /// included) from an unanswered one, whose ticks it still counts without a swing.
+    /// A state with no `destroy_progress` part answers nothing here and vanilla's
+    /// rule is not worked out, so no hook fires for it on this path.
+    pub(super) fn destroy_progress_answered(&mut self, pos: [i32; 3]) -> Option<f32> {
         let state = self.world.block(pos[0], pos[1], pos[2]);
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return None;
+        }
+        let (progress, answered) = self.destroy_progress_parts(pos);
+        answered.then_some(progress)
+    }
+    /// `destroy_progress` as (progress, whether a block part answered it): an answered
+    /// `0.0` differs from vanilla's unanswered `0.0` only in this flag.
+    fn destroy_progress_parts(&mut self, pos: [i32; 3]) -> (f32, bool) {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
+        let vanilla = self.vanilla_destroy_progress(pos, state);
+        if !crate::game::api_values::block_state::block_listens(
+            mod_api::HookId::DestroyProgress,
+            state,
+        ) {
+            return (vanilla, false);
+        }
+        let mut answered = None;
+        let player = self.own_entity_id() as u32;
+        self.native_destroy_progress(player, pos, state, vanilla, &mut answered);
+        match answered {
+            Some(progress) if progress.is_finite() => (progress.max(0.0), true),
+            Some(_) => (0.0, true),
+            None => (vanilla, false),
+        }
+    }
+    /// `BlockBehaviour.getDestroyProgress`'s own rule, before any block part.
+    fn vanilla_destroy_progress(
+        &mut self,
+        pos: [i32; 3],
+        state: horizon_world::registry::BlockStateId,
+    ) -> f32 {
         let facts = self.res.facts().get(state);
         if facts.hardness == -1.0 {
             return 0.0;
@@ -526,7 +662,8 @@ impl Game<'_> {
             } else {
                 0.0
             },
-            effects: self.potions.effects.mining_speed_factor(),
+            haste: self.potions.effects.haste_mining_factor(),
+            mining_fatigue: self.potions.effects.mining_fatigue_scale(),
             block_break_speed,
             submerged_mining_speed: self
                 .mining_eyes_in_water()
@@ -610,20 +747,16 @@ impl Game<'_> {
         if let Some(entity) = self.targeting().entity {
             return self.targeting_entity_hit(entity).is_some();
         }
+        // An entity out of entity reach but in front of the block hides it too
+        // (`GameRenderer.pick`'s ray runs to the block hit at the larger range).
+        let far = self.block_reach.max(self.entity_reach);
         let before = |d: Option<f64>| d.is_some_and(|d| self.before_block(d));
-        before(self.painting_hit().map(|h| h.1))
-            || before(self.frame_hit().map(|h| h.1))
-            || before(self.armor_stand_hit().map(|h| h.1))
-            || before(self.cushion_hit().map(|h| h.1))
-            || before(self.boat_hit().map(|h| h.1))
-            || before(self.cart_hit().map(|h| h.1))
-            || before(self.interaction_hit().map(|h| h.1))
+        self.crosshair_entity(true).is_some()
+            // The local world's dragon (`dragon_hit`) is not among the server's entities.
             || before(self.dragon_hit().map(|h| h.1))
-            || before(
-                self.mob_hit_within(self.block_reach.max(self.entity_reach))
-                    .map(|h| h.1),
-            )
-            || before(self.redirectable_hit().map(|h| h.1))
+            || before(self.primed_tnt_hit(far).map(|(_, d)| d))
+            || before(self.falling_block_hit(far).map(|(_, d)| d))
+            || before(self.mob_hit_within(far).map(|h| h.1))
     }
     /// `LocalPlayer.isHandsBusy`: paddling a boat this player controls
     /// (`getControlledVehicle`: its first passenger, on a server's client).
@@ -733,19 +866,27 @@ impl Game<'_> {
         if visible.0 == held.0 && visible.1.as_ref() == Some(stack) {
             return;
         }
-        if !mod_api::__private::item_listens(
+        let hand = if h == 0 { Hand::Main } else { Hand::Off };
+        let slot = if h == 0 { "mainhand" } else { "offhand" };
+        let slot_changed = h == 0 && visible.0 != held.0;
+        let mut reequip = !*same;
+        if mod_api::__private::item_listens(
             mod_api::HookId::ShouldCauseReequipAnimation,
             &stack.item,
         ) {
-            return;
+            self.native_should_cause_reequip_animation(
+                stack,
+                visible.1.as_ref(),
+                hand,
+                slot_changed,
+                &mut reequip,
+            );
         }
-        let hand = if h == 0 { Hand::Main } else { Hand::Off };
-        let slot_changed = h == 0 && visible.0 != held.0;
-        let mut reequip = !*same;
-        self.native_should_cause_reequip_animation(
+        self.native_should_cause_reequip_animation_in_slot(
             stack,
             visible.1.as_ref(),
             hand,
+            slot,
             slot_changed,
             &mut reequip,
         );
@@ -779,6 +920,8 @@ impl Game<'_> {
             self.boat_hit().map(|h| h.1),
             self.cart_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
+            self.primed_tnt_hit(self.entity_reach).map(|(_, d)| d),
+            self.falling_block_hit(self.entity_reach).map(|(_, d)| d),
         ]);
         let active = self
             .using
@@ -836,6 +979,12 @@ impl Game<'_> {
             self.painting_hit().map(|h| h.1),
             self.frame_hit().map(|h| h.1),
             self.dragon_hit().map(|h| h.1),
+            // A nearer TNT or falling block outside the entity reach becomes a miss
+            // after `LocalPlayer.pick` filters it, hiding a block menu behind it too.
+            self.primed_tnt_hit(self.block_reach.max(self.entity_reach))
+                .map(|(_, d)| d),
+            self.falling_block_hit(self.block_reach.max(self.entity_reach))
+                .map(|(_, d)| d),
         ];
         let nearest = cart
             .into_iter()
@@ -858,9 +1007,25 @@ impl Game<'_> {
             "minecraft:nether_portal" | "minecraft:end_portal" | "minecraft:end_gateway"
         ) || self.block_opens_menu(hit)
     }
+    /// `GameRenderer.shouldRenderBlockOutline` for the aimed block: a spectator gets an
+    /// outline only over a block that shows as interactable in spectator mode (a menu
+    /// block or a portal); anyone else over a block they may build at, or act on with
+    /// the adventure `can_break`/`can_place_on` predicates.
+    pub(super) fn block_outline_allowed(&self, hit: &super::Hit) -> bool {
+        if self.spectator() {
+            self.block_interactable_for_spectator(hit)
+        } else {
+            self.may_build()
+                || !self.block_action_restricted(hit.pos)
+                || self.can_place_on_in_adventure(hit.pos)
+        }
+    }
     /// A lectern with no book (`LecternBlock.useWithoutItem` consumes the click and does nothing).
     pub(super) fn block_is_empty_lectern(&self, hit: &super::Hit) -> bool {
-        let state = self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]);
+        self.block_is_empty_lectern_at(hit.pos)
+    }
+    fn block_is_empty_lectern_at(&self, pos: [i32; 3]) -> bool {
+        let state = self.world.block(pos[0], pos[1], pos[2]);
         &*self.res.facts().get(state).name == "minecraft:lectern"
             && self
                 .pack
@@ -872,14 +1037,15 @@ impl Game<'_> {
     }
     /// `BlockState.getMenuProvider`: the block's use opens a screen.
     pub(super) fn block_opens_menu(&self, hit: &super::Hit) -> bool {
-        if self.block_is_empty_lectern(hit) {
+        self.block_opens_menu_at(hit.pos)
+    }
+    /// `BlockState.getMenuProvider` at `pos`, for a caller that has the
+    /// block but no hit (a spectator's click names its block).
+    pub(super) fn block_opens_menu_at(&self, pos: [i32; 3]) -> bool {
+        if self.block_is_empty_lectern_at(pos) {
             return false;
         }
-        let id = &*self
-            .res
-            .facts()
-            .get(self.world.block(hit.pos[0], hit.pos[1], hit.pos[2]))
-            .name;
+        let id = &*self.res.facts().get(self.world.block(pos[0], pos[1], pos[2])).name;
         let name = id.trim_start_matches("minecraft:");
         match name {
             // BlockBehaviour.getMenuProvider.
@@ -891,7 +1057,7 @@ impl Game<'_> {
             // sits on top of either half (a sitting cat aside). Copper
             // chests are `ChestBlock`s too.
             _ if horizon_client::containers::is_chest_block(id) => {
-                let key = (hit.pos[0], hit.pos[1], hit.pos[2]);
+                let key = (pos[0], pos[1], pos[2]);
                 let blocked = |p: (i32, i32, i32)| {
                     let above = self.world.block(p.0, p.1 + 1, p.2);
                     self.res.behaviours().facts(above).flags
@@ -900,7 +1066,10 @@ impl Game<'_> {
                 };
                 !blocked(key) && self.chest_other_half(key).is_none_or(|o| !blocked(o))
             }
-            _ => name.ends_with("shulker_box"),
+            // A templated barrel, hopper, furnace and kin: stock container
+            // behaviour from its declared vanilla template.
+            _ if horizon_client::containers::default_name_key(id).is_some() => true,
+            _ => horizon_client::containers::is_shulker_block(id),
         }
     }
     /// `Attributes.ATTACK_SPEED` with the main-hand item's modifier and the
@@ -1241,6 +1410,7 @@ mod tests {
 
     fn stack(item: &str, count: u32, damage: u32) -> Option<ItemStack> {
         Some(ItemStack {
+            stack_id: horizon_core::provenance::StackId::NONE,
             item: item.into(),
             count,
             damage,

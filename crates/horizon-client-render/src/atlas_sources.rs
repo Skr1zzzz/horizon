@@ -10,7 +10,7 @@ use horizon_core::nbt::Tag;
 use mod_api::{Identifier, SpriteSourceOutput};
 use serde_json::Value;
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     sync::Arc,
 };
@@ -129,6 +129,13 @@ impl std::error::Error for DefinitionError {}
 /// the first one, and its type when no source has it.
 pub fn decode(text: &str) -> Result<Vec<SpriteSource>, DefinitionError> {
     let json: Value = serde_json::from_str(text).map_err(DefinitionError::Json)?;
+    decode_file(json.as_object().ok_or(DefinitionError::NoSources)?)
+}
+/// [`decode`] on one parsed file: what `SpriteSourceList.load` does to each
+/// pack's file before it appends the file's sources to the atlas.
+pub fn decode_file(
+    json: &serde_json::Map<String, Value>,
+) -> Result<Vec<SpriteSource>, DefinitionError> {
     let sources = json
         .get("sources")
         .and_then(Value::as_array)
@@ -272,10 +279,18 @@ pub fn texture_resource(texture: &str, directory: &str) -> String {
 /// object and the sprites listed before it ([`crate::mod_sprite_sources::ask`]).
 pub type Ask<'a> = dyn FnMut(&str, &Tag, &[Identifier]) -> Vec<SpriteSourceOutput> + 'a;
 
-/// The `ask` of an atlas Horizon doesn't stitch from its definition (its block, item and GUI
-/// atlases): a mod's source there adds nothing, so what is listed matches what is stitched.
+/// The `ask` of an atlas Horizon doesn't run mod sprite sources for (or a default-size pass):
+/// a mod's source there adds nothing, so what is listed matches what is stitched.
 pub fn unasked(_: &str, _: &Tag, _: &[Identifier]) -> Vec<SpriteSourceOutput> {
     Vec::new()
+}
+
+/// The outcome of running an atlas definition's `sources` list: every sprite id and its origin,
+/// plus the ids a `filter` or `SpriteSourceOutput::Remove` took out (and no later source put back).
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Listed {
+    pub sprites: BTreeMap<String, SpriteOrigin>,
+    pub removed: BTreeSet<String>,
 }
 
 /// `SpriteSourceList.list`: every sprite id of the atlas and its origin.
@@ -286,7 +301,17 @@ pub fn list(
     textures: &[String],
     ask: &mut Ask<'_>,
 ) -> BTreeMap<String, SpriteOrigin> {
+    list_with_removed(sources, textures, ask).sprites
+}
+
+/// [`list`], also recording which sprite ids a `filter` or `SpriteSourceOutput::Remove` dropped.
+pub fn list_with_removed(
+    sources: &[SpriteSource],
+    textures: &[String],
+    ask: &mut Ask<'_>,
+) -> Listed {
     let mut out = BTreeMap::new();
+    let mut removed = BTreeSet::new();
     let exists = |t: &str| textures.binary_search_by(|x| x.as_str().cmp(t)).is_ok();
     for source in sources {
         match source {
@@ -296,26 +321,28 @@ pub fn list(
                 for t in textures {
                     let (namespace, path) = t.split_once(':').unwrap_or(("minecraft", t));
                     if let Some(rest) = path.strip_prefix(&dir) {
-                        out.insert(
-                            format!("{namespace}:{prefix}{rest}"),
-                            SpriteOrigin::File(t.clone()),
-                        );
+                        let id = format!("{namespace}:{prefix}{rest}");
+                        removed.remove(&id);
+                        out.insert(id, SpriteOrigin::File(t.clone()));
                     }
                 }
             }
             SpriteSource::Single { resource, sprite } => {
                 if exists(resource) {
-                    out.insert(
-                        sprite.clone().unwrap_or_else(|| resource.clone()),
-                        SpriteOrigin::File(resource.clone()),
-                    );
+                    let id = sprite.clone().unwrap_or_else(|| resource.clone());
+                    removed.remove(&id);
+                    out.insert(id, SpriteOrigin::File(resource.clone()));
                 }
             }
             SpriteSource::Filter { namespace, path } => {
                 out.retain(|id: &String, _| {
                     let (ns, p) = id.split_once(':').unwrap_or(("minecraft", id));
-                    !(namespace.as_ref().is_none_or(|m| m.is_match(ns))
-                        && path.as_ref().is_none_or(|m| m.is_match(p)))
+                    let matched = namespace.as_ref().is_none_or(|m| m.is_match(ns))
+                        && path.as_ref().is_none_or(|m| m.is_match(p));
+                    if matched {
+                        removed.insert(id.clone());
+                    }
+                    !matched
                 });
             }
             SpriteSource::Unstitch {
@@ -326,6 +353,7 @@ pub fn list(
             } => {
                 if exists(resource) {
                     for region in regions {
+                        removed.remove(&region.sprite);
                         out.insert(
                             region.sprite.clone(),
                             SpriteOrigin::Region {
@@ -349,8 +377,10 @@ pub fn list(
                         continue;
                     }
                     for (suffix, palette) in permutations {
+                        let id = format!("{base}{separator}{suffix}");
+                        removed.remove(&id);
                         out.insert(
-                            format!("{base}{separator}{suffix}"),
+                            id,
                             SpriteOrigin::Paletted {
                                 texture: base.clone(),
                                 palette_key: palette_key.clone(),
@@ -366,12 +396,15 @@ pub fn list(
                     .filter_map(|id| Identifier::parse(id).ok())
                     .collect();
                 for output in ask(kind, config, &listed) {
-                    apply(kind, output, &exists, &mut out);
+                    apply(kind, output, &exists, &mut out, &mut removed);
                 }
             }
         }
     }
-    out
+    Listed {
+        sprites: out,
+        removed,
+    }
 }
 
 /// One step of a mod's source on the listed sprites, as `SpriteSource.Output` takes it. What
@@ -381,12 +414,15 @@ fn apply(
     output: SpriteSourceOutput,
     exists: &dyn Fn(&str) -> bool,
     out: &mut BTreeMap<String, SpriteOrigin>,
+    removed: &mut BTreeSet<String>,
 ) {
     match output {
         SpriteSourceOutput::Texture { sprite, texture } => {
             let texture = texture.to_string();
             if exists(&texture) {
-                out.insert(sprite.to_string(), SpriteOrigin::File(texture));
+                let id = sprite.to_string();
+                removed.remove(&id);
+                out.insert(id, SpriteOrigin::File(texture));
             } else {
                 log::warn!("sprite source {kind}: sprite {sprite}: no texture {texture}; skipped");
             }
@@ -415,14 +451,15 @@ fn apply(
                      {MAX_SPRITE_SIDE}-pixel sprite side; skipped"
                 );
             } else {
-                out.insert(
-                    sprite.to_string(),
-                    SpriteOrigin::Pixels((width, height, rgba)),
-                );
+                let id = sprite.to_string();
+                removed.remove(&id);
+                out.insert(id, SpriteOrigin::Pixels((width, height, rgba)));
             }
         }
         SpriteSourceOutput::Remove { sprite } => {
-            out.remove(&sprite.to_string());
+            let id = sprite.to_string();
+            out.remove(&id);
+            removed.insert(id);
         }
     }
 }
@@ -482,17 +519,18 @@ pub fn generate(
                 );
                 return None;
             }
-            // Up to 4 GiB at the largest side: as vanilla's `NativeImage` allocation does, a
-            // refused allocation skips the sprite instead of ending the process.
-            let bytes = (width * height * 4) as usize;
+            // Up to 4 GiB at the largest side, more than a 32-bit `usize` holds: as vanilla's
+            // `NativeImage` allocation does, a size that doesn't fit or a refused allocation skips
+            // the sprite instead of ending the process. Every offset below is under this size.
+            let bytes = usize::try_from(width * height * 4).ok();
             let mut out = Vec::new();
-            if out.try_reserve_exact(bytes).is_err() {
+            let Some(bytes) = bytes.filter(|&bytes| out.try_reserve_exact(bytes).is_ok()) else {
                 log::warn!(
                     "atlas region {} of {texture}: {width}x{height} could not be allocated; skipped",
                     region.sprite
                 );
                 return None;
-            }
+            };
             out.resize(bytes, 0u8);
             for row in 0..height {
                 for col in 0..width {
@@ -711,5 +749,14 @@ mod tests {
         let (w, h, out) = region_of(i64::MAX as f64, -(i64::MAX as f64), 2.0, 2.0).unwrap();
         assert_eq!((w, h), (2, 2));
         assert!(out.iter().all(|&byte| byte == 0));
+    }
+
+    /// On a 32-bit target the largest side's 4 GiB doesn't fit a `usize`: the sprite is skipped
+    /// instead of its size wrapping to a small buffer the copy then indexes past.
+    #[cfg(target_pointer_width = "32")]
+    #[test]
+    fn a_region_too_big_for_the_address_space_is_skipped() {
+        let side = MAX_SPRITE_SIDE as f64;
+        assert_eq!(region_of(0.0, 0.0, side, side), None);
     }
 }

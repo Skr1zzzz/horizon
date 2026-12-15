@@ -20,6 +20,7 @@ use std::sync::{
 struct Heard {
     events: Vec<String>,
     cancel: Vec<u32>,
+    posed: Vec<u32>,
 }
 
 type Shared = Arc<Mutex<Heard>>;
@@ -107,6 +108,10 @@ impl Hooks for Scene {
     ) {
         let zombie = Arc::new(Zombie(self.heard.clone()));
         event.renderers.register("minecraft:zombie".into(), zombie);
+        let cube = Arc::new(Zombie(self.heard.clone()));
+        event
+            .renderers
+            .register("minecraft:sulfur_cube".into(), cube);
         let skeleton = self.skeleton.clone();
         event
             .renderers
@@ -140,6 +145,13 @@ impl Hooks for Scene {
         heard
             .events
             .push(format!("living_post {}", event.entity.id));
+    }
+    fn living_model_posed(
+        &self,
+        _: &dyn mod_api::LoopContext,
+        event: &mut mod_api::LivingModelPosedEvent<'_>,
+    ) {
+        self.heard.lock().unwrap().posed.push(event.entity.id);
     }
 }
 
@@ -241,6 +253,45 @@ fn a_registered_living_type_draws_its_renderer_in_place_of_its_model() {
 
 #[test]
 #[ignore = "daily"]
+fn an_invisible_sulfur_cube_carrying_a_block_runs_a_registered_renderer() {
+    in_scene(
+        "an_invisible_sulfur_cube_carrying_a_block_runs_a_registered_renderer",
+        |game, heard, _| {
+            let kind = game
+                .res
+                .mob_types()
+                .get("minecraft:sulfur_cube")
+                .unwrap()
+                .clone();
+            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+            let mut cube = Mob::new(97, kind, at, 30.0);
+            (cube.body_yaw, cube.previous_body_yaw) = (30.0, 30.0);
+            cube.invisible = true;
+            cube.extra.set_body(Some("minecraft:tnt".into()));
+            game.mobs.clear();
+            game.mobs.push(cube);
+            game.prepare_entity_culling(glam::DVec3::ZERO);
+            let mut out = Vec::new();
+            game.mob_geometry(CAMERA, 1.0, &mut out);
+            assert_eq!(
+                quads(&out),
+                [100.0],
+                "the registered renderer takes ownership and suppresses the vanilla contained block"
+            );
+            assert_eq!(
+                events(heard),
+                [
+                    "living_pre 97",
+                    "renderer 97 body 30 baby false Standing",
+                    "living_post 97"
+                ]
+            );
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
 fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
     in_scene(
         "a_screens_entity_keeps_the_layers_beside_a_registered_renderer",
@@ -269,6 +320,41 @@ fn a_screens_entity_keeps_the_layers_beside_a_registered_renderer() {
             assert_eq!(heard.len(), 2, "{heard:?}");
             assert!(heard[0].starts_with("renderer 93 "), "{heard:?}");
             assert_eq!(heard[1], "layer 93 parts false");
+        },
+    );
+}
+
+#[test]
+#[ignore = "daily"]
+fn a_screens_local_player_draw_reports_the_server_id_to_living_model_posed() {
+    in_scene(
+        "a_screens_local_player_draw_reports_the_server_id_to_living_model_posed",
+        |game, heard, _| {
+            game.player = Some(
+                horizon_client::motion::PlayerMotion::new(
+                    game.motion,
+                    horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5),
+                )
+                .expect("a player"),
+            );
+            game.player.as_mut().expect("a player").entity_id = 77;
+            let kind = game
+                .res
+                .player_type()
+                .clone()
+                .expect("a player type");
+            let at = horizon_core::geometry::Vec3::new(0.5, 64.0, 0.5);
+            // The local player's own model as a screen draws it: synthetic id 0.
+            let local = Mob::new(0, kind, at, 0.0);
+            let mut out = Vec::new();
+            game.gui_entity_geometry(&local, &mut out);
+            assert!(!out.is_empty(), "the player model draws");
+            let posed = heard.lock().unwrap().posed.clone();
+            assert!(!posed.is_empty(), "a posed body reports to the listener");
+            assert!(
+                posed.iter().all(|&id| id == 77),
+                "the synthetic id 0 is told as the server id: {posed:?}"
+            );
         },
     );
 }

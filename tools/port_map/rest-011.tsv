@@ -14,7 +14,7 @@ ChatTypeDecoration.outgoingDirectMessage	skip:data		chat_type registry bootstrap
 ChatTypeDecoration.decorate	port	crates/horizon-client/src/game/network/remote/mod.rs::chat_type_decorate	the chat type's translation with its style, on the client when a PlayerChat or DisguisedChat arrives
 ChatTypeDecoration.resolveParameters	port	crates/horizon-client/src/game/network/remote/mod.rs::chat_type_decorate	the parameter list (sender, target, content) built in format_chat
 ClickEvent.Action.filterForSerialization	port	crates/horizon-client-core/src/component.rs::object_style	gap: minor: a disallowed action (open_file) is dropped; vanilla refuses the whole component
-CommonComponents.optionStatus	port	crates/horizon-client-render/src/options_ui.rs::on_off	options.on / options.off text
+CommonComponents.optionStatus	port	crates/horizon-client-render/src/options_ui_values.rs::on_off	options.on / options.off text for the boolean (the composed Component overload stays at its own call sites)
 CommonComponents.joinForNarration	port	crates/horizon-client-render/src/widgets.rs::join_for_narration	the parts joined with ". " (NARRATION_SEPARATOR), as vanilla; every narrated title-and-message screen goes through it
 Component.tryCollapseToString	skip:java		JSON shape only: Text always writes the object form, which reads the same
 Component.copy	skip:java		clone; Text is Clone
@@ -49,7 +49,7 @@ HoverEvent.EntityTooltipInfo.getTooltipLines	port	crates/horizon-client/src/game
 HoverEvent.EntityTooltipInfo.equals	skip:java		value equality
 HoverEvent.EntityTooltipInfo.hashCode	skip:java		hashing
 LastSeenMessages.updateSignature	inline	crates/horizon-protocol/src/secure_chat.rs::signed_payload	the last-seen list written into the signed payload
-LastSeenMessages.Packed.unpack	inline	crates/horizon-client/src/game/network/remote/mod.rs::Game::handle_packet	PlayerChat arm
+LastSeenMessages.Packed.unpack	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	PlayerChat arm
 LastSeenMessages.Update.verifyChecksum	inline	crates/horizon-protocol/src/secure_chat.rs::LastSeenValidator::apply_update	the checksum check; 0 means not checked
 LastSeenMessagesTracker.addPending	port	crates/horizon-protocol/src/secure_chat.rs::LastSeenTracker::add_pending
 LastSeenMessagesTracker.addEntry	port	crates/horizon-protocol/src/secure_chat.rs::LastSeenTracker::add_pending	inlined
@@ -78,7 +78,7 @@ RemoteChatSession.createMessageValidator	port	crates/horizon-protocol/src/secure
 ResolutionContext.Builder.build	skip:java		builder
 SignableCommand.getArgument	port	crates/horizon-client/src/lan/hub/chat.rs::Hub::signed_arguments	the command's message arguments, looked up by name
 SignedMessageBody.updateSignature	inline	crates/horizon-protocol/src/secure_chat.rs::signed_payload	salt, time, content and last seen in the signed payload
-SignedMessageBody.Packed.unpack	inline	crates/horizon-client/src/game/network/remote/mod.rs::Game::handle_packet	PlayerChat arm: the last seen only, the body is not kept
+SignedMessageBody.Packed.unpack	inline	crates/horizon-client/src/game/network/remote/apply_packet.rs::Game::apply_packet_body	PlayerChat arm: the last seen only, the body is not kept
 SignedMessageChain.encoder	port	crates/horizon-protocol/src/secure_chat.rs::Encoder::sign
 SignedMessageChain.Decoder.unsigned	port	crates/horizon-protocol/src/secure_chat.rs::Chain::unpack	no session: unsigned, or refused when the server enforces secure chat
 SignedMessageLink.updateSignature	inline	crates/horizon-protocol/src/secure_chat.rs::signed_payload	sender, session and index in the signed payload
@@ -89,7 +89,7 @@ SignedMessageValidator.KeyBased.validate	port	crates/horizon-protocol/src/secure
 SignedMessageValidator.KeyBased.updateAndValidate	port	crates/horizon-protocol/src/secure_chat.rs::MessageValidator::update_and_validate	a failed message breaks the chain: nothing more is accepted
 Style.create	skip:java		builder from optionals; Style is a plain struct
 Style.checkEmptyAfterChange	skip:java		canonical empty style instance
-Style.withShadowColor	port	crates/horizon-client-core/src/component.rs::shadow_color	the style's shadow colour is kept on Style (text.rs:92) as packed ARGB, read from a packed int or a normalized RGBA array and written back out
+Style.withShadowColor	inline	crates/horizon-client-core/src/component.rs::object_style	the shadow colour lands on the mutable Style.shadow_color field here (packed ARGB via the shadow_color codec), and a built style is applied through Text::with_style; gap: minor: no dedicated with_shadow_color/without_shadow builder
 Style.withBold	port	crates/horizon-client-core/src/text.rs::Text::bold	gap: minor: sets true only; a null or false setter is not kept
 Style.withItalic	port	crates/horizon-client-core/src/text.rs::Text::italic	gap: minor: sets true only; a null or false setter is not kept
 Style.withUnderlined	port	crates/horizon-client-core/src/text.rs::Text::underlined	gap: minor: sets true only; a null or false setter is not kept

@@ -9,7 +9,9 @@ use horizon_client::gfx::pack_uniforms::{PackInputs, PlayerStatus};
 use horizon_client::mod_list::ModList;
 use horizon_client::shader_options::ShaderOptions;
 use horizon_client::text::Text;
-use horizon_shaders::{BlockIds, Macros, Pack, Properties, dimension_folder_named, load_post};
+use horizon_shaders::{
+    BlockIds, Macros, Pack, PlainIds, Properties, dimension_folder_named,
+};
 
 use super::native_shaders::{fingerprint, outcome, refused, remember};
 use super::{Dim, Game};
@@ -92,7 +94,7 @@ pub(super) fn picked_pack(settings: &horizon_client::settings::Settings) -> &str
 
 /// What a renderer readies for the pick, unless it was refused with no version of it left
 /// drawing (`native_shaders::remember_look`), is missing or its owner is off.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct PickedPack {
     /// It draws flat where the device can (`pack_draws_flat`): the sections are laid out so.
     pub draws_flat: bool,
@@ -120,8 +122,32 @@ impl PickedPack {
     }
 }
 
+/// `follow_frame`'s key for the pick: its path and outcome, which `look` reads from disk; with
+/// no pick, nothing is read (#19216: it asks every frame).
+pub(super) fn pick_key(
+    picked: &str,
+    look: impl FnOnce() -> (std::path::PathBuf, Option<bool>),
+) -> (std::path::PathBuf, Option<bool>) {
+    if picked.is_empty() {
+        return (std::path::PathBuf::new(), Some(false));
+    }
+    look()
+}
+
 pub(super) fn picked_pack_shape(settings: &horizon_client::settings::Settings) -> PickedPack {
     let picked = picked_pack(settings);
+    shape_of(picked, || shape_on_disk(settings, picked))
+}
+
+/// The shape of `picked`, which `look` reads from disk; with no pick, nothing is read.
+fn shape_of(picked: &str, look: impl FnOnce() -> PickedPack) -> PickedPack {
+    if picked.is_empty() {
+        return PickedPack::default();
+    }
+    look()
+}
+
+fn shape_on_disk(settings: &horizon_client::settings::Settings, picked: &str) -> PickedPack {
     let dir = Game::shader_packs_dir();
     let path = if dev_pack().is_some() {
         dir.join(picked)
@@ -177,7 +203,7 @@ pub(super) fn active_pack<'a>(picked: &'a str, mods: &ModList) -> &'a str {
     }
 }
 
-/// A selected pack may read resource-pack material maps, whether native or GLSL.
+/// Whether the selected pack can read resource-pack material maps.
 pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings) -> bool {
     let dev = std::env::var("HORIZON_SHADER_PACK").ok();
     let picked = active_pack(
@@ -195,6 +221,103 @@ pub(super) fn picks_material_pack(settings: &horizon_client::settings::Settings)
     };
     path.file_name()
         .is_none_or(|f| !active_pack(&f.to_string_lossy(), &settings.mods).is_empty())
+        && pack_material_maps(
+            &path,
+            picked.starts_with("horizon:"),
+            horizon_client::sprites::labpbr_maps(),
+        )
+}
+
+/// Classic demand is learned from finalized renderer bindings and kept through the resource
+/// reload it requests. A fresh process starts without it; native demand comes from its API.
+fn pack_material_maps(path: &std::path::Path, native_identity: bool, classic_demand: bool) -> bool {
+    if native_identity || horizon_shader_api::package::is_pack(path) {
+        horizon_shader_api::Pack::read_manifest(path)
+            .is_ok_and(|m| super::native_shaders::needs_material_maps(&m))
+    } else {
+        classic_demand
+    }
+}
+
+#[cfg(test)]
+mod material_demand_tests {
+    use super::pack_material_maps;
+
+    #[test]
+    fn only_native_material_stages_request_companion_maps() {
+        let root = std::env::temp_dir().join(format!(
+            "horizon-native-material-demand-{}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&root).unwrap();
+        let manifest = root.join(horizon_shader_api::MANIFEST);
+        let api = horizon_shader_api::manifest::API;
+        for stage in ["sky", "post", "material"] {
+            let table = match stage {
+                "post" => "[[post]]".to_owned(),
+                _ => format!("[{stage}]"),
+            };
+            std::fs::write(
+                &manifest,
+                format!(
+                    "schema=1\nid=\"demand\"\nname=\"Demand\"\nversion=\"1\"\n\
+                     api=\"{api}\"\n{table}\nfile=\"stage.wgsl\"\n"
+                ),
+            )
+            .unwrap();
+            horizon_shader_api::Pack::read_manifest(&root)
+                .unwrap_or_else(|error| panic!("{stage}: invalid current-API fixture: {error}"));
+            // No shader source is needed to decide whether this native API exposes maps.
+            for previous in [false, true] {
+                assert_eq!(
+                    pack_material_maps(&root, false, previous),
+                    stage == "material",
+                    "{stage}, previous demand {previous}"
+                );
+            }
+        }
+        std::fs::write(&manifest, "not a native manifest").unwrap();
+        assert!(!pack_material_maps(&root, false, true));
+        std::fs::write(
+            &manifest,
+            "schema=1\nid=\"demand\"\nname=\"Demand\"\nversion=\"1\"\napi=\"0.2\"\n\
+             [frame]\nblend=\"linear\"\nprimaries=\"bt2020\"\n\
+             [material]\nfile=\"stage.wgsl\"\n",
+        )
+        .unwrap();
+        horizon_shader_api::Pack::read_manifest(&root)
+            .expect("valid but undrawable native manifest");
+        assert!(!pack_material_maps(&root, false, true));
+        std::fs::write(
+            &manifest,
+            r#"schema=1
+id="demand"
+name="Demand"
+version="1"
+api="0.1"
+[material]
+file="stage.wgsl"
+"#,
+        )
+        .unwrap();
+        assert!(horizon_shader_api::Pack::read_manifest(&root).is_err());
+        assert!(
+            !pack_material_maps(&root, false, true),
+            "a retired native API cannot retain learned material-map demand"
+        );
+        std::fs::remove_file(manifest).unwrap();
+        std::fs::create_dir_all(root.join("shaders")).unwrap();
+        assert!(!pack_material_maps(&root, false, false));
+        assert!(
+            pack_material_maps(&root, false, true),
+            "retain learned PBR demand through reload"
+        );
+        assert!(
+            !pack_material_maps(&root, true, true),
+            "an unavailable native identity cannot inherit classic demand"
+        );
+        std::fs::remove_dir_all(root).unwrap();
+    }
 }
 
 /// Prefer the connection's current block tags, including a local integrated server's.
@@ -208,7 +331,19 @@ fn resolve_block_tags(
         &horizon_protocol::registry::Dynamic,
     )>,
 ) -> BlockIds {
-    let tags = synced.and_then(|(builtin, dynamic)| {
+    let tags = synced_block_tags(synced);
+    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+}
+
+/// The world's block tags as a connection synced them, by name; `None` without a connection or
+/// its block tags (the world's own, `fallback` above, then hold).
+pub(in crate::game) fn synced_block_tags(
+    synced: Option<(
+        &horizon_protocol::registry::Builtin,
+        &horizon_protocol::registry::Dynamic,
+    )>,
+) -> Option<HashMap<String, HashSet<String>>> {
+    synced.and_then(|(builtin, dynamic)| {
         let names = builtin.get("minecraft:block")?;
         let tags = dynamic.tags.get("minecraft:block")?;
         Some(
@@ -225,12 +360,11 @@ fn resolve_block_tags(
                 })
                 .collect(),
         )
-    });
-    ids.with_block_tags(tags.as_ref().unwrap_or(fallback))
+    })
 }
 
 #[cfg(test)]
-mod block_tag_source_tests {
+mod tag_source_tests {
     use super::*;
     use horizon_protocol::registry::{Builtin, Dynamic, Ids};
 
@@ -272,14 +406,58 @@ mod block_tag_source_tests {
         let absent = resolve_block_tags(&ids, &fallback, Some((&builtin, &dynamic)));
         assert_eq!(absent.id("minecraft:oak_log", |_| None), Some(54));
     }
+
+    #[test]
+    fn synced_registries_override_world_tags_independently() {
+        let properties = Properties::parse("item.3=%group\nentity.4=%group", &Macros::standard());
+        let mut ids = PackIds {
+            items: BlockIds::parse_kind(&properties, "item").into_plain(),
+            entities: BlockIds::parse_kind(&properties, "entity").into_plain(),
+            ..Default::default()
+        };
+        let mut world = horizon_client::items::Items::empty();
+        let group = |member: &str| {
+            HashMap::from([("minecraft:group".into(), HashSet::from([member.to_owned()]))])
+        };
+        world.item_tags = group("minecraft:stick");
+        world.entity_type_tags = group("minecraft:pig").into();
+        let builtin = Builtin {
+            registries: HashMap::from([
+                (
+                    "minecraft:item".into(),
+                    Ids::from_names(vec!["minecraft:coal".into()]),
+                ),
+                (
+                    "minecraft:entity_type".into(),
+                    Ids::from_names(vec!["minecraft:cow".into()]),
+                ),
+            ]),
+        };
+        let mut dynamic = Dynamic::default();
+        dynamic.tags.insert("minecraft:item".into(), HashMap::new());
+        ids.bind_plain_tags(&world, Some((&builtin, &dynamic)));
+        assert_eq!(ids.items.id("minecraft:stick"), None);
+        assert_eq!(ids.entities.id("minecraft:pig"), Some(4));
+
+        dynamic.tags.clear();
+        dynamic.tags.insert(
+            "minecraft:entity_type".into(),
+            HashMap::from([("minecraft:group".into(), vec![-1, 0, 999])]),
+        );
+        ids.bind_plain_tags(&world, Some((&builtin, &dynamic)));
+        assert_eq!(ids.items.id("minecraft:stick"), Some(3));
+        assert_eq!(ids.entities.id("minecraft:pig"), None);
+        assert_eq!(ids.entities.id("minecraft:cow"), Some(4));
+    }
 }
 
 /// The ids a pack gives entities and block entities (4.1, 5.3), for the spans of the entity
 /// geometry.
 #[cfg_attr(test, derive(Default))]
 pub(super) struct PackIds {
-    entities: HashMap<String, i32>,
+    entities: PlainIds,
     blocks: BlockIds,
+    layers: std::sync::Arc<horizon_client::mesher::BlockLayerTable>,
     /// `blockEntityId` by block state, filled as states are drawn.
     block_states: RefCell<HashMap<u32, i32>>,
     /// The id of a name the file lacks: 65535, or 0 without the file.
@@ -287,7 +465,7 @@ pub(super) struct PackIds {
     missing_block: i32,
     /// `item.properties` (4.1) and the id of a held item the file lacks, or of an empty hand:
     /// −1, or 0 without the file (5.3).
-    items: HashMap<String, i32>,
+    items: PlainIds,
     missing_item: i32,
     /// `currentRenderedItemId` of each block item (`StateFacts::item` of its block's default
     /// state): that state's `block.properties` id, or 0.
@@ -304,15 +482,56 @@ pub(super) struct PackIds {
     pub(super) separate_ao: bool,
 }
 
-impl Game<'_> {
-    /// Loads the pack for the current dimension when it changed, and returns this frame's
-    /// inputs to the pack's uniforms.
-    pub(super) fn shader_pack_inputs(
+impl PackIds {
+    /// As for blocks, a synced registry (even an empty one) replaces the world's tags.
+    /// This also covers integrated connections, where gameplay keeps its own item tables.
+    fn bind_plain_tags(
         &mut self,
-        camera: glam::DVec3,
-        partial: f32,
-        sky: &horizon_client::environment::Sky,
-    ) -> PackInputs {
+        world: &horizon_client::items::Items,
+        synced: Option<(
+            &horizon_protocol::registry::Builtin,
+            &horizon_protocol::registry::Dynamic,
+        )>,
+    ) {
+        for (ids, registry, fallback) in [
+            (&mut self.items, "minecraft:item", &world.item_tags),
+            (
+                &mut self.entities,
+                "minecraft:entity_type",
+                world.entity_type_tags.as_ref(),
+            ),
+        ] {
+            if let Some((builtin, dynamic)) = synced
+                && let Some(names) = builtin.get(registry)
+                && let Some(tags) = dynamic.tags.get(registry)
+            {
+                ids.bind_tags(|tag| {
+                    tags.get(tag)
+                        .into_iter()
+                        .flatten()
+                        .filter_map(|&id| names.name(id))
+                });
+            } else {
+                ids.bind_tags(|tag| fallback.get(tag).into_iter().flatten().map(String::as_str));
+            }
+        }
+    }
+}
+
+impl Game<'_> {
+    /// Starts or polls the selected pack while the world is still covered by its loading screen.
+    ///
+    /// The first gameplay frame used to be the first place that called
+    /// `shader_pack_inputs`, which let an unshaded world frame appear while the driver's
+    /// pipelines were compiling. Only the pack's own setup runs here; per-frame input
+    /// collection (and the mod hooks it asks) stays in [`Self::shader_pack_inputs`].
+    pub(super) fn tick_shader_pack_loading(&mut self) {
+        let _ = self.tick_shader_pack();
+    }
+
+    /// Loads or polls the pack for the current dimension when it changed, returning whether a
+    /// pack is picked and its inputs should be collected this frame.
+    fn tick_shader_pack(&mut self) -> bool {
         // A `shaders/` pack lights the faces itself unless `oldLighting=true`: sections mesh
         // without the game's face shading (the pack loaded or dropped below shows next frame).
         let pack_lighting = self.pack_ids.as_ref().is_some_and(|ids| !ids.old_lighting);
@@ -343,13 +562,12 @@ impl Game<'_> {
             self.streaming.looks = looks;
             self.all_sections_changed();
         } else if add_ray_looks {
-            self.streaming
-                .free(std::mem::take(&mut self.pending_uploads));
+            self.streaming.free(self.pending_uploads.take_all());
             self.streaming.reload_sections(&mut self.world);
         }
         let selected = picked_pack(&self.settings).to_owned();
         let path = self.native_shaders.resolve_path(
-            &Self::shader_packs_dir(),
+            Self::shader_packs_dir,
             &selected,
             dev_pack().is_some(),
         );
@@ -388,30 +606,47 @@ impl Game<'_> {
                 // Stopped because it isn't wanted any more: not the pack's failure.
                 Err(refused) if refused.is_cancelled() => {}
                 Err(refused) => {
+                    let no_room = refused.is_no_room();
                     for note in refused.notes {
                         log::warn!("shader pack {name}: {note}");
                     }
-                    self.shader_pack_failed(&name, dimension, &refused.reason);
+                    self.shader_pack_failed(&name, dimension, &refused.reason, no_room);
                 }
             }
         }
+        // A pack running without the room in video memory for what it draws into, frame after
+        // frame, is turned off before the frames it gives up end the game (#13624). Its files
+        // are not remembered as refused: picked again, with room, it runs.
+        let out_of_room = self.renderer.as_ref();
+        let out_of_room = out_of_room.filter(|r| r.shader_pack_out_of_room());
+        if let Some(dimension) = out_of_room.and_then(|r| r.shader_pack_dimension()) {
+            self.shader_pack_off(
+                &selected,
+                dimension,
+                "video memory is full",
+                format!("Shader pack {selected} was turned off: video memory is full"),
+            );
+        }
         if picked.is_empty() {
-            return PackInputs::default();
+            if horizon_client::sprites::labpbr_maps()
+                && self.rest_loader.is_none()
+                && self.pack_reload.is_none()
+                && !self.pending_pack_reload
+            {
+                horizon_client::sprites::set_labpbr_maps(false);
+                self.reload_packs();
+            }
+            return false;
         }
-        if !horizon_client::sprites::labpbr_maps() {
-            horizon_client::sprites::set_labpbr_maps(true);
-            self.reload_packs();
-            return PackInputs::default();
-        }
+        let native = (dev_pack().is_none() && selected.starts_with("horizon:"))
+            || horizon_shader_api::package::is_pack(&path);
         let name = selected.clone();
         let dimension = match self.dim {
             Dim::Overworld | Dim::Extra(_) => 0,
             Dim::Nether => -1,
             Dim::End => 1,
         };
-        if (dev_pack().is_none() && selected.starts_with("horizon:"))
-            || horizon_shader_api::package::is_pack(&path)
-        {
+        if native {
             // One of Horizon's own packs (game/modding/native_shaders.rs).
             self.tick_native_shader_pack(&path);
         } else if let Some(renderer) = &mut self.renderer
@@ -422,6 +657,7 @@ impl Game<'_> {
             let started = std::time::Instant::now();
             // A pack is not the game's own code: one that makes the shader compiler (or our
             // translation of it) panic is turned off instead of crashing every world load (#3525).
+            let mut no_room = false;
             let loaded = horizon_client::crash::contain(|| {
                 match Pack::open(&path).map(|p| p.with_chosen(chosen_shader_options(name))) {
                     Ok(pack) => {
@@ -455,8 +691,13 @@ impl Game<'_> {
                                 .collect(),
                         );
                         let folder = dimension_folder_named(&pack, self.dim.id(), dimension);
-                        let inputs = renderer.pack_inputs();
-                        let mut post = load_post(&pack, &folder, &properties, &macros, &inputs);
+                        // Without room in video memory for its block atlas it is not loaded.
+                        let mut post = renderer
+                            .translate_pack(&pack, &folder, &properties, &macros)
+                            .map_err(|refused| {
+                                no_room = refused.is_no_room();
+                                refused.reason
+                            })?;
                         // Textures that name one of the game's: from the resource packs over
                         // the game's own resources.
                         let resources = self.pack.source.clone();
@@ -471,20 +712,44 @@ impl Game<'_> {
                             biomes.list.iter().map(|b| b.name.as_str()).collect();
                         post.custom.set_biomes(&names);
                         let text = pack.read_text("block.properties").unwrap_or_default();
-                        let items = world_items!(self);
+                        let world = world_items!(self);
+                        let synced = self
+                            .remote
+                            .as_ref()
+                            .map(|r| (r.builtin.as_ref(), r.registries.as_ref()));
                         let ids = resolve_block_tags(
                             &BlockIds::parse(&Properties::parse(&text, &macros)),
-                            &items.block_tags,
-                            self.remote
-                                .as_ref()
-                                .map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+                            &world.block_tags,
+                            synced,
                         );
                         for note in &ids.notes {
                             log::warn!("shader pack {name}: block.properties: {note}");
                         }
-                        let text = pack.read_text("entity.properties");
+                        let layer_properties = Properties::parse(
+                            &pack.read_text("block.properties").unwrap_or_default(),
+                            &macros,
+                        );
+                        let layers = horizon_shaders::BlockLayers::parse(&layer_properties);
+                        for note in &layers.notes {
+                            log::warn!("shader pack {name}: block.properties: {note}");
+                        }
+                        let layers = horizon_client::mesher::BlockLayerTable::resolve(
+                            self.pack.assets.registry,
+                            &layers,
+                        )
+                        .with_lava_layers(
+                            ["lava_still", "lava_flow"]
+                                .iter()
+                                .filter_map(|f| {
+                                    let name = format!("minecraft:block/{f}");
+                                    self.pack.render.sprite_layers.get(&name).map(|&l| l as u16)
+                                })
+                                .collect(),
+                        )
+                        .into();
+                        let entity_text = pack.read_text("entity.properties");
                         let entities = BlockIds::parse_kind(
-                            &Properties::parse(text.as_deref().unwrap_or_default(), &macros),
+                            &Properties::parse(entity_text.as_deref().unwrap_or_default(), &macros),
                             "entity",
                         );
                         let text = pack.read_text("item.properties");
@@ -494,10 +759,11 @@ impl Game<'_> {
                         );
                         let block_items =
                             block_item_ids(self.res.facts(), self.pack.assets.registry, &ids);
-                        self.pack_ids = Some(PackIds {
+                        let mut pack_ids = PackIds {
+                            layers,
                             block_items,
                             item_file: text.is_some(),
-                            items: items.plain(),
+                            items: items.into_plain(),
                             missing_item: if text.is_some() { -1 } else { 0 },
                             // OQ-21: on unless the pack turns it off.
                             old_hand_light: properties
@@ -512,12 +778,14 @@ impl Game<'_> {
                                 .get("oldLighting")
                                 .is_some_and(|v| v.trim() == "true"),
                             separate_ao,
-                            entities: entities.plain(),
-                            missing_entity: if text.is_some() { 65535 } else { 0 },
+                            entities: entities.into_plain(),
+                            missing_entity: if entity_text.is_some() { 65535 } else { 0 },
                             missing_block: if ids.is_empty() { 0 } else { 65535 },
                             blocks: ids.clone(),
                             block_states: RefCell::default(),
-                        });
+                        };
+                        pack_ids.bind_plain_tags(world, synced);
+                        self.pack_ids = Some(pack_ids);
                         let started_ids = std::time::Instant::now();
                         let table = terrain_state_ids(self.pack.assets.registry, &ids);
                         log::info!(
@@ -543,8 +811,45 @@ impl Game<'_> {
             });
             // A pack that can't run is turned off like one that panics.
             if let Err(error) = loaded.flatten() {
-                self.shader_pack_failed(name, dimension, &error);
+                self.shader_pack_failed(name, dimension, &error, no_room);
             }
+        }
+        self.sync_block_layers();
+        // Wait for a settled pipeline and resource loader: the no-pack dimension marker
+        // below must not be mistaken for new demand while its resource reload is pending.
+        // This also releases maps after synchronous pack-open errors, which never poll.
+        if !native
+            && self.rest_loader.is_none()
+            && self.pack_reload.is_none()
+            && !self.pending_pack_reload
+            && let Some(renderer) = &mut self.renderer
+            && !renderer.shader_pack_loading()
+            && renderer.shader_pack_dimension() == Some(dimension)
+        {
+            let material_maps = renderer.shader_pack_material_maps();
+            if material_maps != horizon_client::sprites::labpbr_maps() {
+                horizon_client::sprites::set_labpbr_maps(material_maps);
+                // Mark this dimension without a pack until the rebuilt renderer has its
+                // maps, rather than drawing a material shader with temporary stand-ins.
+                let _ = renderer.set_shader_pack(dimension, None, &[]);
+                self.reload_packs();
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Returns this frame's inputs to the picked pack's uniforms. The pack's own setup ran in
+    /// [`Self::tick_shader_pack`] (already this frame during level loading), so the per-frame
+    /// values and mod hooks here run once.
+    pub(super) fn shader_pack_inputs(
+        &mut self,
+        camera: glam::DVec3,
+        partial: f32,
+        sky: &horizon_client::environment::Sky,
+    ) -> PackInputs {
+        if !self.tick_shader_pack() {
+            return PackInputs::default();
         }
         let lerp = |(old, new): (f32, f32)| old + (new - old) * partial;
         let at = camera.floor().as_ivec3();
@@ -555,6 +860,7 @@ impl Game<'_> {
             .get(&(at.x >> 4, at.z >> 4))
             .map(|c| c.biome(at.x, at.y, at.z));
         let (held_items, held_light) = self.held_for_pack();
+        let bolts = self.bolt_instances(camera);
         let status = self.pack_player_status();
         let (end_flash, end_flash_direction) = self.end_flash_for_pack(partial);
         let info = biome.map(|b| world_biomes!(self).get(b));
@@ -613,7 +919,17 @@ impl Game<'_> {
             end_flash,
             end_flash_direction,
             ambient_light: dimension.map_or(0.0, |d| d.ambient_light),
+            dimension: match self.dim {
+                Dim::Overworld => 0,
+                Dim::Nether => -1,
+                Dim::End => 1,
+                Dim::Extra(_) => 2,
+            },
             mood: self.ambience.moodiness,
+            boss_battle: self.boss_overlay.boss_battle(),
+            lightning_bolt_position: horizon_client::gfx::pack_uniforms::lightning_bolt_position(
+                camera, &bolts,
+            ),
             still_ticks: self.clock.still().then(|| self.visual_ticks()),
             frame_timing: None,
         }
@@ -650,9 +966,35 @@ impl Game<'_> {
         }
     }
 
+    /// Pack selection, options, load failure and world setup all converge here. A worker
+    /// keeps its immutable table snapshot; changing it invalidates resident/pending meshes.
+    fn sync_block_layers(&mut self) {
+        let layers = self.pack_ids.as_ref().map(|ids| &ids.layers);
+        let changed = match layers {
+            Some(layers) => layers != &self.streaming.block_layers,
+            None => {
+                let empty = horizon_client::mesher::BlockLayerTable::default();
+                *self.streaming.block_layers != empty
+            }
+        };
+        if changed {
+            self.streaming.block_layers = layers.cloned().unwrap_or_default();
+            self.all_sections_changed();
+        }
+    }
+
     /// Tag-dependent ID tables and cached block entity IDs must be rebuilt after a
     /// world's data packs or a remote server replace their tags.
     pub(super) fn invalidate_tagged_shader_ids(&mut self) {
+        // A Horizon pack whose `[[materials]] blocks` name a tag is built again with the new tags,
+        // one still building too: the new build cancels the one that took the old tags.
+        if self
+            .renderer
+            .as_ref()
+            .is_some_and(|r| r.native_pack_name().is_some() || r.native_pack_loading())
+        {
+            self.native_shaders.retag();
+        }
         if self
             .pack_ids
             .as_ref()
@@ -660,8 +1002,16 @@ impl Game<'_> {
         {
             self.pack_ids = None;
             if let Some(renderer) = &mut self.renderer {
-                renderer.drop_shader_packs();
+                renderer.unload_shader_pack();
             }
+        } else if let Some(ids) = &mut self.pack_ids {
+            // Only uniforms change: no GPU tables or pipelines to invalidate.
+            ids.bind_plain_tags(
+                world_items!(self),
+                self.remote
+                    .as_ref()
+                    .map(|r| (r.builtin.as_ref(), r.registries.as_ref())),
+            );
         }
     }
 
@@ -683,16 +1033,27 @@ impl Game<'_> {
         write_shader_options(&options);
         self.pack_ids = None;
         if let Some(renderer) = &mut self.renderer {
-            renderer.drop_shader_packs();
+            // The block atlases stay: no option of the pack changes them.
+            renderer.unload_shader_pack();
         }
     }
 
     /// Turns off the pack `name` after loading it panicked or failed: nothing runs in its place,
     /// it is no longer the picked pack (so the next start does not load it again), and the chat
-    /// says so.
-    fn shader_pack_failed(&mut self, name: &str, dimension: i32, error: &str) {
+    /// says so. Its files are remembered as refused, so they are not tried again as they are,
+    /// unless only video memory was full (`no_room`): picked again, the same files may load.
+    fn shader_pack_failed(&mut self, name: &str, dimension: i32, error: &str, no_room: bool) {
         let path = Self::shader_packs_dir().join(name);
-        remember(&path, fingerprint(&path), false);
+        if !no_room {
+            remember(&path, fingerprint(&path), false);
+        }
+        let said = format!("Shader pack {name} could not be loaded and was turned off");
+        self.shader_pack_off(name, dimension, error, said);
+    }
+
+    /// Turns off the pack `name`, loading or running: nothing runs in its place, what it held in
+    /// video memory is freed, it is no longer the picked pack, and the chat says `said`.
+    fn shader_pack_off(&mut self, name: &str, dimension: i32, error: &str, said: String) {
         log::error!("shader pack {name}: turned off: {error}");
         self.pack_ids = None;
         if let Some(renderer) = &mut self.renderer {
@@ -704,10 +1065,7 @@ impl Game<'_> {
             self.settings.horizon.shader_pack.clear();
             self.settings.save(&Self::options_path());
         }
-        self.system_message(Text::colored(
-            format!("Shader pack {name} could not be loaded and was turned off"),
-            0xFF5555,
-        ));
+        self.system_message(Text::colored(said, 0xFF5555));
     }
 
     /// Whether the game's vignette draws: the option, unless the loaded pack turns it off.
@@ -720,7 +1078,7 @@ impl Game<'_> {
         self.pack_ids.as_ref().map_or(0, |ids| {
             rendered_item_id(
                 ids.block_items.get(item).copied(),
-                ids.items.get(item).copied(),
+                ids.items.id(item),
                 ids.item_file,
             )
         })
@@ -737,7 +1095,7 @@ impl Game<'_> {
         };
         let hands = [self.selected, super::shield::OFFHAND_SLOT].map(|slot| {
             let item = self.stack_in(slot).map(|s| &*s.item);
-            let id = item.and_then(|i| ids.items.get(i).copied());
+            let id = item.and_then(|i| ids.items.id(i));
             (
                 id.unwrap_or(ids.missing_item),
                 item.map_or(0, |i| i32::from(lum.of(i))),
@@ -765,12 +1123,9 @@ impl Game<'_> {
     }
 
     fn mark_entity_part(&self, start: usize, name: &str, translucent: bool) {
+        self.mark_entity_material(start, name, false);
         let id = match &self.pack_ids {
-            Some(ids) => ids
-                .entities
-                .get(name)
-                .copied()
-                .unwrap_or(ids.missing_entity),
+            Some(ids) => ids.entities.id(name).unwrap_or(ids.missing_entity),
             None if native_spans() => name_id(name),
             None => return,
         };
@@ -785,6 +1140,14 @@ impl Game<'_> {
 
     /// Starts a span for the block entity of block state `state`.
     pub(super) fn mark_block_entity(&self, start: usize, state: u32) {
+        let block = self
+            .pack
+            .assets
+            .registry
+            .state(horizon_world::registry::BlockStateId(state));
+        if let Some(block) = block {
+            self.mark_entity_material(start, &block.name, true);
+        }
         let Some(ids) = &self.pack_ids else {
             if native_spans() {
                 self.push_span(start, "BLOCK_ENTITIES", state as i32);
@@ -1110,23 +1473,25 @@ mod block_id_tests {
 /// their sprite layer, not their block. A layer takes the id of the block named like its sprite
 /// (`block/oak_leaves` for `oak_leaves`, and still/flow sprites for their fluid), else the id
 /// most blocks drawing it share (ties: the lowest); -1 when no block drawing it has one.
-/// y is 1 for the fluid sprites, 0 otherwise (`fluid_pairs`).
-pub(super) fn block_id_table(pack: &super::PackResources, ids: &BlockIds) -> Vec<i32> {
-    let layers = pack
-        .render
-        .sprite_layers
-        .values()
-        .max()
-        .map_or(0, |l| l + 1) as usize;
-    let sprite = |name: &str| pack.render.sprite_layers.get(name).copied();
+/// Sprite-layer `(id, fluid)` pairs from `block.properties` using the `Arc`-backed parts of
+/// `PackResources` so a background native shader build can compute material block IDs without
+/// borrowing `Game`. `y` is 1 for fluid sprites, 0 otherwise (`fluid_pairs`).
+pub(super) fn block_id_table_from(
+    render: &horizon_client::assets::RenderAssets,
+    assets: &horizon_client::assets::Assets,
+    layer_names: &HashMap<u32, String>,
+    ids: &BlockIds,
+) -> Vec<i32> {
+    let layers = render.sprite_layers.values().max().map_or(0, |l| l + 1) as usize;
+    let sprite = |name: &str| render.sprite_layers.get(name).copied();
     let fluids = ["water_still", "water_flow", "lava_still", "lava_flow"]
         .map(|f| sprite(&format!("minecraft:block/{f}")));
     let mut table = fluid_pairs(layers, fluids.into_iter().flatten());
     if ids.is_empty() {
         return table;
     }
-    let registry = pack.assets.registry;
-    let catalog = &pack.render.model_catalog;
+    let registry = assets.registry;
+    let catalog = &render.model_catalog;
     // (layer, id) -> (a block named like the sprite, the blocks).
     let mut votes = BlockIdVotes::default();
     for i in 0..registry.len() {
@@ -1143,7 +1508,7 @@ pub(super) fn block_id_table(pack: &super::PackResources, ids: &BlockIds) -> Vec
                 layer,
                 id,
                 &state.name,
-                pack.layer_names.get(&layer).map(String::as_str),
+                layer_names.get(&layer).map(String::as_str),
             );
         };
         // Fluids draw from their own sprites.
@@ -1221,6 +1586,17 @@ mod rendered_item_tests {
 mod native_pack_tests {
     use super::{active_pack, pack_draws_flat, pack_reads_vertices, picked_pack_shape};
     use horizon_client::mod_list::{Installed, ModList, NativePage};
+
+    /// With no pick neither the frame's key nor the shape looks at the disk (`follow_frame`
+    /// asks every frame), so neither depends on whether `shaderpacks/` is there.
+    #[test]
+    fn no_pick_reads_nothing_from_disk() {
+        use super::{PickedPack, pick_key, shape_of};
+        let key = pick_key("", || panic!("the key looks at the disk"));
+        assert_eq!(key, (std::path::PathBuf::new(), Some(false)));
+        let shape = shape_of("", || panic!("the shape looks at the disk"));
+        assert_eq!(shape, PickedPack::default());
+    }
 
     #[test]
     fn unknown_pack_is_optimistic_but_refusal_owner_and_presence_override_it() {

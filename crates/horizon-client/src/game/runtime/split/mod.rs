@@ -1,3 +1,4 @@
+// game-module-visibility: pub(crate)
 //! Splitscreen (in parts; arismoko/horizon#3541): more players on this computer in P1's world, each its own `Game`
 //! in this process that joins P1's server thread through memory. Every player renders offscreen
 //! on one device and the window's compositor copies their frames into their views (halves for
@@ -16,10 +17,11 @@
 //! data (`Resources`, the packs), one audio output and P1's server. Not one game process per
 //! player: that needs GPU textures, input and audio shared across processes.
 //!
-//! Controllers: P1's is the first used in a menu. In P1's world a controller it isn't using
+//! Controllers: P1 keeps the one it plays with as splitscreen turns on or off; with none, or P1 on
+//! the keyboard and mouse, P1's is the first used in a menu. In P1's world a controller nobody has
 //! pressing a button is offered to join, on every view (A joins, Y gives it to P1, B says no); a
-//! controller that disconnects leaves its player waiting, its view dimmed, until it comes back
-//! or another takes over (`pads`).
+//! controller that disconnects leaves its player waiting, its view dimmed, until it comes back or
+//! another takes over (`pads`; `owners` says whose each is).
 //!
 //! Horizon Settings > Splitscreen... enables joining (off by default).
 //! `HORIZON_SPLIT=N` (testing) enables it too, and
@@ -52,6 +54,7 @@ use winit::{
 mod frames;
 mod hud;
 pub(super) mod launcher;
+mod owners;
 mod pads;
 mod players;
 mod setup;
@@ -82,8 +85,10 @@ impl Game<'_> {
     }
 }
 
-const WINDOW_1: &str = "Window 1";
-const NEW_WINDOW: &str = "New window";
+/// What a player still picking its profile is called.
+fn new_player() -> String {
+    horizon_client::lang::tr("horizon.splitscreen.new_player", &[])
+}
 
 struct Guest<'a> {
     game: Box<Game<'a>>,
@@ -121,6 +126,8 @@ pub(super) struct Split<'a> {
     /// monitor, and P1's.
     windows: Vec<layout::Window>,
     p1_window: u8,
+    /// P1's name for the profile pages (`sync_profiles`).
+    p1_name: horizon_client::split_profiles::FirstPlayer,
     /// Seats in the order their views fill a shared window.
     order: Vec<usize>,
     /// Seats represented by the open Setup draft, to detect join/leave changes.
@@ -160,15 +167,11 @@ pub(super) struct Split<'a> {
     spent: [Duration; 4],
     spent_frames: u32,
     frame_started: Option<Instant>,
-    /// The controllers while several play (`pads`), and P1's.
+    /// The controllers while several play (`pads`), and whose each is.
     pads: PadRouter,
-    p1_pad: pads::P1Pad<PadId>,
+    owners: owners::Owners<PadId>,
     /// Pads whose buttons still count as the press that gave them: released first.
     fresh: Vec<PadId>,
-    /// Controllers offered to join, each since when: several may join at once.
-    offers: Vec<(PadId, Instant)>,
-    /// Players whose controller disconnected, longest waiting first.
-    lost: Vec<pads::Lost<PadId>>,
 }
 
 impl<'a> Split<'a> {
@@ -191,6 +194,7 @@ impl<'a> Split<'a> {
                 placement: Placement::Free(None),
             }],
             p1_window: 1,
+            p1_name: Default::default(),
             order: Vec::new(),
             setup_seats: Vec::new(),
             window1_shown: true,
@@ -215,10 +219,8 @@ impl<'a> Split<'a> {
             spent_frames: 0,
             frame_started: None,
             pads: Default::default(),
-            p1_pad: Default::default(),
+            owners: Default::default(),
             fresh: Vec::new(),
-            offers: Vec::new(),
-            lost: Vec::new(),
         }
     }
 
@@ -312,10 +314,7 @@ impl<'a> Split<'a> {
     fn name(&self, i: usize) -> String {
         match i {
             0 => "P1".into(),
-            _ => self.guests[i - 1]
-                .name
-                .clone()
-                .unwrap_or_else(|| "New player".into()),
+            _ => self.guests[i - 1].name.clone().unwrap_or_else(new_player),
         }
     }
 
@@ -362,7 +361,7 @@ impl<'a> Split<'a> {
         let window = self.host.window.clone().ok_or("no window")?;
         let mut old = self.host.renderer.take().ok_or("no renderer")?;
         old.release_surface();
-        let api = self.host.settings.horizon.api;
+        let api = self.host.settings.horizon.effective_api();
         let batching = self.host.settings.horizon.translucent_batching;
         let shader_pack = super::shader_packs::picked_pack_shape(&self.host.settings);
         let built = build_renderer(
@@ -432,12 +431,14 @@ impl<'a> Split<'a> {
         self.applied.clear();
         self.order.clear();
         self.setup_seats.clear();
+        self.host.split_hud.alone();
         if !watching {
             self.stop_routing();
         }
         self.p1_window = 1;
         self.windows.truncate(1);
-        self.surfaces.truncate(1);
+        // Window 1 is the first surface, and the only one numbered 1.
+        self.close_surfaces(|s| s.key == 1);
         let Some(main) = self.surfaces.pop() else {
             return Ok(());
         };
@@ -447,7 +448,7 @@ impl<'a> Split<'a> {
         self.host.window = Some(window.clone());
         let old = self.host.renderer.take().ok_or("no renderer")?;
         old.take_back(main.compositor);
-        let api = self.host.settings.horizon.api;
+        let api = self.host.settings.horizon.effective_api();
         let batching = self.host.settings.horizon.translucent_batching;
         let shader_pack = super::shader_packs::picked_pack_shape(&self.host.settings);
         let built = build_renderer(
@@ -511,19 +512,31 @@ impl<'a> Split<'a> {
         if self.host.integrated.is_some() || self.host.remote.is_none() {
             return None;
         }
-        self.host.server_address().map(str::to_owned)
+        self.host.last_server.address().map(str::to_owned)
     }
 
     /// The pads' players who accepted, and the testing players (`HORIZON_SPLIT`, one a frame),
     /// join: whether anyone did.
     fn admit(&mut self, _event_loop: &ActiveEventLoop, pad_joins: Vec<PadId>) -> bool {
         let mut changed = false;
+        // P1's turn may have left the world or turned splitscreen off since they accepted.
+        let open = self.in_world() && (self.host.settings.extras.splitscreen || self.forced);
         for pad in pad_joins {
+            if !open {
+                self.restore_given_up_pad(pad);
+                continue;
+            }
             match self.join(Some(pad), None) {
-                Ok(()) => changed = true,
+                Ok(()) => {
+                    if let Some(g) = self.guests.last() {
+                        self.owners.seat(pad, g.seat);
+                    }
+                    changed = true;
+                }
                 Err(e) => {
                     self.restore_given_up_pad(pad);
                     log::warn!("Horizon: splitscreen: a player could not join: {e}");
+                    self.join_failed(&e);
                 }
             }
         }
@@ -541,6 +554,7 @@ impl<'a> Split<'a> {
                     // One player failing doesn't stop the others: P1 keeps playing.
                     log::warn!("Horizon: splitscreen player couldn't join: {e}");
                     self.test_players = 0;
+                    self.join_failed(&e);
                 }
             }
         }
@@ -549,8 +563,8 @@ impl<'a> Split<'a> {
 
     /// Each window shows its players' frames, then the GPU wait, once, for all of them. Only
     /// the game's window waits for the display (vsync): windows each waiting would divide the rate.
-    /// When the windows had presented (before the GPU wait), for the frame-time readout.
-    fn present(&mut self) -> Instant {
+    /// Return the time before the GPU wait and the refresh rate if a display paced this frame.
+    fn present(&mut self, drawn: &[bool]) -> (Instant, Option<i32>) {
         let views = self.views();
         let vsync = self.host.settings.vsync;
         let paced = windows::paced_surface(self.window1_shown, self.surfaces.len());
@@ -559,20 +573,31 @@ impl<'a> Split<'a> {
         // frame is submitted while it waits. Land this turn's frames on the submit
         // threads first (the compositor then copies views already submitted, too).
         self.wait_queues();
-        let renderers: Vec<_> = std::iter::once(&self.host.renderer)
-            .chain(self.guests.iter().map(|g| &g.game.renderer))
-            .collect();
+        let renderers = std::iter::once(&self.host.renderer)
+            .chain(self.guests.iter().map(|g| &g.game.renderer));
+        let mut vsync_hz = None;
         for (k, surface) in self.surfaces.iter_mut().enumerate() {
+            // Wayland shows a window once something is presented on it. On a shared window,
+            // keep skipped players' last textures alongside any newly drawn views.
+            if !windows::presents(self.offscreen) || !surface_updated(k, &views, drawn) {
+                continue;
+            }
             let frames: Vec<_> = renderers
-                .iter()
+                .clone()
                 .zip(&views)
                 .filter(|(_, v)| v.0 == k)
                 .filter_map(|(r, v)| Some((r.as_ref()?.offscreen_frame()?, v.1)))
                 .collect();
             surface.compositor.set_vsync(vsync && k == paced);
-            // Wayland shows a window once something is presented on it.
-            if windows::presents(self.offscreen) {
-                surface.compositor.present(&frames);
+            // Credit the display with pacing only where presenting waits
+            // for it: a VSync that fell back to Mailbox/Immediate on a
+            // surface offering no Fifo leaves the software limiter on.
+            if surface.compositor.present(&frames) && surface.compositor.waits_for_display() {
+                let refresh = surface
+                    .window
+                    .current_monitor()
+                    .and_then(|m| m.refresh_rate_millihertz());
+                vsync_hz = Some(refresh.map_or(60, |mhz| mhz.div_ceil(1000) as i32));
             }
         }
         let presented = Instant::now();
@@ -583,7 +608,7 @@ impl<'a> Split<'a> {
             renderer.paced_elsewhere = true;
             renderer.wait_in_flight();
         }
-        presented
+        (presented, vsync_hz)
     }
     /// Every player's frame submitted by its submit thread, no device wait: before
     /// anything reconfigures a surface, whose wait for the GPU breaks on a submission
@@ -595,6 +620,25 @@ impl<'a> Split<'a> {
             renderer.wait_submissions();
         }
     }
+}
+
+/// Splitscreen's `Split` is the app of a game with players: registered with the engine's app
+/// hook (`loading_screen::app_hook`) at startup.
+impl<'a> super::loading_screen::app_hook::GameApp<'a> for Split<'a> {
+    fn game(&mut self) -> &mut Game<'a> {
+        &mut self.host
+    }
+    fn into_game(self: Box<Self>) -> Game<'a> {
+        self.host
+    }
+}
+
+fn app<'a>(game: Game<'a>) -> Box<dyn super::loading_screen::app_hook::GameApp<'a> + 'a> {
+    Box::new(Split::new(game))
+}
+
+pub(crate) fn register() {
+    super::loading_screen::app_hook::register(app);
 }
 
 impl ApplicationHandler for Split<'_> {
@@ -680,7 +724,10 @@ impl ApplicationHandler for Split<'_> {
                     && !holding
                 {
                     self.handoff(clicked);
-                    self.tag(clicked, "Keyboard and mouse");
+                    self.tag(
+                        clicked,
+                        &horizon_client::lang::tr("horizon.splitscreen.keyboard_mouse", &[]),
+                    );
                     let position = self.cursor_in_focus();
                     if let Some((player, id)) = self.player(clicked) {
                         player.window_event(
@@ -762,11 +809,11 @@ impl ApplicationHandler for Split<'_> {
             // output (rumble, triggers) through the split's reader for P1's turn.
             let pad_joins = self.route_pads(true);
             self.turn(0);
-            if let Some(id) = self.p1_pad.owner {
+            if let Some(id) = self.owners.pad_of(owners::P1) {
                 self.pads.lend_output(&mut self.host.pad, id);
             }
             self.host.about_to_wait(event_loop);
-            if self.p1_pad.owner.is_some() {
+            if self.owners.pad_of(owners::P1).is_some() {
                 self.pads.reclaim_output(&mut self.host.pad);
             }
             if self.admit(event_loop, pad_joins) {
@@ -780,8 +827,12 @@ impl ApplicationHandler for Split<'_> {
             self.spent[3] += started.saturating_duration_since(previous);
         }
         let pad_joins = self.route_pads(false);
+        // Count actual draws, including scripted runs that render despite a `0` answer.
+        let mut drawn = [false; MAX_PLAYERS];
         self.turn(0);
+        let before = self.host.frames;
         self.host.about_to_wait(event_loop);
+        drawn[0] = self.host.frames != before;
         let mut changed = self.drop_out() | self.admit(event_loop, pad_joins);
         self.follow_pack_answer();
         self.sync_profiles();
@@ -797,7 +848,7 @@ impl ApplicationHandler for Split<'_> {
         self.host.split_hud.badge = Some("P1".into());
         self.host.split_hud.names = names;
         for g in &mut self.guests {
-            g.game.split_hud.badge = Some(g.name.clone().unwrap_or_else(|| "New player".into()));
+            g.game.split_hud.badge = Some(g.name.clone().unwrap_or_else(new_player));
             g.game.split_hud.names = names;
         }
         let master = self.host.audio.master;
@@ -805,7 +856,16 @@ impl ApplicationHandler for Split<'_> {
             self.turn(i + 1);
             // One set of speakers: P1's volume.
             self.guests[i].game.audio.master = master;
+            let device = self.host.audio.device();
+            self.guests[i].game.audio.follow_device(device);
+            self.guests[i]
+                .game
+                .ui
+                .options
+                .set_split_output(device, self.host.settings.directional_audio());
+            let before = self.guests[i].game.frames;
             self.guests[i].game.about_to_wait(event_loop);
+            drawn[i + 1] = self.guests[i].game.frames != before;
             // A player's game stops the event loop on an error, as P1's does: say why.
             if let Some(e) = &self.guests[i].game.error {
                 log::error!("Horizon: splitscreen: P{}: {e}", self.guests[i].seat);
@@ -833,7 +893,7 @@ impl ApplicationHandler for Split<'_> {
         }
         self.pads.play_rumbles(
             &mut self.host.pad,
-            self.p1_pad.owner,
+            self.owners.pad_of(owners::P1),
             self.host.settings.controller.impulse_triggers,
             false,
         );
@@ -846,7 +906,7 @@ impl ApplicationHandler for Split<'_> {
         }
         self.turn(0);
         let rendered = Instant::now();
-        let presented = self.present();
+        let (presented, vsync_hz) = self.present(&drawn);
         let waited = Instant::now();
         for (k, d) in [rendered - started, presented - rendered, waited - presented]
             .into_iter()
@@ -861,21 +921,17 @@ impl ApplicationHandler for Split<'_> {
         // One pace for all: the fastest any player wants, so an idle one (vanilla's AFK limit)
         // can't slow the others. With vsync the display paces anything at or above its refresh
         // rate; the limiter on top would miss refreshes.
-        let limit = std::iter::once(self.host.framerate_limit())
-            .chain(self.guests.iter().map(|g| g.game.framerate_limit()))
+        // Each player's drawn answer (`frame_limit_answer`), not a fresh ask: a stateful
+        // listener answered once for the draw, and pacing keeps that answer even when it
+        // skipped rendering with `0`.
+        let limit = std::iter::once(self.host.frame_limit_answer())
+            .chain(self.guests.iter().map(|g| g.game.frame_limit_answer()))
             .max()
             .unwrap_or(60);
-        let refresh_hz = self
-            .surfaces
-            .get(windows::paced_surface(
-                self.window1_shown,
-                self.surfaces.len(),
-            ))
-            .and_then(|s| s.window.current_monitor()?.refresh_rate_millihertz())
-            .map_or(60, |mhz| mhz.div_ceil(1000) as i32);
-        // Offscreen, nothing presents: no display paces the frames.
-        if !(self.host.settings.vsync && limit >= refresh_hz && windows::presents(self.offscreen)) {
-            horizon_client::window::end_frame(&mut self.limiter, limit, &mut self.clock);
+        let pace = split_pace(limit);
+        // Offscreen or with the vsynced window skipped, no display paced this frame.
+        if vsync_hz.is_none_or(|hz| pace < hz) {
+            horizon_client::window::end_frame(&mut self.limiter, pace, &mut self.clock);
         }
     }
 
@@ -887,6 +943,21 @@ impl ApplicationHandler for Split<'_> {
         }
         self.turn(0);
     }
+}
+
+/// A retained texture alone is not a reason to present a window.
+fn surface_updated(surface: usize, views: &[View], drawn: &[bool]) -> bool {
+    views
+        .iter()
+        .zip(drawn)
+        .any(|(view, &fresh)| view.0 == surface && fresh)
+}
+
+/// Splitscreen pacing for the aggregated limit: a frame every player skipped (`0`) still
+/// waits at the minimised pace (10 fps) so ticks, input and the loop continue without
+/// spinning; any positive answer paces at the fastest player's limit.
+fn split_pace(limit: i32) -> i32 {
+    if limit <= 0 { 10 } else { limit }
 }
 
 impl Game<'_> {
@@ -938,5 +1009,29 @@ impl Game<'_> {
         }
         self.capture(false);
         self.keyboard_mouse = false;
+    }
+}
+
+#[cfg(test)]
+mod framerate_pace_tests {
+    use super::{PhysicalSize, layout, split_pace, surface_updated};
+
+    #[test]
+    fn only_windows_with_a_new_player_frame_present() {
+        let views = layout::place(&[0, 0, 1], &[PhysicalSize::new(800, 600); 2], 0, 0);
+        let skipped = [false; 3];
+        assert!(!surface_updated(0, &views, &skipped));
+        assert!(!surface_updated(1, &views, &skipped));
+
+        let guest_only = [false, true, false];
+        assert!(surface_updated(0, &views, &guest_only));
+        assert!(!surface_updated(1, &views, &guest_only));
+    }
+
+    #[test]
+    fn a_skipped_split_frame_paces_at_the_minimised_rate() {
+        assert_eq!(split_pace(0), 10);
+        assert_eq!(split_pace(-1), 10);
+        assert_eq!(split_pace(120), 120);
     }
 }

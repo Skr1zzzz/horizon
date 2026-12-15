@@ -24,10 +24,61 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn native_corner_shown(&self, corner: Corner) -> bool;
     /// Side: client.
+    /// Whether the debug overlay will draw this frame (`DebugScreenOverlay.showDebugScreen`):
+    /// true when any debug entry is enabled (including always-on entries while F3 is off) and
+    /// either the HUD is not hidden or a screen is open.
+    #[access(ClientSetup)]
+    fn debug_overlay_visible(&self) -> bool;
+    /// Side: client.
     /// Select HUD and hand visibility, including after vanilla F1 input handling.
     /// Other first-person hand restrictions and render cancellation still apply.
     #[access(ClientSetup)]
     fn set_hud_mode(&mut self, mode: HudMode);
+    /// Side: client.
+    /// Which contextual bar the HUD shows above the hotbar now
+    /// (`Hud.nextContextualInfoState`): the jump bar while a controlled
+    /// jumpable mount is charging or recharging (or whenever one is ridden
+    /// and no waypoints are tracked), else the experience bar while
+    /// experience changed in the last 100 ticks or an experience-bar pin is
+    /// in force, else the locator bar while the server tracks waypoints,
+    /// else the experience bar in survival and adventure, else `Empty`.
+    /// `Empty` outside a client world. This is the choice the
+    /// `minecraft:contextual_info_bar` layer body branches on, pin included,
+    /// so a mod painting in `gui_layer_post` can gate on it instead of
+    /// re-deriving the choice from the waypoint, mount and experience reads.
+    /// It reports the choice, not whether the HUD is drawn: F1 and the other
+    /// visibility gates still apply to the drawing.
+    #[access(ClientSetup)]
+    fn current_contextual_bar(&self) -> ContextualBar;
+    /// Side: client.
+    /// Pins the experience bar as the contextual bar for as long as the
+    /// calling mod keeps the pin, or releases the calling mod's pin with
+    /// `false`. While any enabled mod pins it, the experience bar wins over
+    /// the locator bar even when no experience changed recently, as if
+    /// `Hud.willPrioritizeExperienceInfo` were always true; the level number
+    /// draws as it does for the recent-change bar. The pin never beats the
+    /// jump bar: while the player controls a jumpable mount the pin is
+    /// suppressed and the vanilla choice stands, and it takes effect again
+    /// on dismount. It also does nothing where there is no experience bar to
+    /// show (creative and spectator keep the locator bar or `Empty`). The
+    /// pin changes only which bar wins: experience gain, the 100-tick
+    /// recent-change window and the locator bar's own tracking are
+    /// untouched, and releasing the last pin returns to the vanilla choice
+    /// at once. Each mod holds its own pin, so one mod releasing does not
+    /// unpin another's; a disabled mod's pin does not count. Call it from a
+    /// tick or setup when the setting changes, not from a draw hook.
+    /// Returns `false`, recording nothing, when the call is not a mod's or
+    /// not on the client window; `true` means the calling mod's pin state
+    /// was recorded, not that the experience bar is the one showing now.
+    #[access(ClientSetup)]
+    fn set_experience_bar_pinned(&mut self, pinned: bool) -> bool;
+    /// Side: client.
+    /// Show styled `line` in this client's action bar, replacing the previous overlay
+    /// message and restarting its normal 60-tick lifetime. Available while playing,
+    /// including from local key callbacks on a remote server; sends nothing to the server.
+    /// An invalid component returns [`TextFormError`] without changing the overlay.
+    #[access(WorldOnly)]
+    fn show_action_bar(&mut self, line: Text) -> Result<(), TextFormError>;
     /// Side: client.
     /// The window's camera type (`Options.getCameraType`), including its latest pending request.
     #[access(ClientSetup)]
@@ -51,6 +102,14 @@ pub trait ClientViewClientHost {
     /// on the title screen.
     #[access(ClientSetup)]
     fn clock(&self) -> Option<Clock>;
+    /// Side: client.
+    /// The client's tick rate state as the server last synchronised it
+    /// (`ClientLevel.tickRateManager`: `tickrate`, `isFrozen`, `frozenTicksToRun`).
+    /// Readable once a client level exists (from login on, before the player is placed),
+    /// and `None` outside a client world: on the title screen, before login, or while
+    /// reconfiguring.
+    #[access(ClientSetup)]
+    fn tick_rate(&self) -> Option<ClientTickRate>;
     /// Side: client.
     /// The first block along the view within `distance` (at most 1024), past the loaded chunks over the distant terrain.
     #[access(ClientSetup)]
@@ -81,6 +140,52 @@ pub trait ClientViewClientHost {
     #[access(ClientSetup)]
     fn local_item_use(&self) -> Option<ItemUse>;
     /// Side: client.
+    /// Local attack charge (`Player.getAttackStrengthScale(partial)`), clamped to 0 through 1.
+    /// None without a logged-in local player or when `partial` is not finite.
+    #[access(ClientSetup)]
+    fn local_attack_strength_scale(&self, partial: f32) -> Option<f32>;
+    /// Side: client.
+    /// Ticks to fully recharge the local player's melee attack at the current main-hand
+    /// attack speed (`Player.getCurrentItemAttackStrengthDelay`). None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_attack_strength_delay(&self) -> Option<f32>;
+    /// Side: client.
+    /// How far the local player has charged its mount's jump (`LocalPlayer.getJumpRidingScale`),
+    /// in `0.0..=1.0`, matching the built-in jump bar. Returns `0.0` when not controlling a
+    /// jumpable mount or outside a client world.
+    #[access(ClientSetup)]
+    fn jump_riding_scale(&self) -> f32;
+    /// Side: client.
+    /// The local player's sleep timer (`Player.getSleepTimer`): 0 when awake, up to 100
+    /// while sleeping, and 100 through 109 during the wake fade. None without a logged-in
+    /// local player.
+    #[access(ClientSetup)]
+    fn local_sleep_timer(&self) -> Option<u32>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in `hand`, including its component patch.
+    /// Use [`ItemResource::value`] with the client host to read effective components.
+    /// None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_stack(&self, hand: Hand) -> Option<ItemStack>;
+    /// Side: client.
+    /// Fraction of the held stack's cooldown remaining (`ItemCooldowns.getCooldownPercent`
+    /// at partial tick 0), respecting the stack's cooldown group. Returns 0 for an empty
+    /// hand or inactive cooldown, and None without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_cooldown_percent(&self, hand: Hand) -> Option<f32>;
+    /// Side: client.
+    /// The held item's untranslated description key (`Item.getDescriptionId`), not the
+    /// stack's display name. None for an empty hand or without a logged-in local player.
+    #[access(ClientSetup)]
+    fn local_held_item_translation_key(&self, hand: Hand) -> Option<String>;
+    /// Side: client.
+    /// Owned snapshot of the local player's stack in the slot recorded for the current use,
+    /// with its component patch. None when no stack is in use or without a logged-in local
+    /// player. Use [`Self::local_item_use`] for the use timing and hand.
+    #[access(ClientSetup)]
+    fn local_item_in_use(&self) -> Option<ItemStack>;
+    /// Side: client.
     /// Turns the local player's view to `yaw` and `pitch` (degrees), as `setYRot` and `setXRot`
     /// store them: yaw as given (not wrapped; the server wraps it), pitch `% 360` then clamped to
     /// -90..90. The previous-frame angles move by the same amount, as `Entity.turn` does for the
@@ -107,6 +212,60 @@ pub trait ClientViewClientHost {
         columns: &[(i32, i32)],
         heightmap: Heightmap,
     ) -> Result<Vec<Option<i32>>, String>;
+    /// Side: client.
+    /// The surface of each requested `(x, z)` column, in input order (including repeats).
+    /// Uses the same first free Y as `client_surface_heights`; block, biome and light are
+    /// read from the client level's retained data at the surface, not from generation.
+    /// None for a column whose chunk this client does not hold; never loads a chunk.
+    /// `Err` without reading any column if there is no client world or more than 65,536
+    /// columns (`MAX_COLUMNS`) were requested.
+    #[access(WorldOnly)]
+    fn client_surface_columns(
+        &self,
+        columns: &[(i32, i32)],
+        heightmap: Heightmap,
+    ) -> Result<Vec<Option<SurfaceColumn>>, String>;
+    /// Side: client.
+    /// Chunk arrivals, changes and removals in the current client level (including
+    /// singleplayer). Each touched key occurs once with its current residency.
+    /// Pass None for a full snapshot; a cursor from another level or map, or outside
+    /// the retained history, also returns a full snapshot. A stale or unavailable
+    /// level handle returns None. Loads nothing.
+    #[access(WorldOnly)]
+    fn level_chunk_deltas(
+        &self,
+        level: LevelRef,
+        since: Option<ChunkDeltaCursor>,
+    ) -> Option<ChunkDeltas>;
+    /// Side: client.
+    /// For a client mod drawing a map past the loaded chunks: each column's surface as this window's far
+    /// terrain (the LOD Distance setting) holds it, whether or not the chunk is loaded. It is the finest
+    /// far tile sampled there, so a far column is the reduced surface of a cell up to many blocks wide, and
+    /// it comes from wherever the far terrain does (this world's generator, the server's offer, the chunks
+    /// kept from earlier visits). None for a column no tile covers yet, and for every
+    /// column while far terrain is off or not started; the tiles follow the camera, so a column far from it
+    /// can go back to None. Inside the loaded chunks read them instead (`client_surface_heights`): a tile can
+    /// lag an edit. `Err`, reading nothing, for no client world (the title screen) or more than 65,536
+    /// columns (`MAX_COLUMNS`).
+    #[access(WorldOnly)]
+    fn client_far_surface(
+        &self,
+        columns: &[(i32, i32)],
+    ) -> Result<Vec<Option<TerrainColumn>>, String>;
+    /// Side: client.
+    /// Read the CPU footprints of exact far-terrain tiles by `(tile_x, tile_z, level)`.
+    /// A tile's world origin is `(tile_x, tile_z) * (16 << level)`; each response
+    /// corresponds to one input. `None` means that exact tile is unavailable
+    /// or far terrain is off, not that its cells are empty. A ready tile still
+    /// covers the terrain the renderer keeps, which can lag live chunk edits.
+    /// It does not generate, request, or load anything and never substitutes
+    /// another level. Returns `Err` before reading if there is no client
+    /// world or more than 256 tiles (65,536 cells) were requested.
+    #[access(WorldOnly)]
+    fn client_lod_columns(
+        &self,
+        tiles: &[(i32, i32, u8)],
+    ) -> Result<Vec<Option<LodTileFootprint>>, String>;
     /// Side: client.
     /// Points the view at `entity` (`Minecraft.setCameraEntity`), as a server's camera packet
     /// does; the local player's own ref puts it back. True when the view now follows it; false,
@@ -137,4 +296,11 @@ pub trait ClientViewClientHost {
     /// not change server reach checks or attack cooldowns. None clears an entity override.
     #[access(WorldOnly)]
     fn set_targeting(&self, targeting: ClientTargeting) -> bool;
+    /// Side: client.
+    /// Ticks remaining before the local player's next block begins breaking
+    /// (`MultiPlayerGameMode.destroyDelay`): 5 after a block breaks (or creative's
+    /// instant break), counting down by one per continued-destroy tick, and 0
+    /// outside a world.
+    #[access(ClientSetup)]
+    fn mining_destroy_delay(&self) -> u32;
 }

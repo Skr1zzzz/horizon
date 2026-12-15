@@ -234,17 +234,8 @@ impl Launcher {
                 ),
                 None => java.minecraft.clone(),
             },
-            // An instance that keeps no version of its own plays the latest, unless Use held
-            // the launcher's version on an older one: then it says which.
-            None if instance.version.is_none() && self.version_of(instance).is_some() => match self
-                .held_version()
-                .filter(|_| instance.channel == Channel::Nightly)
-            {
-                Some(tag) => self.version_name(tag),
-                None => tr("Latest version").to_string(),
-            },
-            None => self.version_of(instance).map_or_else(
-                || tr("No version installed").to_string(),
+            None => instance.version.as_deref().map_or_else(
+                || tr("Latest version").to_string(),
                 |tag| self.version_label(tag),
             ),
         }
@@ -568,7 +559,8 @@ impl Launcher {
                     .gap(px(12.))
                     .p(px(12.))
                     .child(cats)
-                    .child(pane),
+                    // Its own bar: a long tab (Installation's two pickers open) shows that it scrolls.
+                    .child(self.sheet_scroll.wrap(pane, &self.theme).flex_1().min_w_0()),
             )
             .child(foot.border_t_1().border_color(white(0.1)))
             .with_animation(

@@ -242,6 +242,30 @@ impl WorldgenOverrides {
             dimension.dimension_type.clone(),
         );
     }
+    /// Drops entries, tags, and structure templates from lower layers that
+    /// `filter` hides (`MultiPackResourceManager` / `FallbackResourceManager`).
+    pub fn hide_lower(&mut self, filter: &crate::pack_filter::PackFilter) {
+        self.templates
+            .retain(|id, _| !filter.hides_resource("structure", id, ".nbt"));
+        for (kind, bundle) in KINDS {
+            let Some(entries) = self.entries.get_mut(bundle) else {
+                continue;
+            };
+            entries.retain(|id, _| !filter.hides_resource(kind, id, ".json"));
+            if entries.is_empty() {
+                self.entries.remove(bundle);
+            }
+        }
+        for (kind, bundle) in TAG_KINDS {
+            let Some(tags) = self.tags.get_mut(bundle) else {
+                continue;
+            };
+            tags.retain(|(id, _, _)| !filter.hides_resource(kind, id, ".json"));
+            if tags.is_empty() {
+                self.tags.remove(bundle);
+            }
+        }
+    }
     /// A pack's tag file for the tag `id` in the tag bundle `bundle`, in
     /// pack order.
     pub fn add_tag(&mut self, bundle: &str, id: &str, pack: &str, json: String) {
@@ -838,6 +862,53 @@ mod level_facts_tests {
     }
 
     #[test]
+    fn a_packs_cloud_attributes_reach_level_facts() {
+        use serde_json::json;
+
+        let mut overrides = WorldgenOverrides::default();
+        assert!(overrides.level_facts("minecraft:overworld").is_none());
+        assert_eq!(
+            overrides.add_file("file/p", "data/test/dimension/pocket.json", || {
+                Some(r#"{"type":"test:pocket"}"#.into())
+            }),
+            PackFile::Read
+        );
+
+        for (attributes, expected) in [
+            (
+                json!({
+                    "minecraft:visual/cloud_height": 72.5,
+                    "minecraft:visual/cloud_color": "#00ffffff",
+                }),
+                (72.5, 0.0),
+            ),
+            (json!({"minecraft:visual/cloud_color": -1}), (192.33, 1.0)),
+            (
+                json!({
+                    "minecraft:visual/cloud_height": {"modifier": "add", "argument": 4},
+                    "minecraft:visual/cloud_color": [1.0, 1.0, 1.0, 0.5],
+                }),
+                (192.33_f32 + 4.0, 0.5),
+            ),
+            (json!({"visual/cloud_height": 80}), (80.0, 0.8)),
+        ] {
+            let fixture = json!({"min_y": -64, "height": 384, "attributes": attributes});
+            assert_eq!(
+                overrides.add_file("file/p", "data/test/dimension_type/pocket.json", || {
+                    Some(fixture.to_string())
+                }),
+                PackFile::Read
+            );
+            let facts = overrides.level_facts("test:pocket").unwrap().unwrap();
+            assert_eq!(
+                (facts.cloud_height, facts.cloud_color_alpha),
+                expected,
+                "{fixture}"
+            );
+        }
+    }
+
+    #[test]
     fn a_field_the_game_refuses_is_reported() {
         let mut o = WorldgenOverrides::default();
         o.add_mod_dimension(&ModDimension {
@@ -847,6 +918,44 @@ mod level_facts_tests {
             sea_level: None,
         });
         assert!(o.level_facts("test:bad").unwrap().is_err());
+    }
+
+    #[test]
+    fn hide_lower_drops_matching_entries_tags_and_templates() {
+        let mut o = WorldgenOverrides::default();
+        o.set(NOISE_SETTINGS, "test:hidden", "{}".into());
+        o.set(NOISE_SETTINGS, "test:kept", "{}".into());
+        o.set(DIMENSIONS, "test:hidden", "{}".into());
+        o.set(DIMENSION_TYPES, "test:hidden", "{}".into());
+        o.add_tag("biome_tags", "test:hidden", "file/a", "{}".into());
+        o.add_tag("biome_tags", "test:kept", "file/a", "{}".into());
+
+        let filter = crate::pack_filter::PackFilter::from_meta(
+            "file/b",
+            &serde_json::json!({
+                "filter": {
+                    "block": [
+                        {"namespace": "^test$", "path": "^worldgen/noise_settings/hidden\\.json$"},
+                        {"namespace": "^test$", "path": "^dimension/hidden\\.json$"},
+                        {"namespace": "^test$", "path": "^dimension_type/hidden\\.json$"},
+                        {"namespace": "^test$", "path": "^tags/worldgen/biome/hidden\\.json$"}
+                    ]
+                }
+            }),
+        )
+        .unwrap();
+        o.hide_lower(&filter);
+
+        assert_eq!(
+            o.entries(NOISE_SETTINGS).collect::<Vec<_>>(),
+            [("test:kept", "{}")]
+        );
+        assert_eq!(o.entries(DIMENSIONS).count(), 0);
+        assert_eq!(o.entries(DIMENSION_TYPES).count(), 0);
+        assert_eq!(
+            o.tags("biome_tags").collect::<Vec<_>>(),
+            [("test:kept", "file/a", "{}")]
+        );
     }
 }
 

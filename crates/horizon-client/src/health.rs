@@ -30,8 +30,10 @@ pub use crate::world::HealthRules;
 mod accepted_hit;
 mod attack;
 mod hit_attempt;
+mod living_body;
 pub use accepted_hit::AcceptedHit;
 pub use attack::{damage_type, melee, mob_source, source_damage_type};
+pub use living_body::{LivingBody, PlayerBody, PlayerHitExtra, SimpleBody};
 /// What `LivingEntity.hurtServer` is about to hurt, for [`DamageHooks::incoming`], or
 /// `LivingEntity.knockback` to push, for [`DamageHooks::knockback`]: the entity and the
 /// hit's source.
@@ -74,6 +76,11 @@ pub struct DamageHooks {
     /// is about to save the entity from a killing blow (`LivingUseTotemEvent`). True cancels
     /// it: the entity dies.
     pub totem: Option<fn(DamageLevel<'_>, Hurting<'_>, bool) -> bool>,
+    /// `native_living_death_protection`: neither hand carries a `death_protection` item on a
+    /// killing blow that does not bypass invulnerability. Returning `Some(stack)` supplies a
+    /// non-hand protective item (the hook owns consuming its slot); `None` lets the entity die.
+    pub death_protection:
+        Option<fn(DamageLevel<'_>, Hurting<'_>) -> Option<crate::items::ItemStack>>,
     /// `native_living_shield_block`: `LivingEntity.applyItemBlocking` of a hit with damage,
     /// for what it hurts, the damage and whether vanilla blocks. It may change the
     /// [`ShieldBlock`].
@@ -90,6 +97,7 @@ impl DamageHooks {
         post: None,
         knockback: None,
         totem: None,
+        death_protection: None,
         shield: None,
         accepted: None,
     };
@@ -126,6 +134,19 @@ pub struct DamageLevel<'a> {
     /// Which entry of `LivingEntity.knockback` a push in progress came through, for
     /// `living_knockback` ([`Self::through_short_knockback`]).
     knock_entry: mod_api::KnockbackEntry,
+    /// The attribute catalog for computing live entity attributes in `LivingView`.
+    attributes: Option<&'a std::sync::Arc<horizon_world::attributes::entity::Catalog>>,
+    /// The world epoch for constructing `EntityRef` in `LivingView`.
+    epoch: Option<mod_api::WorldEpoch>,
+    /// Read-only borrow of the game's entity attachment maps, for victim/causing attachment reads.
+    entity_attachments:
+        Option<&'a crate::fast_hash::FxHashMap<u32, horizon_mod_runtime::attachments::Attachments>>,
+    /// The victim's live body (for players and the dragon; mobs carry `&Mob` in `Hurting::Mob`).
+    victim_body: Option<LivingBody<'a>>,
+    /// The causing entity's live body, when lent by the attack site.
+    causing_body: Option<LivingBody<'a>>,
+    /// Extra player fields (effects, hands, UUID, attachments) lent during a player hit.
+    player_extra: Option<PlayerHitExtra<'a>>,
 }
 impl<'a> DamageLevel<'a> {
     /// The level of `world`, whose blocks `registry` names.
@@ -159,6 +180,12 @@ impl<'a> DamageLevel<'a> {
             attack: &NO_ATTACK,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
+            attributes: None,
+            epoch: None,
+            entity_attachments: None,
+            victim_body: None,
+            causing_body: None,
+            player_extra: None,
         }
     }
     /// The level of `world`, with the random and attachments `lent` took out of it.
@@ -184,6 +211,46 @@ impl<'a> DamageLevel<'a> {
             attack: &NO_ATTACK,
             client_side: false,
             knock_entry: mod_api::KnockbackEntry::Full,
+            attributes: None,
+            epoch: None,
+            entity_attachments: None,
+            victim_body: None,
+            causing_body: None,
+            player_extra: None,
+        }
+    }
+    /// A hookless level over `world` using `random`, for parallel mob lanes that run only while
+    /// no native mods are loaded.
+    pub fn hookless(
+        world: &'a crate::world::World,
+        registry: &'a horizon_world::registry::BlockRegistry,
+        tags: Option<&'a crate::items::Items>,
+        random: &'a mut horizon_core::random::LevelRandom,
+        attachments: &'a mut horizon_mod_runtime::attachments::Attachments,
+        attachment_syncs: &'a mut crate::fast_hash::FxHashSet<
+            horizon_mod_runtime::attachments::Holder,
+        >,
+    ) -> Self {
+        Self {
+            shape: world.shape,
+            chunks: &world.chunks,
+            air: world.air,
+            registry,
+            tags,
+            block_registries: None,
+            random,
+            attachments,
+            attachment_syncs,
+            hooks: &DamageHooks::NONE,
+            attack: &NO_ATTACK,
+            client_side: false,
+            knock_entry: mod_api::KnockbackEntry::Full,
+            attributes: None,
+            epoch: None,
+            entity_attachments: None,
+            victim_body: None,
+            causing_body: None,
+            player_extra: None,
         }
     }
     /// The same level, for a shorter borrow.
@@ -202,6 +269,12 @@ impl<'a> DamageLevel<'a> {
             attack: self.attack,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
+            attributes: self.attributes,
+            epoch: self.epoch,
+            entity_attachments: self.entity_attachments,
+            victim_body: self.victim_body,
+            causing_body: self.causing_body,
+            player_extra: self.player_extra,
         }
     }
     /// The same level with a task-local random, retaining its typed hook and attachment context.
@@ -223,6 +296,12 @@ impl<'a> DamageLevel<'a> {
             attack: self.attack,
             client_side: self.client_side,
             knock_entry: self.knock_entry,
+            attributes: self.attributes,
+            epoch: self.epoch,
+            entity_attachments: self.entity_attachments,
+            victim_body: self.victim_body,
+            causing_body: self.causing_body,
+            player_extra: self.player_extra,
         }
     }
     /// Runs `push` as the short entry of `LivingEntity.knockback` (power and direction), which
@@ -255,12 +334,80 @@ impl<'a> DamageLevel<'a> {
     pub fn attacked_by(self, attack: &'a Attack) -> Self {
         Self { attack, ..self }
     }
+    /// Attach the attribute catalog so `LivingView::attribute_value` can compute live attributes.
+    pub fn with_attributes(
+        mut self,
+        attributes: &'a std::sync::Arc<horizon_world::attributes::entity::Catalog>,
+    ) -> Self {
+        self.attributes = Some(attributes);
+        self
+    }
+    /// Attach the world epoch so `LivingView::entity` carries the live world epoch.
+    pub fn with_epoch(mut self, epoch: Option<mod_api::WorldEpoch>) -> Self {
+        self.epoch = epoch;
+        self
+    }
+    /// Attach the game's entity attachment maps for read-only victim/causing attachment reads.
+    pub fn with_entity_attachments(
+        mut self,
+        entity_attachments: &'a crate::fast_hash::FxHashMap<
+            u32,
+            horizon_mod_runtime::attachments::Attachments,
+        >,
+    ) -> Self {
+        self.entity_attachments = Some(entity_attachments);
+        self
+    }
+    /// Lend the victim's live body for `HitHost::victim`.
+    pub fn with_victim(mut self, body: LivingBody<'a>) -> Self {
+        self.victim_body = Some(body);
+        self
+    }
+    /// Lend the causing entity's live body for `HitHost::causing`.
+    pub fn with_causing(mut self, body: Option<LivingBody<'a>>) -> Self {
+        self.causing_body = body;
+        self
+    }
+    /// Lend extra player fields (effects, hands, UUID, attachments) for a player hit.
+    pub fn with_player_extra(mut self, extra: PlayerHitExtra<'a>) -> Self {
+        self.player_extra = Some(extra);
+        self
+    }
+    /// Attribute catalog for live attribute evaluation, if available.
+    pub fn attributes(
+        &self,
+    ) -> Option<&'a std::sync::Arc<horizon_world::attributes::entity::Catalog>> {
+        self.attributes
+    }
+    /// World epoch for `EntityRef` construction, if available.
+    pub fn epoch(&self) -> Option<mod_api::WorldEpoch> {
+        self.epoch
+    }
+    /// Read-only entity attachment maps, if lent.
+    pub fn entity_attachments(
+        &self,
+    ) -> Option<&'a crate::fast_hash::FxHashMap<u32, horizon_mod_runtime::attachments::Attachments>>
+    {
+        self.entity_attachments
+    }
+    /// The victim's lent live body, if supplied explicitly.
+    pub fn victim_body(&self) -> Option<LivingBody<'a>> {
+        self.victim_body
+    }
+    /// The causing entity's lent live body, if supplied.
+    pub fn causing_body(&self) -> Option<LivingBody<'a>> {
+        self.causing_body
+    }
+    /// Extra player fields lent during a player hit, if any.
+    pub fn player_extra(&self) -> Option<PlayerHitExtra<'a>> {
+        self.player_extra
+    }
     /// Who attacks in this hit and what they hold, for the damage hooks.
     pub fn attack(&self) -> &'a Attack {
         self.attack
     }
     /// The authoritative world's merged tag tables, if available.
-    pub fn tags(&self) -> Option<&crate::items::Items> {
+    pub fn tags(&self) -> Option<&'a crate::items::Items> {
         self.tags
     }
     /// The cached block parser context, if available.
@@ -414,6 +561,16 @@ impl TestLevel {
     pub fn level(&mut self) -> DamageLevel<'_> {
         DamageLevel::of(&mut self.world, &self.registry, None, None, &self.hooks)
     }
+    /// [`Self::level`] whose hits read the tags and registries of `items` (its enchantments).
+    pub fn level_with<'a>(&'a mut self, items: &'a crate::items::Items) -> DamageLevel<'a> {
+        DamageLevel::of(
+            &mut self.world,
+            &self.registry,
+            Some(items),
+            None,
+            &self.hooks,
+        )
+    }
     /// The level's random, for a probe that draws from it outside a hit.
     pub fn random(&mut self) -> &mut horizon_core::random::LevelRandom {
         &mut self.world.random
@@ -478,12 +635,25 @@ impl DamageLevel<'_> {
         };
         Some(block)
     }
+    /// Item definitions carried on the hit's level, if any.
+    pub fn items(&self) -> Option<&crate::items::Items> {
+        self.tags
+    }
     /// Whether [`DamageHooks::totem`] canceled the totem of `hurting` (never without it).
     pub fn totem_canceled(&mut self, hurting: Hurting<'_>, off_hand: bool) -> bool {
         let Some(hook) = self.hooks.totem else {
             return false;
         };
         hook(self.reborrow(), hurting, off_hand)
+    }
+    /// A non-hand death-protection stack supplied by [`DamageHooks::death_protection`] for
+    /// `hurting` after both hands missed (never without the hook).
+    pub fn death_protection_item(
+        &mut self,
+        hurting: Hurting<'_>,
+    ) -> Option<crate::items::ItemStack> {
+        let hook = self.hooks.death_protection?;
+        hook(self.reborrow(), hurting)
     }
 }
 /// The block an entity with no raised item is asked about: none, and one a mod forces
@@ -782,6 +952,9 @@ pub struct PlayerHealth {
     pub totem_used: bool,
     /// The totem that would save the player is in the off hand.
     pub totem_off_hand: bool,
+    /// A non-hand death-protection stack supplied by `living_death_protection` when neither hand
+    /// held one; carried into `apply_totem` instead of consuming a hand slot.
+    pub totem_item: Option<crate::items::ItemStack>,
 }
 impl PlayerHealth {
     pub fn new(resources: &HealthResources, attributes: &mut Attributes) -> Result<Self> {
@@ -836,6 +1009,7 @@ impl PlayerHealth {
             totem_ready: false,
             totem_used: false,
             totem_off_hand: false,
+            totem_item: None,
         })
     }
     pub fn health(&self) -> f32 {
@@ -910,6 +1084,13 @@ impl PlayerHealth {
         }
     }
 }
+#[cfg(test)]
+thread_local! {
+    /// A test sets this to give a hit its own copy of the victim's status, the reference the borrowed one is
+    /// compared with.
+    pub(crate) static OWN_STATUS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 impl PlayerMotion {
     /// Where the player stands and looks (`getViewVector`), as a hit's [`Victim`].
     pub(crate) fn victim(&self) -> Victim {
@@ -1044,6 +1225,7 @@ impl PlayerMotion {
             block_sound: false,
             knocked: false,
             totem_fired: false,
+            totem_item: None,
             canceled: false,
             dealt: 0.0,
         };
@@ -1129,6 +1311,7 @@ impl PlayerMotion {
         };
         if hit.totem_fired {
             h.totem_used = true;
+            h.totem_item = hit.totem_item.take();
             h.totem_ready = false;
         }
         if outcome.hurt {
@@ -1223,7 +1406,18 @@ impl PlayerMotion {
             dead: &mut h.dead,
             sync_velocity: &mut h.sync_velocity,
             game_time: h.game_time,
-            status: self.status.clone(),
+            // Borrowed (a field of the body no other field of the hit touches).
+            status: {
+                #[cfg(test)]
+                let own = OWN_STATUS.get();
+                #[cfg(not(test))]
+                let own = false;
+                if own {
+                    std::borrow::Cow::Owned(self.status.clone())
+                } else {
+                    std::borrow::Cow::Borrowed(&self.status)
+                }
+            },
             helmet: hit.helmet,
             blocking: hit.blocking.take(),
             blocked: hit.blocked,
@@ -1235,6 +1429,7 @@ impl PlayerMotion {
             totem: h.totem_ready,
             totem_off_hand: h.totem_off_hand,
             totem_fired: hit.totem_fired,
+            totem_item: hit.totem_item.take(),
             canceled: hit.canceled,
             dealt: hit.dealt,
         };
@@ -1257,11 +1452,36 @@ impl PlayerMotion {
         hit.block_sound = environment.block_sound;
         hit.knocked = environment.knocked;
         hit.totem_fired = environment.totem_fired;
+        hit.totem_item = environment.totem_item;
         hit.canceled = environment.canceled;
         hit.dealt = environment.dealt;
         Ok(result)
     }
+    /// Whether `set_health(value, false)` would change nothing: the health already holds exactly `value`
+    /// (above 0, not NaN) and the maximum is current (its attribute instance is not dirty, so reading it
+    /// recomputes nothing) and no lower than `value`, so the clamp keeps `value` and the synchronized float
+    /// is set to the value it has (no update, no observer). The attribute lookups by name that
+    /// `PlayerAttributeHealth::new` makes are skipped with it.
+    fn health_settled_at(&self, value: f32) -> bool {
+        let h = &self.health;
+        let Ok(current) = h.data.get(h.ids.health) else {
+            return false;
+        };
+        current.to_bits() == value.to_bits()
+            && value > 0.0
+            && self
+                .attributes
+                .clean_value_of("minecraft:max_health")
+                .is_some_and(|max| value <= max as f32)
+    }
     pub fn set_health(&mut self, value: f32, absorption: bool) -> Result<()> {
+        if !absorption && self.health_settled_at(value) {
+            return Ok(());
+        }
+        self.set_health_full(value, absorption)
+    }
+    /// `set_health` without the settled shortcut (the reference a test compares it with).
+    pub(crate) fn set_health_full(&mut self, value: f32, absorption: bool) -> Result<()> {
         let h = &mut self.health;
         let mut observer = Updates(&mut self.events);
         let mut binding = PlayerAttributeHealth::new(
@@ -1318,8 +1538,10 @@ pub(crate) struct Environment<'a> {
     pub(crate) dead: &'a mut bool,
     pub(crate) sync_velocity: &'a mut bool,
     pub(crate) game_time: i64,
-    /// Resistance, fire resistance and armor protection (effects.rs).
-    pub(crate) status: crate::effects::StatusFlags,
+    /// Resistance, fire resistance and armor protection (effects.rs). Borrowed from the victim's body for a hit
+    /// (the table of armor protection per damage type is a `Vec` of owned strings: every step of a hit cloned
+    /// it); read only. Owned where a hit is made from a copy (the hunger tick's).
+    pub(crate) status: std::borrow::Cow<'a, crate::effects::StatusFlags>,
     /// The head slot holds something, for a hit that stops at `hurtHelmet`.
     pub(crate) helmet: bool,
     /// The raised blocking item, if any, and what it blocked.
@@ -1338,6 +1560,7 @@ pub(crate) struct Environment<'a> {
     /// The totem is in the off hand.
     pub(crate) totem_off_hand: bool,
     pub(crate) totem_fired: bool,
+    pub(crate) totem_item: Option<crate::items::ItemStack>,
     /// A native mod canceled the hit (`living_incoming_damage`).
     pub(crate) canceled: bool,
     /// The damage `ENTITY_HURT_PLAYER` is told of.
@@ -1381,6 +1604,7 @@ pub struct PausedHurt {
     block_sound: bool,
     knocked: bool,
     totem_fired: bool,
+    totem_item: Option<crate::items::ItemStack>,
     canceled: bool,
     dealt: f32,
 }
@@ -1536,6 +1760,10 @@ impl<'a> ArmorWorld for Environment<'a> {
             attacker: Some(&weapon.attacker),
             direct_attacker: Some(&weapon.attacker),
             direct_motion: None,
+            // `Enchantment.damageContext`: ORIGIN is the victim's (the
+            // player's) position.
+            origin: Some(self.victim.position),
+            ..Default::default()
         };
         Ok(weapon.enchantments.modify_value(
             Some(&weapon.stack),
@@ -1631,10 +1859,104 @@ impl ServerDamageEnvironment<Attributes> for Environment<'_> {
             .damage_pre(Hurting::Player(self.entity, source), container);
         Ok(())
     }
+    fn damage_pre_with_body(
+        &mut self,
+        attributes: &Attributes,
+        health: f32,
+        absorption: f32,
+        container: &mut DamageContainer,
+    ) -> io::Result<()> {
+        container.record_shield_damage(self.shield_damage as f32);
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
+        let body = LivingBody::Player(PlayerBody {
+            entity_id: self.entity,
+            uuid: self.level.player_extra().and_then(|e| e.uuid),
+            health,
+            absorption,
+            attributes: Some(attributes),
+            effects: self.level.player_extra().and_then(|e| e.effects),
+            main_hand: self.level.player_extra().and_then(|e| e.main_hand),
+            off_hand: self.level.player_extra().and_then(|e| e.off_hand),
+            attachments: self.level.player_extra().and_then(|e| e.attachments),
+        });
+        self.level
+            .reborrow()
+            .with_victim(body)
+            .damage_pre(Hurting::Player(self.entity, source), container);
+        Ok(())
+    }
 }
 impl CombatEnvironment<Attributes> for Environment<'_> {
     fn dead_flag(&self) -> bool {
         *self.dead
+    }
+    fn hurt_start_with_body(
+        &mut self,
+        _: &mut State,
+        attributes: &Attributes,
+        health: f32,
+        absorption: f32,
+        container: &mut DamageContainer,
+    ) -> io::Result<bool> {
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
+        let body = LivingBody::Player(PlayerBody {
+            entity_id: self.entity,
+            uuid: self.level.player_extra().and_then(|e| e.uuid),
+            health,
+            absorption,
+            attributes: Some(attributes),
+            effects: self.level.player_extra().and_then(|e| e.effects),
+            main_hand: self.level.player_extra().and_then(|e| e.main_hand),
+            off_hand: self.level.player_extra().and_then(|e| e.off_hand),
+            attachments: self.level.player_extra().and_then(|e| e.attachments),
+        });
+        let canceled = self.level.reborrow().with_victim(body).incoming_canceled(
+            Hurting::Player(self.entity, source),
+            self.victim,
+            container,
+        );
+        self.canceled |= canceled;
+        Ok(canceled)
+    }
+    fn damage_post_with_body(
+        &mut self,
+        _: &mut State,
+        attributes: &Attributes,
+        health: f32,
+        absorption: f32,
+        container: &DamageContainer,
+    ) -> io::Result<()> {
+        let source = HurtSource {
+            damage_type: &self.source.definition().name,
+            causing: self.causing,
+            direct: self
+                .level
+                .attack()
+                .projectile_direct(&self.source.definition().name),
+            position: None,
+        };
+        let body = LivingBody::Player(PlayerBody {
+            entity_id: self.entity,
+            uuid: self.level.player_extra().and_then(|e| e.uuid),
+            health,
+            absorption,
+            attributes: Some(attributes),
+            effects: self.level.player_extra().and_then(|e| e.effects),
+            main_hand: self.level.player_extra().and_then(|e| e.main_hand),
+            off_hand: self.level.player_extra().and_then(|e| e.off_hand),
+            attachments: self.level.player_extra().and_then(|e| e.attachments),
+        });
+        self.level
+            .reborrow()
+            .with_victim(body)
+            .damage_post(Hurting::Player(self.entity, source), container);
+        Ok(())
     }
 }
 impl ImmunityWorld for Environment<'_> {
@@ -1835,10 +2157,9 @@ impl HurtWorld for Environment<'_> {
         Ok(())
     }
     fn death_protection(&mut self, _: &mut State) -> io::Result<bool> {
-        if !self.totem
-            || self
-                .source
-                .immunity_tag(ImmunityTag::BypassesInvulnerability)
+        if self
+            .source
+            .immunity_tag(ImmunityTag::BypassesInvulnerability)
         {
             return Ok(false);
         }
@@ -1846,15 +2167,26 @@ impl HurtWorld for Environment<'_> {
             .level
             .attack()
             .player_source(&self.source.definition().name, self.causing);
-        // A native mod may cancel the totem: the player dies.
-        if self
-            .level
-            .totem_canceled(Hurting::Player(self.entity, source), self.totem_off_hand)
-        {
-            return Ok(false);
+        if self.totem {
+            // A native mod may cancel the totem: the player dies.
+            if self
+                .level
+                .totem_canceled(Hurting::Player(self.entity, source), self.totem_off_hand)
+            {
+                return Ok(false);
+            }
+            self.totem_fired = true;
+            return Ok(true);
         }
-        self.totem_fired = true;
-        Ok(true)
+        if let Some(stack) = self
+            .level
+            .death_protection_item(Hurting::Player(self.entity, source))
+        {
+            self.totem_item = Some(stack);
+            self.totem_fired = true;
+            return Ok(true);
+        }
+        Ok(false)
     }
     fn death_sound(&mut self, _: &mut State) -> io::Result<()> {
         Ok(())
@@ -1915,15 +2247,10 @@ impl HurtWorld for Environment<'_> {
         Ok(())
     }
     fn damage_post(&mut self, _: &mut State, container: &DamageContainer) -> io::Result<()> {
-        let source = HurtSource {
-            damage_type: &self.source.definition().name,
-            causing: self.causing,
-            direct: self
-                .level
-                .attack()
-                .projectile_direct(&self.source.definition().name),
-            position: None,
-        };
+        let source = self
+            .level
+            .attack()
+            .player_source(&self.source.definition().name, self.causing);
         self.level
             .damage_post(Hurting::Player(self.entity, source), container);
         Ok(())
@@ -2444,6 +2771,8 @@ mod tests {
             attacker: None,
             from: Some([3.0, 0.0, 0.0]),
             attacker_species: None,
+            direct: false,
+            direct_on_fire: false,
         };
         // Canceled: no damage, cooldown, sound or knockback.
         let mut kept = mob(9001);
@@ -2789,3 +3118,6 @@ mod tests {
         assert_eq!((record.armor, record.toughness), (7.0, 7.0));
     }
 }
+
+#[cfg(test)]
+mod damage_post_tests;

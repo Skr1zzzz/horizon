@@ -10,6 +10,7 @@ import unittest
 
 SCRIPT = Path(__file__).resolve().parents[1] / "tools/ci/check_repository_hygiene.py"
 VENDOR = SCRIPT.parent / "vendor"
+SH = shutil.which("sh")
 NOTICES = [
     "Showing " + "lines 1-933 of 1005",
     "Use " + "offset=934 to continue",
@@ -83,7 +84,9 @@ class RepositoryHygieneTests(unittest.TestCase):
                 self.assertIn("invalid workflow YAML", result.stderr)
                 self.write(path, "on: push\njobs: {}\n")
         self.write(".github/workflows/scalar.yml", "not-a-workflow\n")
-        self.assertNotEqual(self.run_check().returncode, 0)
+        result = self.run_check()
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(".github/workflows/scalar.yml:1: workflow must be a YAML mapping", result.stderr)
 
     def test_pre_push_checks_each_committed_tip_not_clean_worktree(self):
         self.git("commit", "-qm", "clean")
@@ -126,6 +129,7 @@ class RepositoryHygieneTests(unittest.TestCase):
         self.assertNotEqual(result.returncode, 0)
         self.assertIn("invalid workflow YAML", result.stderr)
 
+    @unittest.skipUnless(SH, "needs an sh on PATH to run the pre-push hook")
     def test_hook_validates_tips_and_preserves_public_tree_ref_input(self):
         self.write("tools/ci/check_repository_hygiene.py", SCRIPT.read_text())
         shutil.copytree(VENDOR, self.root / "tools/ci/vendor")
@@ -135,7 +139,7 @@ class RepositoryHygieneTests(unittest.TestCase):
         tip = self.git("rev-parse", "HEAD")
         refs = f"refs/heads/x {tip} refs/heads/x {'0' * 40}\n"
         hook = SCRIPT.parents[2] / ".githooks/pre-push"
-        result = subprocess.run(["sh", str(hook)], cwd=self.root, input=refs,
+        result = subprocess.run([SH, str(hook)], cwd=self.root, input=refs,
                                 text=True, capture_output=True)
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual((self.root / "forwarded.txt").read_text(), refs.rstrip("\n"))
@@ -144,7 +148,7 @@ class RepositoryHygieneTests(unittest.TestCase):
         self.git("commit", "-qm", "bad tip")
         bad = self.git("rev-parse", "HEAD")
         self.write("bad.md", "working tree fixed\n")
-        result = subprocess.run(["sh", str(hook)], cwd=self.root,
+        result = subprocess.run([SH, str(hook)], cwd=self.root,
                                 input=f"refs/heads/x {bad} refs/heads/x {tip}\n",
                                 text=True, capture_output=True)
         self.assertNotEqual(result.returncode, 0)

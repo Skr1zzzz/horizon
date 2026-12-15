@@ -15,9 +15,8 @@ use horizon_client::{
     extras_hud::{self, Corners},
     hud::{HudBatch, MINIMAP_SPRITE},
     minimap::{self, Layer, Minimap, View},
-    reconnect::Tracker,
 };
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 use winit::event::MouseButton;
 
 #[derive(Default)]
@@ -29,15 +28,34 @@ pub(super) struct ExtrasState {
     minimap: Minimap,
     /// The dimension the minimap's tiles belong to.
     minimap_dim: Option<Dim>,
-    /// Auto-reconnect's attempts at the current server.
-    reconnect: Tracker,
     /// Captured before pre listeners; shared by the draw and post listeners.
     pub(super) frame_partial_ticks: Option<(f32, f32)>,
 }
 /// CPU time the minimap's tiles may take per frame.
 const MINIMAP_BUDGET: Duration = Duration::from_micros(300);
 
+pub(super) fn release_raw_mouse_buttons(
+    mouse: &mut [bool; 2],
+    physical: &HashSet<MouseButton>,
+    held_elsewhere: [bool; 2],
+) {
+    for (slot, button) in [MouseButton::Left, MouseButton::Right]
+        .into_iter()
+        .enumerate()
+    {
+        mouse[slot] &= held_elsewhere[slot] || physical.contains(&button);
+    }
+}
+
 impl Game<'_> {
+    pub(super) fn reconcile_export_mouse_buttons(&mut self, held_elsewhere: [bool; 2]) {
+        release_raw_mouse_buttons(
+            &mut self.extras.mouse,
+            &self.physical_buttons,
+            held_elsewhere,
+        );
+    }
+
     fn extras_now(&self) -> f64 {
         self.started.elapsed().as_secs_f64()
     }
@@ -63,6 +81,7 @@ impl Game<'_> {
         if !playing {
             self.extras.mouse = [false; 2];
         }
+        self.sync_reconnect_setting();
         self.update_minimap();
         // For mods (`render.frame-stats`, `native_frame_rate`).
         let now = self.extras_now();

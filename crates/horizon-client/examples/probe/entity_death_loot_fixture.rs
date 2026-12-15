@@ -243,13 +243,17 @@ pub fn main() -> horizon_client::Result<()> {
                 kind: kind.to_owned(),
                 ..LootEntity::default()
             };
+            let mode = get("source", "attack");
+            let is_direct = !matches!(mode.as_str(), "distinct" | "arrow" | "fireball");
             let damage =
                 |kind: &str, source: Option<LootEntity>, direct: Option<LootEntity>| LootDamage {
                     kind: kind.to_owned(),
                     source,
                     direct,
+                    is_direct: Some(is_direct),
                 };
-            let source = match get("source", "attack").as_str() {
+            let source = match mode.as_str() {
+                "distinct" => damage("minecraft:mob_attack", killer.clone(), killer.clone()),
                 "attack" => match &killer {
                     None => damage("minecraft:generic", None, None),
                     Some(k) if k.kind == "minecraft:player" => {
@@ -286,6 +290,7 @@ pub fn main() -> horizon_client::Result<()> {
                 "fire" => damage("minecraft:on_fire", None, None),
                 _ => damage("minecraft:generic", None, None),
             };
+            let _ = writeln!(out, "direct {}", source.is_direct.unwrap());
             let death = drops::Death {
                 loot: &loot,
                 damage: Some(source),
@@ -295,6 +300,7 @@ pub fn main() -> horizon_client::Result<()> {
                 vehicle: c.get("vehicle").map(|v| LootEntity::new(v)),
                 mob_drops: true,
                 world_seed,
+                raid_at: false,
             };
             // Vanilla's entity tables all name a random sequence: no level random.
             let mut level = horizon_core::random::LevelRandom::for_level(LegacyRandom::new(0));
@@ -305,7 +311,13 @@ pub fn main() -> horizon_client::Result<()> {
                     // The fixture's mobs keep no whole stacks.
                     drops::Drop::Stack(s) => writeln!(out, "drop {} {}", s.item, s.count),
                     drops::Drop::CarriedBlock(state) => {
-                        let tool = enderman::carried_block_tool();
+                        // The oracle uses NORMAL at day zero with no inhabited time.
+                        let tool = enderman::carried_block_tool(
+                            &block_items.enchantments,
+                            &block_items,
+                            &mut m.random,
+                            0.0,
+                        );
                         let stacks = block_items.block_drops(
                             registry,
                             state,
@@ -313,6 +325,7 @@ pub fn main() -> horizon_client::Result<()> {
                             &mut level_random,
                             Some((&mut sequences, world_seed)),
                         );
+                        let stacks = block_items.split_stacks(stacks);
                         for s in stacks
                             .iter()
                             .filter(|s| enderman::carried_block_drop_kept(s))

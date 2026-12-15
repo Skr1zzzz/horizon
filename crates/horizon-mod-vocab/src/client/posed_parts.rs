@@ -198,6 +198,58 @@ impl TryFrom<HiddenPartsWire> for HiddenParts {
     }
 }
 
+/// A layer of the opted-in local first-person world body. These switches do not
+/// affect the separate first-person hand pass or third-person rendering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub enum FirstPersonBodyLayer {
+    /// Helmet armor, including its trim, overlays and glint.
+    Helmet,
+    /// Non-armor head items, including skulls and pumpkins.
+    HeadItem,
+    /// The vanilla extra ears.
+    Ears,
+    /// Cosmetics attached to the world body (not the vanilla cape).
+    Cosmetics,
+    /// Both held items on the world body, including a spyglass held to the eye.
+    HeldItems,
+    /// Stuck arrows and bee stingers.
+    StuckItems,
+    /// Elytra wings, including glint and emissive overlays.
+    Elytra,
+    /// All layers registered through `register_entity_layers`.
+    CustomLayers,
+}
+
+/// The frame-local answer to `render_first_person_body`. The game draws the
+/// ordinary animated player model, including its crouching and vehicle poses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct FirstPersonBody {
+    /// Opt into rendering. False by default, even when a mod listens.
+    pub show: bool,
+    /// Translation from the vanilla model origin in blocks, along world axes:
+    /// +X east, +Y up, +Z south. If any component is non-finite, the game uses
+    /// zero translation. Applied to the world model and all its layers.
+    pub offset: [f32; 3],
+    /// Model parts to leave out. The ensuing pre hooks may hide more parts.
+    /// Hiding a body part does not hide its separate equipment or cosmetic layers.
+    pub hidden: HiddenParts,
+    layers: u32,
+}
+
+impl FirstPersonBody {
+    /// Leave a layer out without affecting any other layer.
+    pub fn hide_layer(&mut self, layer: FirstPersonBodyLayer) {
+        self.layers |= 1 << (layer as u32);
+    }
+
+    /// Whether `layer` is hidden.
+    pub fn layer_hidden(&self, layer: FirstPersonBodyLayer) -> bool {
+        self.layers & (1 << (layer as u32)) != 0
+    }
+}
+
 /// One humanoid part as posed this frame: its pose relative to its parent, and whether it draws
 /// (`ModelPart.visible` as the body drew it: after Skin Customization and the parts
 /// `render_player_pre` hid).
@@ -257,6 +309,154 @@ impl PosedParts {
     /// The parts the model has, in [`HumanoidPart::ALL`]'s order.
     pub fn iter(&self) -> impl Iterator<Item = PosedPart> + '_ {
         self.parts.iter().flatten().copied()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, horizon_mod_api_macros::Wire)]
+struct FrameModelPartEntry {
+    name: String,
+    pose: crate::PartPose,
+    initial_pose: crate::PartPose,
+    edited: bool,
+}
+
+/// Editable per-part poses of a living model at the end of `setupAnim`, handed to
+/// `living_model_posed` listeners before the model is drawn.
+///
+/// Each part exposes its current [`PartPose`](crate::PartPose) (after base animation,
+/// `arm_pose_transform`, attack swing, species animation, and resource-pack animation) and its
+/// bind pose (`initial_pose`). Listeners may overwrite a part with a finite pose via
+/// [`set_pose`](Self::set_pose) / [`set_pose_by_name`](Self::set_pose_by_name), or restore its
+/// bind pose (`ModelPart.resetPose`) via [`reset_pose`](Self::reset_pose) /
+/// [`reset_pose_by_name`](Self::reset_pose_by_name). Non-finite poses and unknown part names or
+/// out-of-range indices are refused and leave the part's pose unchanged.
+#[derive(Clone, Debug, Default, PartialEq, horizon_mod_api_macros::Wire)]
+#[non_exhaustive]
+pub struct FrameModelPoseEdit {
+    parts: Vec<FrameModelPartEntry>,
+}
+
+impl FrameModelPoseEdit {
+    /// Builds an editable model snapshot from `(name, current_pose, initial_pose)` entries in
+    /// model traversal order.
+    pub fn new(parts: Vec<(String, crate::PartPose, crate::PartPose)>) -> Self {
+        Self {
+            parts: parts
+                .into_iter()
+                .map(|(name, pose, initial_pose)| FrameModelPartEntry {
+                    name,
+                    pose,
+                    initial_pose,
+                    edited: false,
+                })
+                .collect(),
+        }
+    }
+
+    /// Number of named parts in the model.
+    pub fn len(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Whether the model has no parts.
+    pub fn is_empty(&self) -> bool {
+        self.parts.is_empty()
+    }
+
+    /// Index of the part named `name`, if the model has one.
+    pub fn index(&self, name: &str) -> Option<usize> {
+        self.parts.iter().position(|part| part.name == name)
+    }
+
+    /// Name of the part at `index`, if in range.
+    pub fn name(&self, index: usize) -> Option<&str> {
+        self.parts.get(index).map(|part| part.name.as_str())
+    }
+
+    /// Current pose of the part at `index`, if in range.
+    pub fn pose(&self, index: usize) -> Option<crate::PartPose> {
+        self.parts.get(index).map(|part| part.pose)
+    }
+
+    /// Current pose of the part named `name`, if the model has one.
+    pub fn pose_by_name(&self, name: &str) -> Option<crate::PartPose> {
+        self.index(name).and_then(|i| self.pose(i))
+    }
+
+    /// Bind pose (`ModelPart.getInitialPose`) of the part at `index`, if in range.
+    pub fn initial_pose(&self, index: usize) -> Option<crate::PartPose> {
+        self.parts.get(index).map(|part| part.initial_pose)
+    }
+
+    /// Bind pose (`ModelPart.getInitialPose`) of the part named `name`, if the model has one.
+    pub fn initial_pose_by_name(&self, name: &str) -> Option<crate::PartPose> {
+        self.index(name).and_then(|i| self.initial_pose(i))
+    }
+
+    /// Overwrites the pose of the part at `index` with `pose`.
+    ///
+    /// Returns `false` and leaves the part unchanged if `index` is out of range or any component
+    /// of `pose` is non-finite.
+    pub fn set_pose(&mut self, index: usize, pose: crate::PartPose) -> bool {
+        if !pose.is_finite() {
+            return false;
+        }
+        let Some(part) = self.parts.get_mut(index) else {
+            return false;
+        };
+        part.pose = pose;
+        part.edited = true;
+        true
+    }
+
+    /// Overwrites the pose of the part named `name` with `pose`.
+    ///
+    /// Returns `false` and leaves the model unchanged if the model lacks `name` or any component
+    /// of `pose` is non-finite.
+    pub fn set_pose_by_name(&mut self, name: &str, pose: crate::PartPose) -> bool {
+        self.index(name).is_some_and(|i| self.set_pose(i, pose))
+    }
+
+    /// Restores the part at `index` to its bind pose (`ModelPart.resetPose`).
+    ///
+    /// Returns `false` if `index` is out of range or its bind pose is non-finite.
+    pub fn reset_pose(&mut self, index: usize) -> bool {
+        let Some(part) = self.parts.get_mut(index) else {
+            return false;
+        };
+        if !part.initial_pose.is_finite() {
+            return false;
+        }
+        part.pose = part.initial_pose;
+        part.edited = true;
+        true
+    }
+
+    /// Restores the part named `name` to its bind pose (`ModelPart.resetPose`).
+    ///
+    /// Returns `false` if the model lacks `name`.
+    pub fn reset_pose_by_name(&mut self, name: &str) -> bool {
+        self.index(name).is_some_and(|i| self.reset_pose(i))
+    }
+
+    /// Whether any part was edited by a listener.
+    pub fn is_modified(&self) -> bool {
+        self.parts.iter().any(|part| part.edited)
+    }
+
+    /// Every part's name and current pose in model order.
+    pub fn iter(&self) -> impl Iterator<Item = (&str, crate::PartPose)> + '_ {
+        self.parts
+            .iter()
+            .map(|part| (part.name.as_str(), part.pose))
+    }
+
+    /// Parts edited by a listener, skipping any whose pose is non-finite.
+    pub fn edited(&self) -> impl Iterator<Item = (&str, crate::PartPose)> + '_ {
+        self.parts
+            .iter()
+            .filter(|part| part.edited && part.pose.is_finite())
+            .map(|part| (part.name.as_str(), part.pose))
     }
 }
 
@@ -336,5 +536,54 @@ mod tests {
             hidden.hide(part);
         }
         assert!(HumanoidPart::ALL.into_iter().all(|p| hidden.contains(p)));
+    }
+
+    #[test]
+    fn frame_model_pose_edit_validates_indices_names_finiteness_and_reset() {
+        use crate::PartPose;
+        use crate::wire::{Reader, Writer};
+
+        let bind_head = PartPose::offset(0.0, 1.0, 0.0);
+        let anim_head = PartPose::offset_and_rotation(0.0, 1.0, 0.0, 0.4, 0.2, 0.0);
+        let bind_arm = PartPose::offset(-5.0, 2.0, 0.0);
+        let anim_arm = PartPose::offset_and_rotation(-5.0, 2.0, 0.0, -1.5, 0.0, 0.0);
+        let mut edit = FrameModelPoseEdit::new(vec![
+            ("head".into(), anim_head, bind_head),
+            ("right_arm".into(), anim_arm, bind_arm),
+        ]);
+        assert_eq!(edit.len(), 2);
+        assert!(!edit.is_empty());
+        assert!(!edit.is_modified());
+        assert_eq!(edit.index("head"), Some(0));
+        assert_eq!(edit.index("missing"), None);
+        assert_eq!(edit.pose_by_name("head"), Some(anim_head));
+        assert_eq!(edit.initial_pose_by_name("right_arm"), Some(bind_arm));
+
+        // Non-finite poses and unknown names/indices are refused and keep prior poses.
+        assert!(!edit.set_pose(0, PartPose::rotation(f32::NAN, 0.0, 0.0)));
+        assert!(!edit.set_pose_by_name("head", PartPose::offset(f32::INFINITY, 0.0, 0.0)));
+        assert!(!edit.set_pose_by_name("missing", PartPose::ZERO));
+        assert!(!edit.set_pose(99, PartPose::ZERO));
+        assert!(!edit.reset_pose(99));
+        assert!(!edit.reset_pose_by_name("missing"));
+        assert!(!edit.is_modified());
+        assert_eq!(edit.pose_by_name("head"), Some(anim_head));
+
+        // Valid set_pose and reset_pose apply and round-trip over Wire.
+        let custom = PartPose::offset_and_rotation(1.0, 2.0, 3.0, 0.5, -0.25, 0.1).with_scale(1.25);
+        assert!(edit.set_pose_by_name("head", custom));
+        assert!(edit.reset_pose_by_name("right_arm"));
+        assert!(edit.is_modified());
+        assert_eq!(edit.pose_by_name("head"), Some(custom));
+        assert_eq!(edit.pose_by_name("right_arm"), Some(bind_arm));
+
+        let mut w = Writer::new();
+        w.put(&edit);
+        let decoded = Reader::new(w.bytes()).take::<FrameModelPoseEdit>().unwrap();
+        assert_eq!(decoded, edit);
+        assert_eq!(
+            decoded.edited().collect::<Vec<_>>(),
+            vec![("head", custom), ("right_arm", bind_arm)]
+        );
     }
 }

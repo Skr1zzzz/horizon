@@ -72,6 +72,21 @@ pub trait SlotRules {
         may_place: &mut bool,
         max_stack: &mut u32,
     );
+    /// Whether a part answers `menu_slot_pickup` for the menu type `menu`.
+    fn listens_pickup(&self, _menu: &str) -> bool {
+        false
+    }
+    /// `menu_slot_pickup`: whether the slot gives up `stack`, the stack it holds. `may_pickup`
+    /// arrives `true`; the parts may refuse.
+    fn pickup(
+        &self,
+        _menu: &str,
+        _slot: usize,
+        _stack: &ItemStack,
+        _context: SlotContext<'_>,
+        _may_pickup: &mut bool,
+    ) {
+    }
 }
 
 /// What `AnvilUpdateEvent` asks about once `createResult` made vanilla's
@@ -166,12 +181,14 @@ pub struct GrindstoneTake {
     pub new_top: Option<ItemStack>,
     pub new_bottom: Option<ItemStack>,
 }
-/// An anvil craft as `AnvilCraftEvent` reports it: the inputs and the result
-/// taken, before the crafting changed anything.
+/// An anvil craft as `AnvilCraftEvent` reports it: the inputs, the result
+/// taken, and the menu's experience level cost (`xp_cost`), captured before
+/// the take changes anything.
 #[derive(Clone, Debug, PartialEq)]
 // exhaustive: the game builds it with a literal; mods only read it
 pub struct AnvilCraft {
     pub left: Option<ItemStack>,
     pub right: Option<ItemStack>,
     pub output: ItemStack,
+    pub xp_cost: i32,
 }

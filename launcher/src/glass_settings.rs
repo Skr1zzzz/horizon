@@ -12,6 +12,11 @@ use super::*;
 use crate::glass_ui::{self as ui, white};
 use horizon_theme::glass::{ink, radius};
 
+/// The index of Updates in [`SECTIONS`], for deep-linking straight to Settings → Updates.
+pub(super) const UPDATES_SECTION: usize = 3;
+/// Total number of sections in [`SECTIONS`].
+pub(super) const SECTION_COUNT: usize = SECTIONS.len();
+
 /// The list's entries: name and icon. The settings sections, in the mockup's order.
 const SECTIONS: [(&str, &str); 10] = [
     ("General", "sliders-horizontal"),
@@ -26,18 +31,10 @@ const SECTIONS: [(&str, &str); 10] = [
     ("About", "information-circle"),
 ];
 
-/// Who made the launcher's look, credited in About.
-const CREDIT: &str = "Xmilon";
-const CREDIT_URL: &str = horizon_addresses::LAUNCHER_LOOK_CREDIT;
-
 /// What the search finds in each section, in [`SECTIONS`]' order: its rows' names and words a
 /// player may look for them by. English; a query matches them and their translation.
 const INDEX: [&[&str]; 10] = [
-    &[
-        "Language",
-        "While playing",
-        "Show the Horizon logo at startup",
-    ],
+    &["Language", "While playing"],
     &[
         "Theme",
         "Accent",
@@ -64,6 +61,8 @@ const INDEX: [&[&str]; 10] = [
     &[
         "Install new versions automatically",
         "Delete old versions automatically",
+        "Show outdated Minecraft versions",
+        "Outdated",
         "Check now",
         "Nightly",
     ],
@@ -78,7 +77,6 @@ const INDEX: [&[&str]; 10] = [
     &["Data collection", "Telemetry", "Crash reports"],
     &["No AI", "Agents", "MCP"],
     &[
-        "UI made by Xmilon",
         "Credits",
         "GitHub",
         "Version",
@@ -113,7 +111,7 @@ fn search(query: &str) -> Vec<(usize, Option<&'static str>)> {
 pub(super) struct Built {
     pub install: Stateful<Div>,
     pub prune: Stateful<Div>,
-    pub opening: Stateful<Div>,
+    pub show_outdated: Stateful<Div>,
     pub menu_entry: Stateful<Div>,
     pub horizon: String,
     pub horizon_action: Option<AnyElement>,
@@ -170,7 +168,7 @@ fn tile(lead: AnyElement, title: String, note: String, action: AnyElement) -> Di
                 .child(title),
         )
         .child(
-            ui::text(13., FontWeight::NORMAL, 0.6)
+            ui::tabular(ui::text(13., FontWeight::NORMAL, 0.6))
                 .mt(px(2.))
                 .truncate()
                 .child(note),
@@ -202,7 +200,12 @@ fn note(s: &str) -> Option<AnyElement> {
 
 impl Launcher {
     pub(super) fn glass_settings(&mut self, b: Built, cx: &mut Context<Self>) -> Div {
-        if self.storage_report.is_none() && !self.storage_pending && self.storage_error.is_none() {
+        if crate::glass_storage::count_now(
+            self.storage_report.is_some(),
+            self.storage_pending,
+            self.storage_error.is_some(),
+            self.storage_tried == self.storage_visit,
+        ) {
             self.refresh_storage(None, false);
         }
         let t = self.theme;
@@ -502,7 +505,7 @@ impl Launcher {
     /// bounds are where layout put it, before the scroll (`ScrollHandle` keeps the offset apart):
     /// the scroll is taken off them here. Reading them as they were left the list on the first
     /// section until the pane hit its end.
-    fn settings_section(&self, count: usize) -> usize {
+    pub(super) fn settings_section(&self, count: usize) -> usize {
         let pane = self.settings_pane.bounds();
         let scrolled = -self.settings_pane.offset().y;
         let tops: Vec<f32> = (0..count)
@@ -559,6 +562,9 @@ impl Launcher {
             .map(|tag| self.version_name(tag));
         let tone = if self.updates.horizon.is_some() {
             ui::Tone::Accent(ui::look().accent_soft)
+        } else if self.checking_updates {
+            // An in-flight check outranks a stale error from the last one.
+            ui::Tone::Busy
         } else if self.update_error.is_some() {
             ui::Tone::Warn
         } else if self.checked.is_some() {
@@ -642,6 +648,19 @@ impl Launcher {
                 ),
                 Some(b.prune.into_any_element()),
                 &t,
+            ))
+            .child(index_row(
+                0,
+                tr("Show outdated Minecraft versions"),
+                Some(
+                    div()
+                        .child(tr(
+                            "Show older Minecraft versions in Versions and Instance Settings. Older versions are unsupported and do not receive security or bug fixes.",
+                        ))
+                        .into_any_element(),
+                ),
+                Some(b.show_outdated.into_any_element()),
+                &t,
             ));
         // No light or dark to pick: each theme is one look.
         let appearance = section(1)
@@ -656,14 +675,7 @@ impl Launcher {
             .child(self.reset_look_row(cx));
         let launcher = section(0)
             .child(self.language_row(cx))
-            .child(self.while_playing_row(n, cx))
-            .child(index_row(
-                0,
-                tr("Show the Horizon logo at startup"),
-                note("Shown for a moment while the version list loads."),
-                Some(b.opening.into_any_element()),
-                &t,
-            ));
+            .child(self.while_playing_row(n, cx));
         let network = section(5).child(self.proxy_row(n, cx));
         let game = section(4)
             .child(self.game_architecture_row(n, cx))
@@ -680,7 +692,6 @@ impl Launcher {
                 .into_any_element()
         };
         let about = section(9)
-            .child(self.credit_row(cx))
             .child(self.version_row(&t))
             .child(self.location_row(0, cx).mb(px(0.)))
             .child(index_row(
@@ -729,81 +740,16 @@ impl Launcher {
         ]
     }
 
-    /// About's credit: who made the launcher's look, their GitHub picture and profile.
-    fn credit_row(&mut self, cx: &mut Context<Self>) -> Div {
-        let t = self.theme;
-        if !self.credit_asked {
-            self.credit_asked = true;
-            let picture = cx.background_spawn(async {
-                backend::get_bytes(&format!("{CREDIT_URL}.png?size=96"))
-            });
-            cx.spawn(async move |this, cx| {
-                if let Ok(bytes) = picture.await {
-                    let _ = this.update(cx, |this, cx| {
-                        // GitHub answers with a JPEG (or PNG for some accounts): decode what came.
-                        if let Some(format) = picture_format(&bytes) {
-                            this.credit_picture =
-                                Some(std::sync::Arc::new(gpui::Image::from_bytes(format, bytes)));
-                        }
-                        cx.notify();
-                    });
-                }
-            })
-            .detach();
-        }
-        let picture = div()
-            .flex()
-            .flex_none()
-            .items_center()
-            .justify_center()
-            .size(px(44.))
-            .rounded(px(11.))
-            .overflow_hidden()
-            .border_1()
-            .border_color(white(ui::edge::REST))
-            .bg(white(0.06))
-            .child(match self.credit_picture.clone() {
-                Some(image) => gpui::img(image).size_full().into_any_element(),
-                None => ui::icon("github", 22., white(ink::BODY)).into_any_element(),
-            });
-        let open = button("credit-github", "Open GitHub profile", Kind::Secondary, &t)
-            .on_click(|_, _, cx| cx.open_url(CREDIT_URL));
-        div()
-            .flex()
-            .items_center()
-            .gap(px(16.))
-            .px(px(14.))
-            .py(px(12.))
-            .child(picture)
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .flex_1()
-                    .min_w_0()
-                    .child(
-                        ui::text(14., FontWeight::MEDIUM, ink::FULL)
-                            .child(trf("UI made by {name}", &[("name", CREDIT)])),
-                    )
-                    .child(
-                        ui::text(13., FontWeight::NORMAL, ink::QUIET)
-                            .mt(px(2.))
-                            .child(CREDIT_URL.trim_start_matches("https://")),
-                    ),
-            )
-            .child(open)
-    }
-
     /// About's version line, with a button that copies it (for a bug report).
     fn version_row(&self, t: &Theme) -> Div {
         let nightly = tr("Nightly").to_string();
         let line = trf(
             "Launcher {launcher}, game {game}",
             &[
-                ("launcher", env!("CARGO_PKG_VERSION")),
+                ("launcher", backend::VERSION),
                 (
                     "game",
-                    self.settings.selected.as_deref().unwrap_or(&nightly),
+                    self.selected().map_or(nightly.as_str(), String::as_str),
                 ),
             ],
         )
@@ -908,6 +854,7 @@ impl Launcher {
         let field = div()
             .id("settings-search")
             .track_focus(&self.settings_query_focus)
+            .child(crate::pad_nav::field(&self.settings_query_focus))
             .relative()
             .flex()
             .items_center()
@@ -993,6 +940,11 @@ mod search_tests {
     use super::{search, SECTIONS};
 
     #[test]
+    fn updates_section_constant_matches_updates_entry() {
+        assert_eq!(SECTIONS[super::UPDATES_SECTION].0, "Updates");
+    }
+
+    #[test]
     fn search_finds_rows_and_sections_by_every_word() {
         let look = SECTIONS.iter().position(|s| s.0 == "Appearance").unwrap();
         assert!(search("blur").contains(&(look, Some("Blur"))));
@@ -1057,37 +1009,5 @@ mod tests {
     fn a_pane_that_does_not_scroll_marks_the_first() {
         assert_eq!(spy(&[0., 200.], 600., 0., 0.), 0);
         assert_eq!(spy(&[], 600., 0., 0.), 0);
-    }
-}
-
-/// A downloaded picture's format, by its first bytes; `None` for anything else (an HTML error
-/// page), which leaves the GitHub mark in its place.
-fn picture_format(bytes: &[u8]) -> Option<gpui::ImageFormat> {
-    match bytes {
-        [0xFF, 0xD8, 0xFF, ..] => Some(gpui::ImageFormat::Jpeg),
-        [0x89, b'P', b'N', b'G', ..] => Some(gpui::ImageFormat::Png),
-        [b'G', b'I', b'F', b'8', ..] => Some(gpui::ImageFormat::Gif),
-        [b'R', b'I', b'F', b'F', _, _, _, _, b'W', b'E', b'B', b'P', ..] => {
-            Some(gpui::ImageFormat::Webp)
-        }
-        _ => None,
-    }
-}
-
-#[cfg(test)]
-mod picture_tests {
-    use super::picture_format;
-
-    #[test]
-    fn a_picture_is_read_as_the_format_its_bytes_say() {
-        assert_eq!(
-            picture_format(&[0xFF, 0xD8, 0xFF, 0xE0]),
-            Some(gpui::ImageFormat::Jpeg)
-        );
-        assert_eq!(
-            picture_format(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A]),
-            Some(gpui::ImageFormat::Png)
-        );
-        assert_eq!(picture_format(b"<html>"), None);
     }
 }

@@ -16,7 +16,7 @@ use horizon_world::attributes::{Modifier, Operation};
 use mod_api::client::first_person::Hand;
 use mod_api::{
     AttributeModifier, AttributeOperation, Direction, EntityRef, EquipmentSlot, Identifier,
-    LivingRef, ModifierLifetime,
+    LivingRef, ModifierLifetime, PlayerRef,
 };
 
 /// A player's armour slots (`armor`, head first) by equipment slot.
@@ -132,7 +132,11 @@ impl Game<'_> {
     /// equipment, effects and health only as far as it draws them. API 382.
     pub(super) fn living(&self, entity: EntityRef) -> Option<LivingRef> {
         let living = LivingRef::new(entity);
-        self.native_living_read_target(living).map(|_| living)
+        match self.native_living_read_target(living) {
+            Some(_) => Some(living),
+            // A player another region holds: their health reads from the roster.
+            None => self.far_entity(entity).map(|_| living),
+        }
     }
     /// What a living handle names for a read that works on both sides: the
     /// server's entity, or on a client the local player (`Minecraft.player`),
@@ -358,7 +362,7 @@ impl Game<'_> {
                     .map(attribute_modifiers);
             }
             Target::Dragon(id) => {
-                let d = self.dragon.as_ref().filter(|d| d.id == id)?;
+                let d = self.dragon.get(id)?;
                 return d
                     .live
                     .modifiers(catalog, "minecraft:ender_dragon", name, Vec::new)
@@ -414,7 +418,7 @@ impl Game<'_> {
                     .read(catalog, "minecraft:armor_stand", name, kind, Vec::new);
             }
             Target::Dragon(id) => {
-                let d = self.dragon.as_ref().filter(|d| d.id == id)?;
+                let d = self.dragon.get(id)?;
                 return d
                     .live
                     .read(catalog, "minecraft:ender_dragon", name, kind, Vec::new);
@@ -492,25 +496,21 @@ impl Game<'_> {
         }
     }
 
-    /// `LivingEntity.canBreatheUnderwater`: the species' own breath — a
-    /// fish's, an axolotl's, a construct's (`breathes_water`, the
-    /// `#can_breathe_under_water` tag); a player answers false (no player
-    /// kind is in the tag). The tag read only, not the whole drown
+    /// `LivingEntity.canBreatheUnderwater`: the world's
+    /// `#can_breathe_under_water` tag, a data pack's changes included — a
+    /// fish, an axolotl, a construct by default; a player is in it only when a
+    /// pack adds `minecraft:player`. The tag read only, not the whole drown
     /// decision: the air tick itself also keeps the air up behind Water
     /// Breathing, the conduit's power and a player's invulnerability,
     /// which this read does not carry. None for a stale handle, an armor
     /// stand or the dragon.
     pub(super) fn living_can_breathe_underwater(&self, living: LivingRef) -> Option<bool> {
         match self.native_living_read_target(living)? {
-            Target::Mob(id) => Some(
-                self.mobs
-                    .iter()
-                    .find(|m| m.id == id && !m.removed)?
-                    .kind
-                    .flags
-                    .breathes_water,
-            ),
-            Target::Player | Target::Guest(_) => Some(false),
+            Target::Mob(id) => Some(horizon_client::mobs::ai::type_breathes_under_water(
+                &self.mobs.iter().find(|m| m.id == id && !m.removed)?.kind,
+                self.entity_type_tags(),
+            )),
+            Target::Player | Target::Guest(_) => Some(self.player_breathes_under_water()),
             _ => None,
         }
     }
@@ -536,12 +536,33 @@ impl Game<'_> {
         }
     }
 
+    /// The player this living entity is, resolved through `Game::player` so it
+    /// names the exact online player `host.player(uuid)` names and only when
+    /// that player is this entity. None for non-player living entities, fake
+    /// players, stale handles, or on a client.
+    pub(super) fn living_player(&self, living: LivingRef) -> Option<PlayerRef> {
+        let uuid = match self.native_living_target(living)? {
+            Target::Player => self.lan_acting_uuid.or_else(|| {
+                self.level
+                    .player_uuid
+                    .map(horizon_client::lan::playerdata::ints_uuid)
+            })?,
+            Target::Guest(conn) => self.command_guest(conn)?.uuid,
+            _ => return None,
+        };
+        self.player(uuid)
+            .filter(|player| player.entity() == living.entity())
+    }
+
     /// The entity's health (`LivingEntity.getHealth`; Paper's
     /// `Damageable#getHealth`). During a player's turn only that player
     /// resolves: the hub is out for their action, and other players'
     /// handles read `None` until it is back.
     pub(super) fn living_health(&self, living: LivingRef) -> Option<f32> {
-        match self.native_living_read_target(living)? {
+        let Some(target) = self.native_living_read_target(living) else {
+            return Some(self.far_entity(living.entity())?.place?.health);
+        };
+        match target {
             Target::Player => Some(self.player.as_ref()?.health.health()),
             Target::Guest(conn) => Some(self.command_guest(conn)?.health),
             Target::Mob(id) => self
@@ -679,8 +700,8 @@ impl Game<'_> {
     }
 
     /// `LivingEntity.getKillCredit`: the remembered player takes precedence,
-    /// even if the player cannot be resolved; otherwise the last hurting mob.
-    /// Unlike vanilla, a mob that changed dimension cannot be resolved.
+    /// even if the player cannot be resolved; otherwise the last hurting mob,
+    /// following it across loaded dimensions.
     pub(super) fn living_kill_credit(&self, living: LivingRef) -> Option<EntityRef> {
         let credit = match self.native_living_target(living)? {
             Target::Player => self.combat.player_credit(self.world.game_time),
@@ -694,7 +715,7 @@ impl Game<'_> {
         if let Some(credit) = credit {
             let conn = self.resolve_player_credit(credit)?;
             let id = self.player_entity_id_by_connection(conn)?;
-            return self.entity(u32::try_from(id).ok()?);
+            return self.entity(super::wire_entity_id_to_u32(id));
         }
         self.living_last_attacker(living)
     }
@@ -702,56 +723,23 @@ impl Game<'_> {
     /// `LivingEntity.getLastHurtByMob`: the entity that last hurt this one,
     /// within a hundred ticks of the hurt (the window of
     /// `CombatTracker.getKiller`'s credit and a mob's hurt-by memory, as
-    /// `armadillo.rs` reads it). None for a stale handle, a window that has
-    /// passed, an attacker that is gone, an armor stand, the dragon or a
-    /// client.
+    /// `armadillo.rs` reads it), following a mob attacker across loaded
+    /// dimensions. None for a stale handle, a window that has passed, an
+    /// attacker that is gone, an armor stand, the dragon or a client.
     pub(super) fn living_last_attacker(&self, living: LivingRef) -> Option<EntityRef> {
         match self.native_living_target(living)? {
-            Target::Player => self
-                .combat
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Guest(conn) => self
-                .guest_combat
-                .get(&conn)?
-                .kill_credit(self.world.game_time)
-                .and_then(|id| self.entity(id)),
-            Target::Mob(id) => {
-                let m = self.mobs.iter().find(|m| m.id == id && !m.removed)?;
-                let who =
-                    m.ai.last_hurt_by
-                        .filter(|_| m.age as i32 - m.ai.last_hurt_by_time <= 100)?;
-                let attacker = match who {
-                    Who::Mob(id) => Some(id),
-                    // A player's hurt carries no id in `Who`: the hit's
-                    // record names the player (`last_hurt_by_player`), the
-                    // hub the guest's entity. The acting guest is resolved
-                    // without the hub, which their turn takes out; the
-                    // host's own record is displaced for that turn — the
-                    // guest's body stands in as `player`, so the host's id
-                    // is out of reach (the same None the other players'
-                    // handles read while the hub is out).
-                    Who::Player => {
-                        let conn =
-                            self.resolve_player_credit(*self.last_hurt_by_player.get(&id)?)?;
-                        match conn {
-                            None if self.lan_acting.is_some() => None,
-                            None => Some(self.player.as_ref()?.entity_id as u32),
-                            Some(conn) if self.lan_acting == Some(conn) => {
-                                Some(self.lan_acting_entity?)
-                            }
-                            Some(conn) => Some(
-                                self.lan
-                                    .iter()
-                                    .flat_map(|h| h.hub.guests.iter())
-                                    .find(|g| g.conn == conn)?
-                                    .entity_id as u32,
-                            ),
-                        }
-                    }
-                }?;
-                self.entity(attacker)
+            Target::Player => {
+                let (id, uuid) = self.combat.kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
             }
+            Target::Guest(conn) => {
+                let (id, uuid) = self
+                    .guest_combat
+                    .get(&conn)?
+                    .kill_credit_ref(self.world.game_time)?;
+                self.living_attacker_entity(id, uuid)
+            }
+            Target::Mob(id) => self.mob_last_attacker_entity(id),
             _ => None,
         }
     }
@@ -946,6 +934,118 @@ impl Game<'_> {
     /// transaction — an abort stays quiet — while the equipment and the
     /// attribute map change at once, as later steps of the same transaction
     /// read them.
+    /// Update only the changed components of a living entity's live equipment stack in place
+    /// (keeping its item and count), without re-equipping it (no equip sound, game event or
+    /// attribute re-application), matching vanilla's `ItemStack.set`.
+    pub(super) fn edit_living_equipment_in_place(
+        &mut self,
+        living: LivingRef,
+        slot: EquipmentSlot,
+        resource: &ItemStack,
+    ) -> bool {
+        if self.remote.is_some() {
+            return false;
+        }
+        let Some(t) = self.native_living_target(living) else {
+            return false;
+        };
+        match t {
+            Target::Mob(id) => {
+                let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) else {
+                    return false;
+                };
+                let old = if (slot as usize) <= 5 {
+                    horizon_client::mobs::finalize::item_stack(mob, slot as usize)
+                } else {
+                    mob.equipment_stacks()[slot as usize].clone()
+                };
+                let Some(old) = old.filter(|s| s.count > 0 && s.item == resource.item) else {
+                    return false;
+                };
+                let updated = ItemStack {
+                    count: old.count,
+                    ..resource.clone()
+                };
+                mob.set_equipment_stack(slot as usize, Some(updated))
+            }
+            Target::Stand(id) => {
+                let Some(stand) = self.armor_stands.iter_mut().find(|a| a.id == id) else {
+                    return false;
+                };
+                let Some(old) = stand
+                    .equipment
+                    .get(slot as usize)
+                    .filter(|s| s.count > 0 && s.item == resource.item)
+                else {
+                    return false;
+                };
+                let updated = ItemStack {
+                    count: old.count,
+                    ..resource.clone()
+                };
+                stand.equipment.set(slot as usize, Some(updated));
+                true
+            }
+            Target::Dragon(id) => {
+                let Some(dragon) = self.dragon.as_mut().filter(|d| d.id == id) else {
+                    return false;
+                };
+                let Some(old) = dragon
+                    .equipment
+                    .get(slot as usize)
+                    .filter(|s| s.count > 0 && s.item == resource.item)
+                else {
+                    return false;
+                };
+                let updated = ItemStack {
+                    count: old.count,
+                    ..resource.clone()
+                };
+                dragon.equipment.set(slot as usize, Some(updated));
+                true
+            }
+            Target::Player | Target::Guest(_) => self
+                .for_player(t, |g| {
+                    let old = match slot {
+                        EquipmentSlot::MainHand => {
+                            g.inventory.get(g.selected).and_then(Option::as_ref)
+                        }
+                        EquipmentSlot::OffHand => g.offhand.as_ref(),
+                        EquipmentSlot::Head => g.armor[0].as_ref(),
+                        EquipmentSlot::Chest => g.armor[1].as_ref(),
+                        EquipmentSlot::Legs => g.armor[2].as_ref(),
+                        EquipmentSlot::Feet => g.armor[3].as_ref(),
+                        EquipmentSlot::Body => g.equipment.get(6),
+                        EquipmentSlot::Saddle => g.equipment.get(7),
+                    };
+                    let Some(old) = old.filter(|s| s.count > 0 && s.item == resource.item) else {
+                        return false;
+                    };
+                    let updated = ItemStack {
+                        count: old.count,
+                        ..resource.clone()
+                    };
+                    match slot {
+                        EquipmentSlot::MainHand => g.inventory[g.selected] = Some(updated),
+                        EquipmentSlot::OffHand => g.offhand = Some(updated),
+                        EquipmentSlot::Head => g.armor[0] = Some(updated),
+                        EquipmentSlot::Chest => g.armor[1] = Some(updated),
+                        EquipmentSlot::Legs => g.armor[2] = Some(updated),
+                        EquipmentSlot::Feet => g.armor[3] = Some(updated),
+                        EquipmentSlot::Body => {
+                            let _ = g.equipment.set(6, Some(updated));
+                        }
+                        EquipmentSlot::Saddle => {
+                            let _ = g.equipment.set(7, Some(updated));
+                        }
+                    }
+                    true
+                })
+                .unwrap_or(false),
+            _ => false,
+        }
+    }
+
     pub(super) fn write_living_equipment(
         &mut self,
         living: LivingRef,
@@ -962,6 +1062,7 @@ impl Game<'_> {
         };
         let stack = equipment_stack(stack);
         let equippable = stack.as_ref().and_then(|s| self.equippable_slot_sound(s));
+        let hook_stack = stack.clone();
         if let Target::Mob(id) = t {
             let Some(mob) = self.mobs.iter_mut().find(|m| m.id == id) else {
                 return false;
@@ -988,6 +1089,12 @@ impl Game<'_> {
                         })
                         .flatten()
                 });
+                let sound = match (sound, &hook_stack) {
+                    (Some(sound), Some(stack)) => {
+                        self.mod_equip_sound(stack, self.equip_slot_name(slot), Some(sound))
+                    }
+                    (sound, _) => sound,
+                };
                 if defer {
                     self.after_commit(super::transactions::After::Equip {
                         at: [at.x, at.y, at.z],
@@ -1015,7 +1122,7 @@ impl Game<'_> {
                     a.first_tick,
                 )
             }),
-            Target::Dragon(id) => self.dragon.as_ref().filter(|d| d.id == id).map(|d| {
+            Target::Dragon(id) => self.dragon.get(id).map(|d| {
                 (
                     d.equipment.get(slot as usize).cloned(),
                     d.position,
@@ -1046,6 +1153,12 @@ impl Game<'_> {
                 let sound = equippable.as_ref().and_then(|(equip_slot, sound)| {
                     (*equip_slot as usize == slot as usize).then(|| sound.clone())
                 });
+                let sound = match (sound, &hook_stack) {
+                    (Some(sound), Some(stack)) => {
+                        self.mod_equip_sound(stack, self.equip_slot_name(slot), Some(sound))
+                    }
+                    (sound, _) => sound,
+                };
                 let (Target::Stand(id) | Target::Dragon(id)) = t else {
                     unreachable!("only a stand or the dragon gets here")
                 };
@@ -1153,6 +1266,52 @@ impl Game<'_> {
     pub(super) fn living_is_tamed(&self, living: LivingRef) -> Option<bool> {
         self.native_tamable(living).map(|m| m.extra.tame)
     }
+    /// Sets the tame flag of a tamable mob (`TamableAnimal.setTame(tame, false)`):
+    /// the owner stays and the taming side effects do not run. Marks the mob for
+    /// sync. False for a kind that can't be tamed, a player, or a stale handle.
+    pub(super) fn living_set_tamed(&mut self, living: LivingRef, tamed: bool) -> bool {
+        let Some(Target::Mob(id)) = self.native_living_target(living) else {
+            return false;
+        };
+        self.mobs
+            .iter_mut()
+            .find(|m| m.id == id && m.is_tamable())
+            .is_some_and(|m| {
+                m.extra.tame = tamed;
+                m.needs_sync = true;
+                true
+            })
+    }
+    /// `TamableAnimal.isInSittingPose`: whether a tamable animal is in its
+    /// synced sitting pose. None for horses, camels, other non-tamable-animal
+    /// kinds, players, armor stands, the dragon, or a stale handle.
+    pub(super) fn living_is_in_sitting_pose(&self, living: LivingRef) -> Option<bool> {
+        let Target::Mob(id) = self.native_living_target(living)? else {
+            return None;
+        };
+        self.mobs
+            .iter()
+            .find(|m| m.id == id && m.is_tamable_animal())
+            .map(|m| m.extra.sitting_pose)
+    }
+    /// `TamableAnimal.setInSittingPose`: sets the synced sitting-pose flag of
+    /// a tamable animal and marks it for sync, leaving `extra.sitting`
+    /// (`isOrderedToSit`) untouched. False for horses, camels, other
+    /// non-tamable-animal kinds, players, armor stands, the dragon, or a stale
+    /// handle.
+    pub(super) fn living_set_in_sitting_pose(&mut self, living: LivingRef, sitting: bool) -> bool {
+        let Some(Target::Mob(id)) = self.native_living_target(living) else {
+            return false;
+        };
+        self.mobs
+            .iter_mut()
+            .find(|m| m.id == id && m.is_tamable_animal())
+            .is_some_and(|m| {
+                m.extra.sitting_pose = sitting;
+                m.needs_sync = true;
+                true
+            })
+    }
     /// The owner's UUID (`OwnableEntity.getOwnerReference`): None for a wild
     /// mob, a kind that can't be tamed, or a stale handle. API @API:living_refs@.
     pub(super) fn living_owner(&self, living: LivingRef) -> Option<u128> {
@@ -1207,8 +1366,8 @@ impl Game<'_> {
         let v = horizon_client::entities::drop_motion(&mut m.random, m.yaw, m.head_pitch, randomly);
         let at = [m.position.x, m.eye_y() - f64::from(0.3f32), m.position.z];
         let thrower = thrown_from_hand.then(|| self.uuid_for(id));
-        self.spawn_item(stack, at, v, 40);
-        let item = self.just_spawned_item()?;
+        let id = self.spawn_item(stack, at, v, 40)?;
+        let item = self.dropped_item_mut(id)?;
         item.thrower = thrower;
         Some(item.id)
     }
@@ -1723,6 +1882,32 @@ mod tests {
 
     #[test]
     #[ignore = "daily"]
+    fn kill_credit_resolves_high_bit_player_id() {
+        use horizon_client::mobs::Mob;
+        use horizon_core::geometry::Vec3;
+
+        super::super::native_guest_turn_tests::with_guests(|game| {
+            let high_bit_id: u32 = 0x8000_0007;
+            let wire_id = super::super::entity_id_to_wire(high_bit_id);
+            game.lan
+                .as_mut()
+                .unwrap()
+                .hub
+                .guests
+                .update(0, |guest| guest.entity_id = wire_id);
+
+            let pig = game.res.mob_types().get("minecraft:pig").unwrap().clone();
+            game.mobs.push(Mob::new(100, pig, Vec3::ZERO, 0.0));
+            game.as_guest(12, |game| game.remember_mob_player_credit(100))
+                .unwrap();
+
+            let living = game.living(game.entity(100).unwrap()).unwrap();
+            assert_eq!(living.kill_credit(game).map(|e| e.id()), Some(high_bit_id));
+        });
+    }
+
+    #[test]
+    #[ignore = "daily"]
     fn a_mobs_last_attacker_names_a_mob_the_host_and_none_when_displaced() {
         use horizon_client::mobs::Mob;
         use horizon_client::motion::PlayerMotion;
@@ -1757,6 +1942,7 @@ mod tests {
             game.lan_acting_uuid = Some(456);
             assert_eq!(pig_living.last_attacker(game), None);
         });
+        super::assert_kill_credit_and_last_attacker_follow_mob_attacker_across_dimensions();
     }
 
     #[test]
@@ -2979,3 +3165,181 @@ mod tests {
         });
     }
 }
+
+#[cfg(test)]
+mod set_tamed_tests {
+    use horizon_client::chunk::Chunk;
+
+    #[test]
+    #[ignore = "daily"]
+    fn living_set_tamed_writes_a_tamable_mob_and_keeps_its_owner() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+            let id = game
+                .spawn_mob(
+                    "minecraft:wolf",
+                    [2.5, 64.0, 2.5],
+                    true,
+                    super::super::creatures::SpawnSite::Finalizing(
+                        horizon_client::mobs::spawn_rules::Reason::Command,
+                    ),
+                )
+                .unwrap();
+            let wolf = game.living(game.entity(id).unwrap()).unwrap();
+            assert!(game.living_set_tamed(wolf, true));
+            assert_eq!(game.living_is_tamed(wolf), Some(true));
+            assert_eq!(game.living_owner(wolf), None);
+            assert!(game.living_set_tamed(wolf, false));
+            assert_eq!(game.living_is_tamed(wolf), Some(false));
+        });
+    }
+}
+
+#[cfg(test)]
+mod entity_type_default_attribute_tests {
+    use mod_api::Host;
+
+    #[test]
+    #[ignore = "daily"]
+    fn entity_type_default_attribute_reads_vanilla_mod_and_unknown_entries() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            let host: &dyn Host = game;
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:zombie", "minecraft:max_health"),
+                Some(20.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("zombie", "armor"),
+                Some(2.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute(":zombie", ":attack_damage"),
+                Some(3.0)
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:item", "minecraft:max_health"),
+                None
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("missing:mob", "minecraft:max_health"),
+                None
+            );
+            assert_eq!(
+                host.entity_type_default_attribute("minecraft:zombie", "missing:attr"),
+                None
+            );
+            // Mod-declared entity row (including clamped out-of-range base) and mod addition
+            // on the game's live catalog.
+            let extended = game
+                .motion
+                .attributes
+                .with_entity_row(
+                    "ruby:boss",
+                    "minecraft:zombie",
+                    &[("minecraft:max_health".into(), 5000.0)],
+                )
+                .unwrap()
+                .with_entity_additions(
+                    "minecraft:skeleton",
+                    &[("minecraft:luck".into(), Some(1.5))],
+                )
+                .unwrap();
+            assert_eq!(
+                extended.type_default("ruby:boss", "minecraft:max_health"),
+                Some(1024.0)
+            );
+            assert_eq!(
+                extended.type_default("ruby:boss", "minecraft:armor"),
+                Some(2.0)
+            );
+            assert_eq!(
+                extended.type_default("minecraft:skeleton", "minecraft:luck"),
+                Some(1.5)
+            );
+        });
+    }
+}
+
+#[cfg(test)]
+mod sitting_pose_tests {
+    use horizon_client::chunk::Chunk;
+
+    #[test]
+    #[ignore = "daily"]
+    fn sitting_pose_reads_and_writes_a_tamable_animal_only() {
+        super::super::native_entity_refs::tests::with_game(|game| {
+            game.world
+                .chunks
+                .insert((0, 0), std::sync::Arc::new(Chunk::empty(0, 0)));
+            let spawn = |game: &mut crate::game::Game, kind: &str, pos: [f64; 3]| {
+                game.spawn_mob(
+                    kind,
+                    pos,
+                    true,
+                    super::super::creatures::SpawnSite::Finalizing(
+                        horizon_client::mobs::spawn_rules::Reason::Command,
+                    ),
+                )
+                .unwrap()
+            };
+
+            let wolf_id = spawn(game, "minecraft:wolf", [2.5, 64.0, 2.5]);
+            let wolf = game.living(game.entity(wolf_id).unwrap()).unwrap();
+            assert_eq!(game.living_is_in_sitting_pose(wolf), Some(false));
+            game.mobs
+                .iter_mut()
+                .find(|m| m.id == wolf_id)
+                .unwrap()
+                .needs_sync = false;
+            assert!(game.living_set_in_sitting_pose(wolf, true));
+            assert_eq!(game.living_is_in_sitting_pose(wolf), Some(true));
+            {
+                let mob = game.mobs.iter().find(|m| m.id == wolf_id).unwrap();
+                assert!(mob.needs_sync);
+                assert!(!mob.extra.sitting);
+            }
+            {
+                let mob = game.mobs.iter_mut().find(|m| m.id == wolf_id).unwrap();
+                mob.needs_sync = false;
+                mob.extra.sitting = true;
+            }
+            assert!(game.living_set_in_sitting_pose(wolf, false));
+            assert_eq!(game.living_is_in_sitting_pose(wolf), Some(false));
+            {
+                let mob = game.mobs.iter().find(|m| m.id == wolf_id).unwrap();
+                assert!(mob.needs_sync);
+                assert!(mob.extra.sitting);
+            }
+
+            let cat_id = spawn(game, "minecraft:cat", [4.5, 64.0, 2.5]);
+            let cat = game.living(game.entity(cat_id).unwrap()).unwrap();
+            assert_eq!(game.living_is_in_sitting_pose(cat), Some(false));
+            assert!(game.living_set_in_sitting_pose(cat, true));
+            assert_eq!(game.living_is_in_sitting_pose(cat), Some(true));
+            assert!(game.living_set_in_sitting_pose(cat, false));
+            assert_eq!(game.living_is_in_sitting_pose(cat), Some(false));
+
+            let horse_id = spawn(game, "minecraft:horse", [6.5, 64.0, 2.5]);
+            let horse = game.living(game.entity(horse_id).unwrap()).unwrap();
+            assert_eq!(game.living_is_in_sitting_pose(horse), None);
+            assert!(!game.living_set_in_sitting_pose(horse, true));
+            assert!(
+                !game
+                    .mobs
+                    .iter()
+                    .find(|m| m.id == horse_id)
+                    .unwrap()
+                    .extra
+                    .sitting_pose
+            );
+
+            game.mobs.retain(|m| m.id != wolf_id);
+            assert_eq!(game.living_is_in_sitting_pose(wolf), None);
+            assert!(!game.living_set_in_sitting_pose(wolf, true));
+        });
+    }
+}
+
+include!("native_living_refs/kill_credit_dimensions.rs");

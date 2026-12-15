@@ -107,6 +107,72 @@ fn loot_replace_furnace_fuel_refuses_non_fuel() {
 
 #[test]
 #[ignore = "daily"]
+fn item_replace_from_chest_caps_furnace_stacks() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 furnace"));
+        // A saved chest stack may hold 99 of a 64-maximum item. Copying it
+        // with `/item replace ... from ...` (loot generation would split an
+        // over-limit roll into 64+36 first, so it never reaches the writer
+        // over the limit) must store the furnace `setItem` limitSize: 64,
+        // in the input and fuel alike.
+        assert!(game.run_command(
+            r#"setblock 8 200 4 chest{Items:[{Slot:0b,id:"minecraft:coal",count:99},{Slot:1b,id:"minecraft:cobblestone",count:99}]}"#
+        ));
+        let source = |game: &mut Game<'_>, i| {
+            game.slot_get(&Slot::Block([8, 200, 4], i))
+                .map(|s| (s.item.to_string(), s.count))
+        };
+        assert_eq!(source(game, 0), Some(("minecraft:coal".into(), 99)));
+        assert_eq!(
+            source(game, 1),
+            Some(("minecraft:cobblestone".into(), 99))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.0 from block 8 200 4 container.1"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:cobblestone".into(), 64))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.1 from block 8 200 4 container.0"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 1))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:coal".into(), 64))
+        );
+        // The copy leaves the source stacks untouched.
+        assert_eq!(source(game, 0), Some(("minecraft:coal".into(), 99)));
+        assert_eq!(
+            source(game, 1),
+            Some(("minecraft:cobblestone".into(), 99))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_replace_clears_empty_position_and_writes_following_real_item() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        assert!(game.run_command("item replace block 4 200 4 container.0 with minecraft:stone 5"));
+        assert!(game.run_command("item replace block 4 200 4 container.1 with minecraft:stick 3"));
+        assert!(game.run_command(
+            r#"loot replace block 4 200 4 container.0 2 loot {"pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:iron_ingot","modifier":{"type":"minecraft:set_count","count":0}}]},{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:diamond"}]}]}"#,
+        ));
+        assert_eq!(game.slot_get(&Slot::Block([4, 200, 4], 0)), None);
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 1))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:diamond".into(), 1))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
 fn item_commands_bypass_block_acceptance() {
     with_game(|game| {
         for slot in [1, 2] {
@@ -331,6 +397,230 @@ fn loot_mine_reads_a_hand_only_when_named_and_only_a_living_ones() {
         assert_eq!(
             slot(game).map(|s| s.item.to_string()).as_deref(),
             Some("minecraft:dirt")
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_replace_uses_live_world_pack_tables() {
+    use horizon_client::command::{Registries, network, vanilla};
+    use horizon_client::lan::commands::CommandTree;
+    use horizon_items::equipment::MAINHAND;
+    use horizon_protocol::{
+        buf::{Codec, Reader, Writer},
+        packets::play::Commands,
+        registry::Builtin,
+    };
+
+    const TABLE: &str = "loot_fixture:biome/plains";
+    const COMMAND: &str = "loot replace entity @s weapon.mainhand loot ";
+
+    with_game(|game| {
+        let scratch = tempfile::tempdir().unwrap();
+        game.world_root = scratch.path().to_path_buf();
+        let pack = scratch.path().join("datapacks/loot_fixture");
+        let tables = pack.join("data/loot_fixture/loot_table/biome");
+        std::fs::create_dir_all(&tables).unwrap();
+        std::fs::write(
+            pack.join("pack.mcmeta"),
+            r#"{"pack":{"description":"Loot command fixture"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            tables.join("plains.json"),
+            r#"{"type":"minecraft:chest","pools":[{"rolls":1,"entries":[{"type":"minecraft:item","name":"minecraft:dirt"}]}]}"#,
+        )
+        .unwrap();
+
+        let root = game.options.resources.clone();
+        let packs = game.open_world_datapacks(&[]).unwrap();
+        game.open_world_tables(&packs, &root).unwrap();
+        game.load_server_loot();
+        game.load_world_state().unwrap();
+        game.set_allow_commands(true);
+
+        // The wire tree has the argument type, but not the world's reloadable registry.
+        let builtin = Builtin::load(&Builtin::find(&root).unwrap()).unwrap();
+        let permission = 2;
+        let packet = CommandTree::load(&root)
+            .unwrap()
+            .packet(permission, false, &builtin);
+        let mut wire = Writer::new();
+        Commands::write(&packet, &mut wire);
+        let packet = Commands::read(&mut Reader::new(&wire.data)).unwrap();
+        let client = network::from_packet(&packet, vanilla::dispatcher());
+        // The client receives its permission separately from ClientboundCommandsPacket.
+        // Without game-master permission, @s is refused before the loot argument is read.
+        let reg = Registries {
+            permission,
+            ..Default::default()
+        };
+        let parse = client.parse(&format!("{COMMAND}{TABLE}"), &reg);
+        assert!(parse.is_valid(), "{parse:#?}");
+        let prefix = format!("{COMMAND}loot_fixture:biome/pla");
+        let parse = client.parse(&prefix, &reg);
+        let (range, local, asks_server) =
+            client.client_suggestions_asking(&parse, prefix.len(), &reg);
+        assert!(
+            asks_server && local.is_empty(),
+            "expected a server request, got {local:?} at {range:?} for {parse:#?}"
+        );
+        let suggestions = |game: &Game<'_>| {
+            let d = &game.ui.dispatcher.0;
+            let reg = &game.ui.registries;
+            let parse = d.parse(&prefix, reg);
+            d.client_suggestions(&parse, prefix.len(), reg).1
+        };
+        assert!(suggestions(game).iter().any(|entry| entry.text == TABLE));
+
+        assert!(
+            game.run_command(
+                r#"summon armor_stand 8.5 200 8.5 {Tags:["loot_fixture"],NoGravity:1b}"#
+            )
+        );
+        let as_stand = format!("execute as @e[tag=loot_fixture,limit=1] run {COMMAND}");
+        let command = format!("{as_stand}{TABLE}");
+        assert!(game.run_command(&command));
+        let assert_slot = |game: &Game<'_>| {
+            let hand = game.armor_stands[0].equipment.get(MAINHAND).unwrap();
+            assert_eq!((hand.item.as_ref(), hand.count), ("minecraft:dirt", 1));
+        };
+        assert_slot(game);
+
+        assert!(game.run_command(r#"datapack disable "file/loot_fixture""#));
+        assert!(suggestions(game).is_empty());
+        let (ok, feedback) = run(game, &command);
+        assert!(!ok);
+        assert!(
+            feedback.contains("argument.resource_or_id.no_such_element"),
+            "{feedback}"
+        );
+        assert_slot(game);
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_replace_entity_skips_a_missing_slot() {
+    with_game(|game| {
+        assert!(game.run_command("summon minecraft:pig 8.5 200 8.5 {NoAI:1b}"));
+        let (ok, feedback) = run(
+            game,
+            "loot replace entity @e[type=minecraft:pig,limit=1] container.1 fish minecraft:entities/pig 0 0 0 mainhand",
+        );
+        assert!(ok, "{feedback}");
+        assert!(
+            feedback.contains("commands.drop.success.multiple") && feedback.contains("[0]"),
+            "{feedback}"
+        );
+        assert!(game.run_command("setblock 12 200 4 chest"));
+        let (ok, feedback) = run(
+            game,
+            "loot replace block 12 200 4 container.99 loot minecraft:entities/pig",
+        );
+        assert!(!ok, "{feedback}");
+        assert!(feedback.contains("container.99"), "{feedback}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn loot_mine_air_names_the_block_not_its_id() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 12 200 4 chest"));
+        assert!(!game.run_command("loot replace block 12 200 4 container.0 mine 4 200 4"));
+        let lines = game.ui.chat.recent_lines(4);
+        assert!(lines.iter().any(|l| l == "Block Air has no loot table"), "{lines:?}");
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn block_container_takes_hotbar_and_inventory_slot_names() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 chest"));
+        assert!(game.run_command(
+            "item replace block 4 200 4 inventory.9 with minecraft:warped_planks"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 18))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:warped_planks".into(), 1))
+        );
+        assert!(game.run_command(
+            "item replace block 4 200 4 hotbar.0 with minecraft:stone"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:stone".into(), 1))
+        );
+        assert!(game.run_command(
+            "loot replace block 4 200 4 hotbar.1 loot minecraft:entities/pig"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 1)).map(|s| s.item.to_string()),
+            Some("minecraft:porkchop".into())
+        );
+        // A counted `hotbar.8` continues by slot id into id 9, clearing the
+        // stone there (the pig table yields one stack).
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.9 with minecraft:stone"
+        ));
+        assert!(game.run_command(
+            "loot replace block 4 200 4 hotbar.8 2 loot minecraft:entities/pig"
+        ));
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 8)).map(|s| s.item.to_string()),
+            Some("minecraft:porkchop".into())
+        );
+        assert_ne!(
+            game.slot_get(&Slot::Block([4, 200, 4], 9))
+                .map(|s| s.item.to_string()),
+            Some("minecraft:stone".into())
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn decorated_pot_is_a_one_slot_container_for_commands() {
+    with_game(|game| {
+        assert!(game.run_command("setblock 4 200 4 decorated_pot"));
+        assert!(game.run_command("execute if slots block 4 200 4 container.*"));
+        assert!(game.run_command(
+            "item replace block 4 200 4 container.0 with minecraft:stone"
+        ));
+
+        assert_eq!(
+            game.slot_get(&Slot::Block([4, 200, 4], 0))
+                .map(|s| (s.item.to_string(), s.count)),
+            Some(("minecraft:stone".into(), 1))
+        );
+    });
+}
+
+#[test]
+#[ignore = "daily"]
+fn item_replace_into_a_stands_armor_star_reaches_the_head() {
+    with_game(|game| {
+        assert!(game.run_command(
+            r#"summon minecraft:armor_stand 8.5 200 8.5 {Tags:["stand_armor_star"],NoGravity:1b}"#
+        ));
+        assert!(game.run_command(
+            "item replace entity @e[type=minecraft:armor_stand,limit=1] armor.* with minecraft:stone_brick_wall[glider={}] 1"
+        ));
+        let stand = game
+            .armor_stands
+            .first()
+            .expect("the summoned stand");
+        assert_eq!(
+            stand
+                .equipment
+                .get(horizon_items::equipment::HEAD)
+                .map(|s| s.item.to_string()),
+            Some("minecraft:stone_brick_wall".into())
         );
     });
 }

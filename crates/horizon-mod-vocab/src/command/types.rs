@@ -1,7 +1,10 @@
 //! Commands and their authority.
 
-/// Literal words use lowercase letters, digits, `_` and `-`. Only the first word may
-/// additionally begin with one `/`: register `/set <x:word>` and type `//set stone` in chat.
+use crate::permission::PermissionNode;
+
+/// Literal words use ASCII letters, digits, `_` and `-`, matched with their case as Brigadier's
+/// (`cu callItemClear`). Only the first word may additionally begin with one `/`: register
+/// `/set <x:word>` and type `//set stone` in chat.
 /// The command's literals retain `/set`. A slash alone, repeated leading slashes and
 /// slashes in later literal words are refused.
 ///
@@ -14,7 +17,9 @@
 /// as `Vec3`), `id` (a free `namespace:path` identifier, delivered as that canonical string),
 /// `mod_id` (a loaded package id, delivered as a
 /// string), `resource:<registry>` (an id that registry holds, delivered as `Id`:
-/// `<kind:resource:minecraft:entity_type>`), or a command argument type a mod registered with
+/// `<kind:resource:minecraft:entity_type>`), `resource_or_tag:<registry>` (an id or `#tag` of
+/// that registry, delivered as `ResourceOrTag { tag, id }`:
+/// `<biome:resource_or_tag:minecraft:worldgen/biome>`), or a command argument type a mod registered with
 /// `Registrar::register_command_argument`, named by its namespaced id:
 /// `machine use <machine:mymod:machine>`. Usages of one command share their
 /// words; the server merges them into one tree. Each executable usage keeps its own level:
@@ -35,6 +40,9 @@ pub struct Command {
     /// The operator level a player needs to run this usage (0: everyone).
     /// Shared prefixes stay visible when needed to reach a lower-level usage.
     pub level: u8,
+    /// The plain text a player below the whole command's level is answered with, instead of
+    /// vanilla's unknown command. `None` keeps vanilla's answer.
+    pub denied: Option<String>,
 }
 
 impl Command {
@@ -43,6 +51,7 @@ impl Command {
         Self {
             usage: usage.to_owned(),
             level: 0,
+            denied: None,
         }
     }
     /// The same, for operators of `level` and above.
@@ -50,8 +59,44 @@ impl Command {
         Self {
             usage: usage.to_owned(),
             level: level.min(4),
+            denied: None,
         }
     }
+    /// The same usage, answering a player below the command's lowest usage level with `text` (plain,
+    /// unstyled), as Paper's `messages.no-permission` answers a command it refuses. A player who
+    /// may run some usage of the command, but not this one, gets vanilla's answer. Only the first
+    /// usage of a command that sets a text answers for it.
+    pub fn denied_message(mut self, text: &str) -> Self {
+        self.denied = Some(text.to_owned());
+        self
+    }
+    /// This usage asking a Boolean permission node instead of its level when a custom permission
+    /// handler is selected. Register the result with `register_node_commands`; `register_commands`
+    /// takes only plain [`Command`]s, so a mod built for API 0.2 keeps its payload. See
+    /// [`NodeCommand`]. Side: server.
+    pub fn with_node(self, node: &PermissionNode) -> NodeCommand {
+        NodeCommand {
+            command: self,
+            node: node.clone(),
+        }
+    }
+}
+
+/// A [`Command`] usage whose permission is a Boolean permission node, pushed by
+/// `register_node_commands` beside the plain commands of `register_commands`.
+///
+/// The selected permission handler's answer for `node` decides which players see and run the
+/// usage, the built-in handler's included, and a handler error refuses the command without
+/// falling back to the level. `command.level` is what a source with no player must meet.
+/// A node that is not Boolean refuses the usage. Side: server.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct NodeCommand {
+    /// The usage, and the operator level a source with no player must have to run it.
+    pub command: Command,
+    /// The Boolean permission node this usage asks.
+    pub node: PermissionNode,
 }
 
 /// Which `Game` observes the phase; a mirror `Game` never fires.
