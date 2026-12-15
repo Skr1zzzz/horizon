@@ -235,6 +235,24 @@ impl ParticleExpand {
         })
     }
 
+    /// Grows the records buffer to `count` records if it is smaller, returning whether it can
+    /// hold them. The renderer asks before it leaves the records' room out of the entity upload:
+    /// a failed allocation there writes the vertices on the CPU that frame instead, so no draw
+    /// counts a room nothing filled (stale vertices from an earlier frame).
+    pub(super) fn ensure_records(&mut self, device: &wgpu::Device, count: usize) -> bool {
+        let bytes = records_bytes(count);
+        if self.records.as_ref().is_none_or(|b| b.size() < bytes) {
+            // Out of memory, the buffer stays unset so a later dispatch retries.
+            self.records = super::arena::try_create(
+                device,
+                "Particle quads",
+                bytes,
+                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
+            );
+        }
+        self.records.as_ref().is_some_and(|b| b.size() >= bytes)
+    }
+
     /// Records the frame's expansion: `quads`' opaque records write their vertices into `out`
     /// from vertex `rooms[0]` on, the translucent ones from `rooms[1]` on. Call after the entity
     /// stream's upload, which leaves those rooms out, and only where [`binds`] says the device
@@ -254,15 +272,10 @@ impl ParticleExpand {
         }
         let quad = std::mem::size_of::<ParticleQuad>() as u64;
         let head = (HEAD_WORDS * 4) as u64;
-        let bytes = records_bytes(quads.len());
-        if self.records.as_ref().is_none_or(|b| b.size() < bytes) {
-            // Out of memory, the frame's particles go undrawn instead of losing the device.
-            self.records = super::arena::try_create(
-                device,
-                "Particle quads",
-                bytes,
-                wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-            );
+        // The caller ensured this before leaving the room out of the upload; without the
+        // buffer the frame's particles go undrawn instead of losing the device.
+        if !self.ensure_records(device, quads.len()) {
+            return;
         }
         let Some(records) = &self.records else {
             return;

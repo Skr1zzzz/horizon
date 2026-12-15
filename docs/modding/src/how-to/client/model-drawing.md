@@ -108,8 +108,9 @@ draw.terrain_model(self.belt, options)?;
 - Faces sample the animated block sprites, cull back faces and write colour and depth like
   opaque terrain. Light is the draw's own, raised by each quad's emission.
 - `material`: `Model` keeps each quad's `render_type` (solid, `cutout`, `cutout_mipped`), and
-  a translucent quad refuses the draw. `Solid`, `Cutout` (alpha under 0.1 discarded, no
-  mipmaps) and `CutoutMipped` (under 0.5, mipmapped) choose one material for all quads.
+  a translucent quad refuses the draw. `Solid`, `Cutout` (alpha under 0.1 discarded) and
+  `CutoutMipped` (under 0.5) choose one material for all quads; all three sample the block
+  atlas with mipmaps enabled (linear minification, nearest magnification).
 - `shade`: `Model` follows each quad's `shade` flag, `Off` turns directional shading off, and
   `Entity` shades every quad by the level's entity light directions. Full-bright light never
   turns shading off.
@@ -196,11 +197,13 @@ Each mob and player in view gets the render hook pair once a frame, NeoForge's
 1. `render_player_pre(player, who, draw, hidden, canceled)`, for a player only (`who` is its
    profile name and whether it is this window's own);
 2. `render_living_pre(entity, draw, hidden, canceled)`, before the entity's model;
-3. the model and its vanilla layers, or in their place the renderer a mod registered for its type
+3. `render_worn_equipment(entity, equipment)`, when neither pre hook canceled
+   ([below](#a-living-entitys-armour-and-held-items));
+4. the model and its vanilla layers, or in their place the renderer a mod registered for its type
    ([entity renderers](entity-renderers.md)), then the layers mods added to its type
    ([entity layers](entity-layers.md));
-4. `render_living_post(entity, parts, draw)`;
-5. `render_player_post(player, who, parts, draw)`, for a player only.
+5. `render_living_post(entity, parts, draw)`;
+6. `render_player_post(player, who, parts, draw)`, for a player only.
 
 The order today: the model and the layers are drawn before the post hooks; the entity's name tag, leash, flames
 and shadow are drawn in the frame's later passes, after them. The reference draws the leash and the name tag
@@ -214,8 +217,8 @@ shadow, flames, leash and glowing outline, and the post hooks. A mod that draws 
 its own draws it in `render_living_pre` and cancels; one that draws every entity of a type registers
 a renderer for the type instead; one that wants the name tag or the shadow then draws them itself, or doesn't cancel.
 Canceling only `render_living_pre` of a player still asks its `render_player_post`. An entity the
-frame culls gets neither hook. The game asks once a frame whether any mod listens to the four, and
-with none builds nothing for them.
+frame culls gets neither hook. The game asks once a frame whether any mod listens to the four (and
+to `render_worn_equipment`), and with none builds nothing for them.
 
 ## A player's or humanoid's parts
 
@@ -270,6 +273,40 @@ and the off arm is the opposite. Pose the part in the draw context's hand space
 (blocks, +x right, +y up, -z away). Return `Flow::Continue` to keep the default
 held item in addition to the arm you drew.
 
+## A living entity's armour and held items
+
+`render_worn_equipment(entity, equipment)` comes right after `render_living_pre` for every mob
+and player in view whose pre hooks didn't cancel, this window's own player included. `equipment`
+(`EquipmentRender`) starts with everything shown and untinted; it changes what the entity wears and
+holds this frame without replacing its model, as a mod that hides armour or colours a shield by
+its state does:
+
+```rust,ignore
+fn render_worn_equipment(&self, _: &dyn ClientHost, event: &mut RenderWornEquipmentEvent<'_>) {
+    use mod_api::{EquipmentRenderPart as Part, EquipmentRenderSlot as Slot};
+    event.equipment.hide(Slot::Head, Part::Base);
+    event.equipment.tint(Slot::OffHand, 0xFF_4040);
+}
+```
+
+- The slots (`EquipmentRenderSlot`) are `Head`, `Chest`, `Legs` and `Feet`; `Body` (a wolf's,
+  horse's or nautilus's armour, a llama's carpet, a happy ghast's harness); `Elytra`, the wings,
+  a slot of its own though worn in the chest slot; and `MainHand` and `OffHand`. `Head` also
+  covers the item `CustomHeadLayer` draws on the head (a carved pumpkin, a skull).
+- `hide(slot, part)` leaves out `Part::Base`, the piece with all that is drawn over it (its dyed
+  and emissive layers, its glint and trim), or only its `Part::Glint` or its `Part::Trim`.
+- `tint(slot, rgb)` multiplies the colour the slot draws in by `0xRRGGBB`, channel by channel; the
+  high byte is ignored. It reaches the piece, its dyed and emissive layers and its trim, not its
+  glint. A second tint, from the same mod or the next, multiplies the first.
+- Only what Horizon draws for a slot changes: a mob's armour has no trim drawn and a body armour no
+  glint, so hiding those does nothing. The body, its other layers, the cape and the mods' layers
+  stay; hide model parts with `render_living_pre`.
+- It holds for this frame and this entity only. The screens' previews of the player (the
+  inventory's) are drawn as vanilla draws them.
+
+It is a hook of its own rather than a field of `RenderLivingPreEvent` so that wasm mods built
+before it keep loading.
+
 ## Text and animation in block entities
 
 `BlockEntityDrawContext::text` draws a component under the current pose in font pixels,
@@ -277,7 +314,11 @@ with its styles and the frame's light. Its RGB colour is opaque. Glowing text us
 light; `Some(0)` is a black outline, not an absent outline. `text` and `text_width`
 return the styled advance rounded up, as vanilla `Font.width` does. Use half that width
 to centre a line. Kept text retains its glyphs, including obfuscated glyph choices,
-until it is drawn again. Resource reload invalidates kept geometry.
+until it is drawn again. Kept block-entity geometry (`draw.keep()`) is invalidated
+when the dimension, block state, block entity, light, or font glyph cache changes;
+when resource packs reload, the renderer resets its atlas, or the world is left; or
+when the block entity goes undrawn for 100 game ticks (or game time jumps backwards)
+and is swept.
 
 Spinning parts use the client's animation clock: level-running texture ticks plus the
 level's partial tick, not the camera's partial tick or the server's day time. Pausing
@@ -304,8 +345,9 @@ water colour, including resource-pack water colormaps; other water indices retur
 A mod that colours things by the player's own textures without drawing them on the GPU
 (a map averaging each block's top, a software renderer) reads them with
 `sprite_pixels(&sprites)`. Find the sprites with `block_sprites` or `texture_sprites`;
-each answer is RGBA8, rows top to bottom, a square the arrays' edge on each side, so
-`rgba.len()` is edge × edge × 4. Resource packs are included. An animated sprite gives
+each answer is RGBA8, rows top to bottom, square (`rgba.len()` is edge × edge × 4):
+at the sprite's own native edge when it exceeded the arrays' chosen edge, and at the
+arrays' edge otherwise. Resource packs are included. An animated sprite gives
 the frame it starts on. A sprite past the arrays' layers gives `None`, and so does every
 sprite on a client that loaded no pixels.
 

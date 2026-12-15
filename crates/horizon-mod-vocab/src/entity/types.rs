@@ -75,6 +75,16 @@ impl TryFrom<u32> for EntityTypeKey {
     }
 }
 
+impl EntityTypeKey {
+    /// Reads `EntityType.getCategory()` for this registered type on either side without
+    /// spawning an entity: a mob type's declared category (vanilla's and mods' mob types),
+    /// a mod's general entity type's declared category, `Monster` for the ender dragon,
+    /// and `Misc` for every other registered type. Returns `None` with no backend.
+    pub fn category(self, host: &dyn Host) -> Option<MobCategory> {
+        crate::backend_of(host)?.entity_type_category(self)
+    }
+}
+
 /// A playing sound's channel, for `play_sound_source` and
 /// `play_streaming_source`: an id only, to tell sounds apart across the two
 /// hooks. It gives no control over the channel.
@@ -638,6 +648,57 @@ pub enum DragonPhase {
     Hover,
 }
 
+/// A stage of the ender dragon respawn sequence (`DragonRespawnStage`), in vanilla's order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum DragonRespawnStage {
+    /// The four portal crystals start the sequence (`START`).
+    Start,
+    /// Charging above the podium before rebuilding the pillars (`PREPARING_TO_SUMMON_PILLARS`).
+    PreparingToSummonPillars,
+    /// Rebuilding each obsidian pillar and its crystal (`SUMMONING_PILLARS`).
+    SummoningPillars,
+    /// Final countdown before the new dragon spawns (`SUMMONING_DRAGON`).
+    SummoningDragon,
+    /// The respawn finishes and the new dragon flies (`END`).
+    End,
+}
+
+/// Snapshot of the End's dragon fight (`EnderDragonFight`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub struct DragonFightState {
+    /// Whether the current fight has been won (`EnderDragonFight.dragonKilled`).
+    pub dragon_killed: bool,
+    /// Whether a dragon of this fight was ever killed (`EnderDragonFight.hasPreviouslyKilledDragon`).
+    pub previously_killed: bool,
+    /// The respawn stage running now, or `None` when no respawn is in progress.
+    pub respawn_stage: Option<DragonRespawnStage>,
+    /// The crystals left on the obsidian pillars from the last scan (`EnderDragonFight.getCrystalsAlive`).
+    pub alive_crystals: i32,
+}
+
+impl DragonFightState {
+    /// Construct a snapshot for the game.
+    // hidden: a game-side helper, not part of the mod surface
+    #[doc(hidden)]
+    pub fn new(
+        dragon_killed: bool,
+        previously_killed: bool,
+        respawn_stage: Option<DragonRespawnStage>,
+        alive_crystals: i32,
+    ) -> Self {
+        Self {
+            dragon_killed,
+            previously_killed,
+            respawn_stage,
+            alive_crystals,
+        }
+    }
+}
+
 impl DragonPhase {
     const ALL: [Self; 11] = [
         Self::HoldingPattern,
@@ -1098,6 +1159,34 @@ impl PlayerRef {
     pub fn uuid(self) -> u128 {
         self.uuid
     }
+    /// Runs every mod's `anvil_update` listeners for this player at `pos` with `inputs`'s
+    /// inputs, baseline result and starting costs, in the same priority and dependency order
+    /// as the vanilla anvil menu (`CommonHooks.onAnvilUpdate`).
+    ///
+    /// Returns `Some(edits)` with the listeners' resulting `output`, `xp_cost` and
+    /// `material_cost` when no listener cancelled, or `None` when a listener cancelled,
+    /// when called re-entrantly from inside an `anvil_update` listener, when the player
+    /// handle is stale or unavailable, or when an input stack is refused at the game
+    /// boundary.
+    ///
+    /// Side: both. On the server (`HostSide::Server`), runs in this player's turn so
+    /// `host.players().acting_player()` is this player (real, local or fake). On the
+    /// client (`HostSide::Client`), accepts only the logged-in local player.
+    pub fn anvil_update(
+        self,
+        host: HostSide<'_>,
+        pos: [i32; 3],
+        inputs: &AnvilUpdateInputs,
+    ) -> Option<AnvilUpdateEdits> {
+        match host {
+            HostSide::Server(host) => {
+                crate::backend::backend_mut_of(host)?.anvil_update_server(self, pos, inputs)
+            }
+            HostSide::Client(host) => {
+                crate::backend::client_backend_mut_of(host)?.anvil_update_client(self, pos, inputs)
+            }
+        }
+    }
 }
 
 impl From<PlayerRef> for EntityRef {
@@ -1350,6 +1439,11 @@ pub enum EffectTickChange {
 }
 
 impl ApplyEffectTickEvent<'_> {
+    /// Whether the holder currently has `effect` active during this tick.
+    pub fn has_effect(&self, effect: EffectKey) -> bool {
+        crate::content::registry_keys::active_tick_has_effect(effect)
+    }
+
     /// Queue `LivingEntity.heal` on the holder.
     pub fn heal(&mut self, amount: f32) {
         self.changes.push(EffectTickChange::Heal(amount));
@@ -1373,6 +1467,97 @@ impl ApplyEffectTickEvent<'_> {
     pub fn eat(&mut self, nutrition: i32, saturation_modifier: f32) {
         self.changes
             .push(EffectTickChange::Eat(nutrition, saturation_modifier));
+    }
+}
+
+#[cfg(test)]
+mod apply_effect_tick_tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+    };
+
+    #[test]
+    fn apply_effect_tick_routes_only_to_declaring_mod_and_exposes_has_effect() {
+        struct World;
+        impl crate::Host for World {}
+        crate::impl_host_areas!(World);
+
+        struct Listener {
+            calls: Arc<AtomicUsize>,
+            saw_present: Arc<AtomicBool>,
+            saw_absent: Arc<AtomicBool>,
+            present: EffectKey,
+            absent: EffectKey,
+        }
+        impl crate::Hooks for Listener {
+            fn subscribed(&self) -> &'static [Option<crate::HookId>] {
+                &[Some(crate::HookId::ApplyEffectTick)]
+            }
+            fn apply_effect_tick(&self, _: &dyn crate::Host, event: &mut ApplyEffectTickEvent<'_>) {
+                self.calls.fetch_add(1, Ordering::SeqCst);
+                self.saw_present
+                    .store(event.has_effect(self.present), Ordering::SeqCst);
+                self.saw_absent
+                    .store(event.has_effect(self.absent), Ordering::SeqCst);
+            }
+        }
+
+        let present = EffectKey(1);
+        let absent = EffectKey(2);
+        let owner_calls = Arc::new(AtomicUsize::new(0));
+        let other_calls = Arc::new(AtomicUsize::new(0));
+        let saw_present = Arc::new(AtomicBool::new(false));
+        let saw_absent = Arc::new(AtomicBool::new(true));
+        let mods = Arc::from([
+            crate::ModEntry::new(
+                "owner_mod",
+                Box::new(Listener {
+                    calls: owner_calls.clone(),
+                    saw_present: saw_present.clone(),
+                    saw_absent: saw_absent.clone(),
+                    present,
+                    absent,
+                }),
+            ),
+            crate::ModEntry::new(
+                "other_mod",
+                Box::new(Listener {
+                    calls: other_calls.clone(),
+                    saw_present: Arc::new(AtomicBool::new(false)),
+                    saw_absent: Arc::new(AtomicBool::new(false)),
+                    present,
+                    absent,
+                }),
+            ),
+        ]);
+        let holder = crate::LivingRef::new(crate::EntityRef::new(crate::WorldEpoch::new(1), 42));
+        let mut changes = Vec::new();
+        let mut keep = true;
+        crate::content::registry_keys::set_effect_owner(present, "owner_mod");
+        let _active = crate::content::registry_keys::scope_active_tick_effects(&[present]);
+        crate::testing::with_dispatch(mods, || {
+            crate::dispatch_apply_effect_tick(
+                &World,
+                crate::__private::ApplyEffectTickCall {
+                    effect: present,
+                    dimension: "minecraft:overworld",
+                    entity: Some(42),
+                    amplifier: 0,
+                    holder,
+                    health: 20.0,
+                    max_health: 20.0,
+                    food: None,
+                    changes: &mut changes,
+                    keep: &mut keep,
+                },
+            );
+        });
+        assert_eq!(owner_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+        assert!(saw_present.load(Ordering::SeqCst));
+        assert!(!saw_absent.load(Ordering::SeqCst));
     }
 }
 
@@ -1625,6 +1810,23 @@ impl MoveCause {
         Self::ShulkerBox,
         Self::Shulker,
     ];
+}
+
+/// Which check refused a player's move, for the `player_move_check` hook (Paper's
+/// `PlayerFailMoveEvent.FailReason`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+#[derive(horizon_mod_api_macros::Wire)]
+pub enum MoveFail {
+    /// `moved too quickly!`: the move covers more ground than the packet limit allows
+    /// (`ServerGamePacketListenerImpl.handleMovePlayer`, 100 squared blocks a packet, 300 while
+    /// gliding).
+    TooQuickly,
+    /// `moved wrongly!`: the blocks stopped the move short of where the client claims to be.
+    Wrongly,
+    /// The move would put the player's box into a block it did not already touch
+    /// (`isEntityCollidingWithAnythingNew`): the client is sent back to where it was.
+    ClippedIntoBlock,
 }
 
 /// How a declared attribute's modifier lines read on item tooltips: NeoForge's
