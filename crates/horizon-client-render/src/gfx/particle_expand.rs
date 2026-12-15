@@ -241,6 +241,16 @@ impl ParticleExpand {
     /// counts a room nothing filled (stale vertices from an earlier frame).
     pub(super) fn ensure_records(&mut self, device: &wgpu::Device, count: usize) -> bool {
         let bytes = records_bytes(count);
+        // Past the device's limits `create_buffer` is a validation error, which the
+        // out-of-memory scope in `try_create` does not catch, and a kept oversized buffer
+        // would fail every later frame's binding. Refuse here instead: the batch writes
+        // the vertices on the CPU that frame, as `binds` already falls back past them.
+        let limits = device.limits();
+        if bytes > u64::from(limits.max_storage_buffer_binding_size)
+            || bytes > limits.max_buffer_size
+        {
+            return false;
+        }
         if self.records.as_ref().is_none_or(|b| b.size() < bytes) {
             // Out of memory, the buffer stays unset so a later dispatch retries.
             self.records = super::arena::try_create(
@@ -272,8 +282,9 @@ impl ParticleExpand {
         }
         let quad = std::mem::size_of::<ParticleQuad>() as u64;
         let head = (HEAD_WORDS * 4) as u64;
-        // The caller ensured this before leaving the room out of the upload; without the
-        // buffer the frame's particles go undrawn instead of losing the device.
+        // The caller ensured this before leaving the room out of the upload (and the batch
+        // writes the vertices itself where that failed), so this holds; without the buffer
+        // the frame's particles go undrawn instead of losing the device.
         if !self.ensure_records(device, quads.len()) {
             return;
         }
