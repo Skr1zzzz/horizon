@@ -246,9 +246,7 @@ impl ParticleExpand {
         // would fail every later frame's binding. Refuse here instead: the batch writes
         // the vertices on the CPU that frame, as `binds` already falls back past them.
         let limits = device.limits();
-        if bytes > u64::from(limits.max_storage_buffer_binding_size)
-            || bytes > limits.max_buffer_size
-        {
+        if bytes > limits.max_storage_buffer_binding_size || bytes > limits.max_buffer_size {
             return false;
         }
         if self.records.as_ref().is_none_or(|b| b.size() < bytes) {
