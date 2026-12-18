@@ -15,6 +15,8 @@ pub mod gui;
 mod special;
 #[cfg(test)]
 mod special_parts_tests;
+mod static_cache;
+pub use static_cache::StaticDisplayCache;
 #[cfg(test)]
 mod tint_tests;
 
@@ -30,7 +32,8 @@ use horizon_assets::{
     item_bake::{BakedItemModel, SpriteLookup, SpriteMask, bake_item_model, bake_sprite_layer},
     item_model::{
         ClientItem, Context, DisplayContext, FoilType, ItemEnv, ItemModelNode, ItemModels,
-        LayerContent, LevelState, OwnerState, PreparedParts, SpecialModel, StackView,
+        LayerContent, LevelState, OwnerState, PreparedParts, SpecialModel, SpecialPartKind,
+        StackView, StaticComponentMask,
     },
     model::Direction,
     palette::PalettedPermutations,
@@ -41,7 +44,7 @@ use serde_json::Value;
 use std::{
     collections::{BTreeMap, HashMap},
     sync::{
-        Arc, Mutex, RwLock, RwLockReadGuard, Weak,
+        Arc, Mutex, RwLock, Weak,
         atomic::{AtomicU64, Ordering},
     },
 };
@@ -62,6 +65,8 @@ pub struct ItemQuad {
     pub normal: Vec3,
     pub color: u32,
     pub foil: Foil,
+    /// The enclosing stack's CIT overlay must not cover an inner item's faces.
+    pub nested: bool,
     /// `MaterialInfo.lightEmission` (block light floor).
     pub light_emission: u8,
     /// The render type culls back faces (`entitySolid`): world drawing discards them.
@@ -164,6 +169,17 @@ impl ItemSink for Vec<ItemQuad> {
     }
 }
 
+/// Special models submit through their own sinks rather than `submit_quads`.
+struct NestedQuads<'a>(&'a mut dyn ItemSink);
+impl ItemSink for NestedQuads<'_> {
+    fn quad(&mut self, quad: ItemQuad) {
+        self.0.quad(ItemQuad {
+            nested: true,
+            ..quad
+        });
+    }
+}
+
 /// Data special renderers read from the game (registries, skins).
 pub trait SpecialHost {
     /// The banner atlas texture of a banner pattern (`entity/banner/<asset>`).
@@ -201,6 +217,8 @@ pub struct LayerRender {
     pub geometry: LayerGeometry,
     pub tints: Vec<i32>,
     pub foil: FoilType,
+    /// A stack part keeps its own foil even when CIT replaces the outer item's glint.
+    pub nested: bool,
     /// `applyTransform`: the display transform, then the local transform.
     pub matrix: Mat4,
     /// `particleMaterial` (atlas sprite name).
@@ -282,6 +300,7 @@ impl ItemRenderState {
     ) {
         for layer in &self.layers {
             let m = pose * layer.matrix;
+            let mut nested;
             match &layer.geometry {
                 LayerGeometry::Quads(baked) => {
                     submit_quads(renderer, baked, layer, self.display, m, sprites, sink);
@@ -294,7 +313,12 @@ impl ItemRenderState {
                     m,
                     sprites,
                     host,
-                    sink,
+                    if layer.nested {
+                        nested = NestedQuads(sink);
+                        &mut nested
+                    } else {
+                        sink
+                    },
                 ),
             }
         }
@@ -646,6 +670,7 @@ fn submit_quads(
             pos,
             uv,
             foil_uv: q.uv,
+            nested: layer.nested,
             gui_glint_uv: (atlas.is_some() || core_atlas.is_some())
                 .then(|| match last_glint {
                     Some((sprite, rect)) if sprite == q.material.sprite => rect,
@@ -842,84 +867,39 @@ pub struct CachedStaticItem {
     pub bounding_box: (Vec3, Vec3),
 }
 
-/// Borrowed reader for one [`DisplayContext`]'s static item cache: holds the `RwLock` read guard
-/// across a batch of items (dropped items, item frames), releasing and re-acquiring only on a
-/// cold cache miss. Falls back to the freshly built item without blocking when the cache lock is
-/// busy (for example, when another batch read guard for the same display is live on this thread).
-pub struct StaticDisplayCache<'a> {
-    renderer: &'a ItemRenderer,
-    display: DisplayContext,
-    guard: Option<RwLockReadGuard<'a, FxHashMap<String, Arc<CachedStaticItem>>>>,
-    fallback: Option<Arc<CachedStaticItem>>,
-}
-
-impl StaticDisplayCache<'_> {
-    /// Look up or populate `item` in this display context's static cache, returning a direct
-    /// reference into the held cache guard (zero per-item locks, zero `Arc` clones, zero heap
-    /// allocations on hit). Falls back to the built item without blocking when the cache lock is
-    /// busy (for example, when another batch read guard for this display is live on the current
-    /// thread). Returns `None` for air or any dynamic / foil / missing item.
-    pub fn get(&mut self, item: &str) -> Option<&CachedStaticItem> {
-        let lock = &self.renderer.static_cache[self.display.index()];
-        if self.guard.is_none() {
-            self.guard = lock.try_read().ok();
-        }
-        let present = self
-            .guard
-            .as_ref()
-            .is_some_and(|cache| cache.contains_key(item));
-        if present {
-            return self
-                .guard
-                .as_ref()
-                .and_then(|cache| cache.get(item))
-                .map(Arc::as_ref);
-        }
-        if !self.renderer.is_static_item(item) {
-            return None;
-        }
-        // Drop our read guard before baking or trying the write lock so there is never a
-        // read-to-write upgrade deadlock on this thread.
-        self.guard = None;
-        let built = self.renderer.build_static_item(item, self.display)?;
-        let fallback = match lock.try_write() {
-            Ok(mut cache) => Arc::clone(cache.entry(item.to_owned()).or_insert(built)),
-            Err(_) => built,
-        };
-        self.guard = lock.try_read().ok();
-        if self
-            .guard
-            .as_ref()
-            .is_some_and(|cache| cache.contains_key(item))
-        {
-            self.fallback = None;
-            return self
-                .guard
-                .as_ref()
-                .and_then(|cache| cache.get(item))
-                .map(Arc::as_ref);
-        }
-        Some(Arc::as_ref(self.fallback.insert(fallback)))
-    }
-}
-
 /// The baked item models and everything resolution needs.
 pub struct ItemRenderer {
     pub models: ItemModels,
     library: Arc<ModelLibrary>,
     sprites: FileSprites,
     baked: RwLock<FxHashMap<String, BakedEntry>>,
+    /// Bumped whenever [`Self::baked`] clears at capacity so [`Self::gui_drawn`] cannot hit on a
+    /// recycled `BakedItemModel` address.
+    baked_epoch: AtomicU64,
     special_extents: RwLock<FxHashMap<String, Arc<Vec<Vec3>>>>,
     /// Prototype item ids classified static at pack load (plain stacks resolve identically
     /// regardless of owner, level, seed, count, or `ItemEnv`).
     static_items: FxHashSet<String>,
+    /// Loaded client item definitions whose model tree is context-independent, mapped to the
+    /// exact [`StaticComponentMask`] of components they can read.
+    static_definitions: FxHashMap<String, StaticComponentMask>,
+    /// Prototype item ids whose default `minecraft:item_model` is context-independent, mapped to
+    /// its [`StaticComponentMask`].
+    static_component_items: FxHashMap<String, StaticComponentMask>,
     /// Cached static [`ItemRenderState`] and bounding box per `(DisplayContext, item_id)`.
     static_cache: [RwLock<FxHashMap<String, Arc<CachedStaticItem>>>; DisplayContext::COUNT],
+    /// Cached static [`ItemRenderState`] and bounding box for component-carrying stacks per
+    /// `(DisplayContext, StaticStackKey)`.
+    static_component_cache: [RwLock<FxHashMap<static_cache::StaticStackKey, Arc<CachedStaticItem>>>;
+        DisplayContext::COUNT],
+    /// Shared entry budget for `static_cache`, `static_component_cache`, `baked`, and `gui_drawn`,
+    /// derived from [`crate::hud::HudAtlas::ITEM_CACHE_CAPACITY`].
+    pub(crate) cache_capacity: usize,
     /// Monotonic generation bumped on every [`ItemRenderer`] load (resource pack reload).
     generation: u64,
     /// GUI items already drawn: the HUD vertices of a static item at a GUI position
     /// (`gui::draw`), which are the same every frame it stays there.
-    pub(crate) gui_drawn: Mutex<HashMap<gui::DrawnKey, Arc<[crate::hud::HudVertex]>>>,
+    pub(crate) gui_drawn: Mutex<gui::GuiDrawnCache>,
     /// Entity model layers of the special renderers, with the head of each skull type a native
     /// mod registered, under its kind.
     parts: HashMap<String, ModelPart>,
@@ -1117,6 +1097,10 @@ impl ItemRenderer {
             })
             .unwrap_or_default();
         let static_items: FxHashSet<String> = models.static_item_ids().into_iter().collect();
+        let static_definitions: FxHashMap<String, StaticComponentMask> =
+            models.static_definition_masks().into_iter().collect();
+        let static_component_items: FxHashMap<String, StaticComponentMask> =
+            models.static_component_item_masks().into_iter().collect();
         Ok(Self {
             glint_atlas: Mutex::default(),
             core_gui_atlas: Mutex::default(),
@@ -1131,9 +1115,14 @@ impl ItemRenderer {
                 translucent: RwLock::default(),
             },
             baked: RwLock::default(),
+            baked_epoch: AtomicU64::new(0),
             special_extents: RwLock::default(),
             static_items,
+            static_definitions,
+            static_component_items,
             static_cache: std::array::from_fn(|_| RwLock::default()),
+            static_component_cache: std::array::from_fn(|_| RwLock::default()),
+            cache_capacity: crate::hud::HudAtlas::ITEM_CACHE_CAPACITY,
             generation: NEXT_RENDERER_GENERATION.fetch_add(1, Ordering::Relaxed),
             gui_drawn: Mutex::default(),
             parts,
@@ -1141,6 +1130,18 @@ impl ItemRenderer {
             grass,
             cit,
         })
+    }
+    /// Shared entry budget for this renderer's caches, derived from
+    /// [`crate::hud::HudAtlas::ITEM_CACHE_CAPACITY`].
+    pub fn cache_capacity(&self) -> usize {
+        self.cache_capacity
+    }
+    pub fn baked_epoch(&self) -> u64 {
+        self.baked_epoch.load(Ordering::Relaxed)
+    }
+    #[cfg(test)]
+    pub(crate) fn set_cache_capacity(&mut self, capacity: usize) {
+        self.cache_capacity = capacity.max(1);
     }
     /// Monotonic pack-load generation id, bumped whenever resource packs reload.
     pub fn generation(&self) -> u64 {
@@ -1157,12 +1158,7 @@ impl ItemRenderer {
         if self.cit.is_some() {
             return None;
         }
-        Some(StaticDisplayCache {
-            renderer: self,
-            display,
-            guard: self.static_cache[display.index()].try_read().ok(),
-            fallback: None,
-        })
+        Some(StaticDisplayCache::new(self, display))
     }
     /// Look up or populate the cached [`CachedStaticItem`] for a plain `item` id and `display`.
     /// When the cache lock is busy (for example, when a [`StaticDisplayCache`] read guard for this
@@ -1185,6 +1181,9 @@ impl ItemRenderer {
         }
         let built = self.build_static_item(item, display)?;
         if let Ok(mut cache) = lock.try_write() {
+            if !cache.contains_key(item) && cache.len() >= self.cache_capacity {
+                cache.clear();
+            }
             return Some(Arc::clone(cache.entry(item.to_owned()).or_insert(built)));
         }
         if let Ok(cache) = lock.try_read()
@@ -1193,19 +1192,6 @@ impl ItemRenderer {
             return Some(Arc::clone(hit));
         }
         Some(built)
-    }
-    /// Fast path of [`Self::resolve_static`] for a live [`crate::items::ItemStack`]: returns
-    /// `None` whenever the stack is empty, damaged, carries any component patch (`data()`), or
-    /// CIT rules are active.
-    pub fn resolve_static_stack(
-        &self,
-        stack: &crate::items::ItemStack,
-        display: DisplayContext,
-    ) -> Option<Arc<CachedStaticItem>> {
-        if self.cit.is_some() || stack.count == 0 || stack.damage != 0 || stack.data().is_some() {
-            return None;
-        }
-        self.resolve_static(&stack.item, display)
     }
     fn build_static_item(
         &self,
@@ -1225,6 +1211,7 @@ impl ItemRenderer {
             layers.push(LayerRender {
                 geometry: LayerGeometry::Quads(entry.model),
                 tints: layer.tints,
+                nested: false,
                 foil: FoilType::None,
                 matrix,
                 uses_block_light,
@@ -1304,6 +1291,20 @@ impl ItemRenderer {
             renderer.bake_entry(&name);
         }
     }
+    /// [`Self::bake_ahead`] on an "Item models" worker, when the pack has models of its own. The
+    /// worker holds the renderer weakly, so an unloaded pack stops it. A mod's code-made model
+    /// (a wasm model loader) runs its guest there, so the worker gets the guest stack.
+    pub fn start_bake_ahead(self: &Arc<Self>) -> Option<std::thread::JoinHandle<()>> {
+        let names = self.pack_model_names();
+        if names.is_empty() {
+            return None;
+        }
+        let ahead = Arc::downgrade(self);
+        horizon_guest_stack::spawn("Item models".into(), move || {
+            Self::bake_ahead(&ahead, names)
+        })
+        .ok()
+    }
     /// `ModelBakery` item baking, cached per model.
     pub fn bake(&self, model: &str) -> Arc<BakedItemModel> {
         self.bake_entry(model).model
@@ -1345,6 +1346,13 @@ impl ItemRenderer {
             model,
         };
         if let Ok(mut cache) = self.baked.write() {
+            if !cache.contains_key(key) && cache.len() >= self.cache_capacity {
+                cache.clear();
+                self.baked_epoch.fetch_add(1, Ordering::Relaxed);
+                if let Ok(mut drawn) = self.gui_drawn.try_lock() {
+                    drawn.clear();
+                }
+            }
             return cache.entry(key.to_owned()).or_insert(entry).clone();
         }
         entry
@@ -1363,28 +1371,35 @@ impl ItemRenderer {
         out
     }
     /// A special model renderer's answer `parts` for a model node of `base`, prepared to draw:
-    /// `base` and each part's model baked, once, when the answer is accepted, so a draw looks
-    /// nothing up by name. A part naming a model the packs don't have refuses them all, and the
-    /// layer draws the missing model.
+    /// `base` and each model part baked once when the answer is accepted, so a draw looks
+    /// nothing up by name; nested stack parts are kept for draw-time resolution so their own
+    /// resource pack models, tints, foil and animations stay live. A model part naming a model
+    /// the packs don't have refuses them all, and the layer draws the missing model.
     pub fn prepare_parts(
         &self,
         base: &str,
         parts: &[horizon_assets::item_model::SpecialPart],
     ) -> PreparedParts {
-        let part = |model: &str, tints, pose, item_transform| {
+        let model_part = |model: &str, tints, pose, item_transform| {
             let entry = self.bake_entry(model);
             PreparedPart {
-                extents: entry.extents,
-                geometry: entry.model,
-                tints,
+                content: PreparedPartContent::Model {
+                    geometry: entry.model,
+                    extents: entry.extents,
+                    tints,
+                },
                 pose,
                 item_transform,
             }
         };
-        let parts = match parts.iter().find(|p| !self.library.resolves(&p.model)) {
+        let unknown = parts.iter().find_map(|p| match &p.kind {
+            SpecialPartKind::Model(model) if !self.library.resolves(model) => Some(model.as_str()),
+            _ => None,
+        });
+        let parts = match unknown {
             Some(unknown) => {
-                warn_unknown_part_once(&unknown.model);
-                vec![part(
+                warn_unknown_part_once(unknown);
+                vec![model_part(
                     MISSING_MODEL,
                     Vec::new(),
                     horizon_assets::math::Mat4::IDENTITY,
@@ -1393,50 +1408,150 @@ impl ItemRenderer {
             }
             None => parts
                 .iter()
-                .map(|p| part(&p.model, p.tints.clone(), p.pose, p.item_transform.clone()))
+                .map(|p| match &p.kind {
+                    SpecialPartKind::Model(model) => {
+                        model_part(model, p.tints.clone(), p.pose, p.item_transform.clone())
+                    }
+                    SpecialPartKind::Stack { stack, display } => PreparedPart {
+                        content: PreparedPartContent::Stack {
+                            stack: stack.clone(),
+                            display: *display,
+                        },
+                        pose: p.pose,
+                        item_transform: p.item_transform.clone(),
+                    },
+                })
                 .collect(),
         };
         let base = self.bake(base);
         PreparedParts(Arc::new(PreparedSpecial { base, parts }))
     }
-    /// The layers of a prepared answer (`LayerContent::Parts`), one for each part: the part's own
-    /// model's quads, posed under the layer's transform, with the part's own item display
-    /// transform when set or the base model's display transform otherwise, and the base model's
-    /// particle and GUI light.
+    /// The layers of a prepared answer (`LayerContent::Parts`), one for each model part and the
+    /// resolved layers of each nested stack part. Returns `false` if a nested stack part was
+    /// refused (cycle, budget exceeded, or nested refusal); at root depth this replaces the
+    /// answer with the missing model.
+    #[allow(clippy::too_many_arguments)]
     fn push_parts(
         &self,
         layers: &mut Vec<LayerRender>,
-        display: DisplayContext,
+        current_stack: &StackView,
+        ctx: &Context<'_>,
+        env: &dyn ItemEnv,
         (foil, transform): (FoilType, horizon_assets::math::Mat4),
         prepared: &PreparedParts,
-    ) {
+    ) -> bool {
         let Some(prepared) = prepared.0.downcast_ref::<PreparedSpecial>() else {
             // Only `prepare_parts` makes them.
-            return;
+            return true;
         };
         let base = &prepared.base;
+        let layers_start = layers.len();
+        let has_stack = prepared
+            .parts
+            .iter()
+            .any(|p| matches!(p.content, PreparedPartContent::Stack { .. }));
+        let _self_active = (has_stack && NESTED_STACKS.with(|s| s.active.borrow().is_empty()))
+            .then(|| ActiveStackGuard::push(current_stack.clone(), ctx.display));
+        let mut refused = false;
         for part in &prepared.parts {
             // Under `applyTransform`'s half-block offset, so a part's pose is about the model's
-            // corner, as its elements are.
+            // corner, as its elements are (and for a nested stack, places the inner item's centre).
             let local = transform.mul(&part.pose);
             let matrix = match part.item_transform.as_ref() {
                 Some(item_transform) => horizon_assets::item_bake::item_transform_matrix(
                     Some(item_transform),
-                    display.left_hand(),
+                    ctx.display.left_hand(),
                 )
                 .mul(&local),
-                None => base.layer_matrix(display, &local),
+                None => base.layer_matrix(ctx.display, &local),
             };
-            layers.push(LayerRender {
-                geometry: LayerGeometry::Quads(part.geometry.clone()),
-                tints: part.tints.clone(),
-                foil,
-                matrix: glam_matrix(&matrix),
-                uses_block_light: base.uses_block_light,
-                particle: sprite_name(&base.particle.sprite).to_owned(),
-                extents: part.extents.clone(),
-            });
+            match &part.content {
+                PreparedPartContent::Model {
+                    geometry,
+                    extents,
+                    tints,
+                } => {
+                    layers.push(LayerRender {
+                        geometry: LayerGeometry::Quads(geometry.clone()),
+                        tints: tints.clone(),
+                        nested: false,
+                        foil,
+                        matrix: glam_matrix(&matrix),
+                        uses_block_light: base.uses_block_light,
+                        particle: sprite_name(&base.particle.sprite).to_owned(),
+                        extents: extents.clone(),
+                    });
+                }
+                PreparedPartContent::Stack {
+                    stack: inner_stack,
+                    display: inner_display,
+                } => {
+                    let is_cycle = NESTED_STACKS.with(|s| {
+                        s.active.borrow().iter().any(|(stack, display)| {
+                            display == inner_display && stack == inner_stack
+                        })
+                    });
+                    if is_cycle {
+                        warn_nested_stack_once(&current_stack.item, "cyclic nested item stack");
+                        refused = true;
+                        break;
+                    }
+                    let over_budget =
+                        NESTED_STACKS.with(|s| s.expanded.get() >= mod_api::MAX_NESTED_STACK_PARTS);
+                    if over_budget {
+                        warn_nested_stack_once(
+                            &current_stack.item,
+                            "too many nested item stack parts",
+                        );
+                        refused = true;
+                        break;
+                    }
+                    NESTED_STACKS.with(|s| s.expanded.set(s.expanded.get() + 1));
+                    let _inner_active = ActiveStackGuard::push(inner_stack.clone(), *inner_display);
+                    let (inner_state, ok) = self.resolve_inner(
+                        inner_stack,
+                        *inner_display,
+                        ctx.owner,
+                        ctx.level,
+                        ctx.seed,
+                        env,
+                        None,
+                        Vec::new(),
+                    );
+                    drop(_inner_active);
+                    if !ok {
+                        refused = true;
+                        break;
+                    }
+                    let outer_glam = glam_matrix(&matrix);
+                    for mut inner_layer in inner_state.layers {
+                        inner_layer.matrix = outer_glam * inner_layer.matrix;
+                        inner_layer.uses_block_light = base.uses_block_light;
+                        inner_layer.nested = true;
+                        sprite_name(&base.particle.sprite).clone_into(&mut inner_layer.particle);
+                        layers.push(inner_layer);
+                    }
+                }
+            }
         }
+        if refused {
+            layers.truncate(layers_start);
+            if NESTED_STACKS.with(|s| s.depth.get()) == 1 {
+                let entry = self.bake_entry(MISSING_MODEL);
+                layers.push(LayerRender {
+                    geometry: LayerGeometry::Quads(entry.model),
+                    tints: Vec::new(),
+                    nested: false,
+                    foil,
+                    matrix: glam_matrix(&base.layer_matrix(ctx.display, &transform)),
+                    uses_block_light: base.uses_block_light,
+                    particle: sprite_name(&base.particle.sprite).to_owned(),
+                    extents: entry.extents,
+                });
+            }
+            return false;
+        }
+        true
     }
     /// `ItemModelResolver.updateForTopItem`.
     pub fn resolve(
@@ -1477,8 +1592,24 @@ impl ItemRenderer {
         seed: i32,
         env: &dyn ItemEnv,
         rule: Option<usize>,
-        mut layers: Vec<LayerRender>,
+        layers: Vec<LayerRender>,
     ) -> ItemRenderState {
+        self.resolve_inner(stack, display, owner, level, seed, env, rule, layers)
+            .0
+    }
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_inner(
+        &self,
+        stack: &StackView,
+        display: DisplayContext,
+        owner: Option<&OwnerState>,
+        level: Option<&LevelState>,
+        seed: i32,
+        env: &dyn ItemEnv,
+        rule: Option<usize>,
+        mut layers: Vec<LayerRender>,
+    ) -> (ItemRenderState, bool) {
+        let _depth = ResolveDepthGuard::enter();
         layers.clear();
         let ctx = Context {
             display,
@@ -1488,6 +1619,7 @@ impl ItemRenderer {
         };
         let resolved = self.models.resolve(stack, &ctx, env);
         let mut animated = false;
+        let mut ok = true;
         layers.reserve(resolved.layers.len());
         for layer in resolved.layers {
             let (geometry, baked, extents) = match layer.content {
@@ -1516,7 +1648,11 @@ impl ItemRenderer {
                         entry.extents,
                     )
                 }
-                LayerContent::Missing => {
+                LayerContent::Refused if NESTED_STACKS.with(|s| s.depth.get()) > 1 => {
+                    ok = false;
+                    break;
+                }
+                LayerContent::Missing | LayerContent::Refused => {
                     let entry = self.bake_entry(MISSING_MODEL);
                     (
                         LayerGeometry::Quads(entry.model.clone()),
@@ -1540,12 +1676,19 @@ impl ItemRenderer {
                 LayerContent::Parts(prepared) => {
                     // What a mod drew may change with every draw, so no GUI item is kept.
                     animated = true;
-                    self.push_parts(
+                    if !self.push_parts(
                         &mut layers,
-                        display,
+                        stack,
+                        &ctx,
+                        env,
                         (layer.foil, layer.transform),
                         &prepared,
-                    );
+                    ) {
+                        ok = false;
+                        if NESTED_STACKS.with(|s| s.depth.get()) > 1 {
+                            break;
+                        }
+                    }
                     continue;
                 }
             };
@@ -1555,6 +1698,7 @@ impl ItemRenderer {
             layers.push(LayerRender {
                 geometry,
                 tints: layer.tints,
+                nested: false,
                 foil: layer.foil,
                 matrix: glam_matrix(&baked.layer_matrix(display, &layer.transform)),
                 uses_block_light: baked.uses_block_light,
@@ -1562,15 +1706,18 @@ impl ItemRenderer {
                 extents,
             });
         }
-        ItemRenderState {
-            display,
-            layers,
-            oversized_in_gui: resolved.oversized_in_gui,
-            animated,
-            cit_glint: None,
-            hdr_tier: 0,
-            hdr_light: 0,
-        }
+        (
+            ItemRenderState {
+                display,
+                layers,
+                oversized_in_gui: resolved.oversized_in_gui,
+                animated,
+                cit_glint: None,
+                hdr_tier: 0,
+                hdr_light: 0,
+            },
+            ok,
+        )
     }
     /// `GrassColor.get` over the loaded colormap.
     pub fn grass_color(&self, temperature: f64, downfall: f64) -> i32 {
@@ -1626,12 +1773,83 @@ struct PreparedSpecial {
     base: Arc<BakedItemModel>,
     parts: Vec<PreparedPart>,
 }
+enum PreparedPartContent {
+    Model {
+        geometry: Arc<BakedItemModel>,
+        extents: Arc<Vec<Vec3>>,
+        tints: Vec<i32>,
+    },
+    Stack {
+        stack: StackView,
+        display: DisplayContext,
+    },
+}
 struct PreparedPart {
-    geometry: Arc<BakedItemModel>,
-    extents: Arc<Vec<Vec3>>,
-    tints: Vec<i32>,
+    content: PreparedPartContent,
     pose: horizon_assets::math::Mat4,
     item_transform: Option<horizon_assets::model::ItemTransform>,
+}
+/// Per-thread nesting state for [`PreparedPartContent::Stack`] expansion during one top-level
+/// [`ItemRenderer::resolve_with_rule_into`] call.
+struct NestedStackState {
+    depth: std::cell::Cell<usize>,
+    expanded: std::cell::Cell<usize>,
+    active: std::cell::RefCell<Vec<(StackView, DisplayContext)>>,
+}
+thread_local! {
+    static NESTED_STACKS: NestedStackState = const {
+        NestedStackState {
+            depth: std::cell::Cell::new(0),
+            expanded: std::cell::Cell::new(0),
+            active: std::cell::RefCell::new(Vec::new()),
+        }
+    };
+}
+struct ResolveDepthGuard;
+impl ResolveDepthGuard {
+    fn enter() -> Self {
+        NESTED_STACKS.with(|s| s.depth.set(s.depth.get() + 1));
+        Self
+    }
+}
+impl Drop for ResolveDepthGuard {
+    fn drop(&mut self) {
+        NESTED_STACKS.with(|s| {
+            let next = s.depth.get().saturating_sub(1);
+            s.depth.set(next);
+            if next == 0 && s.expanded.get() > 0 {
+                s.expanded.set(0);
+            }
+        });
+    }
+}
+struct ActiveStackGuard;
+impl ActiveStackGuard {
+    fn push(stack: StackView, display: DisplayContext) -> Self {
+        NESTED_STACKS.with(|s| s.active.borrow_mut().push((stack, display)));
+        Self
+    }
+}
+impl Drop for ActiveStackGuard {
+    fn drop(&mut self) {
+        NESTED_STACKS.with(|s| {
+            s.active.borrow_mut().pop();
+        });
+    }
+}
+/// Says once per item id and reason that a nested stack part was refused.
+fn warn_nested_stack_once(item: &str, reason: &'static str) {
+    static SEEN: Mutex<std::collections::BTreeSet<(String, &'static str)>> =
+        Mutex::new(std::collections::BTreeSet::new());
+    if SEEN
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .insert((item.to_owned(), reason))
+    {
+        log::warn!(
+            "Horizon: a special model renderer for {item} was refused ({reason}); the item draws the missing model"
+        );
+    }
 }
 /// Says once per model id that a mod's special model renderer drew a model the packs don't have.
 fn warn_unknown_part_once(model: &str) {
@@ -1906,7 +2124,7 @@ mod tests {
 
     /// A pack's own item models, nested in conditions too, are baked with their corners before
     /// anything draws them, as vanilla bakes every model when it loads the pack; the `minecraft`
-    /// namespace's aren't.
+    /// namespace's aren't. The baking worker runs on the guest stack.
     #[test]
     fn a_packs_own_item_models_are_baked_ahead() {
         let root = std::env::temp_dir().join(format!("horizon-bake-ahead-{}", std::process::id()));
@@ -1954,7 +2172,8 @@ mod tests {
         let data = crate::test_resources::item_data(&root, DataLoadOrigin::ClientPreload).unwrap();
         let renderer =
             Arc::new(ItemRenderer::load(&ResourceRoot::directory(root.clone()), &data).unwrap());
-        ItemRenderer::bake_ahead(&Arc::downgrade(&renderer), renderer.pack_model_names());
+        // The worker debug-asserts it starts on the guest stack: a mod's model may run its guest.
+        renderer.start_bake_ahead().unwrap().join().unwrap();
         let baked = renderer.baked.read().unwrap();
         assert_eq!(baked["track:item/rail"].model.quads.len(), 1);
         assert_eq!(baked["track:item/signal_on"].model.quads.len(), 2);
@@ -2306,6 +2525,7 @@ mod tests {
         let state = ItemRenderState {
             display: DisplayContext::Ground,
             layers: vec![LayerRender {
+                nested: false,
                 geometry: LayerGeometry::Special {
                     model: SpecialModel {
                         kind: horizon_assets::item_model::SpecialKind::Trident,
@@ -2647,6 +2867,7 @@ mod tests {
             normal: Vec3::Z,
             color: 0x00FF_FFFF,
             foil: Foil::None,
+            nested: false,
             light_emission: 0,
             cull_back: false,
             translucent,
@@ -2864,7 +3085,7 @@ mod tests {
         )
     }
 
-    fn build_static_cache_pack(
+    pub(super) fn build_static_cache_pack(
         root: &std::path::Path,
         widget_model: &str,
         morph_dynamic: bool,
@@ -2883,6 +3104,13 @@ mod tests {
             "test:bow": {"minecraft:item_model": "test:bow"},
             "test:trimmed": {"minecraft:item_model": "test:trimmed"},
             "test:dyed": {"minecraft:item_model": "test:dyed"},
+            "test:cmd": {"minecraft:item_model": "test:cmd"},
+            "test:breakable": {
+                "minecraft:item_model": "test:breakable",
+                "minecraft:max_damage": 10,
+                "minecraft:damage": 0
+            },
+            "test:named_select": {"minecraft:item_model": "test:named_select"},
             "test:potion": {"minecraft:item_model": "test:potion"},
             "test:bundle": {"minecraft:item_model": "test:bundle"},
             "test:grass": {"minecraft:item_model": "test:grass"},
@@ -2959,6 +3187,21 @@ mod tests {
         );
         write_test_file(
             root,
+            "assets/test/items/cmd.json",
+            r#"{"model":{"type":"minecraft:condition","property":"minecraft:custom_model_data","index":0,"on_true":{"type":"minecraft:model","model":"test:item/b","tints":[{"type":"minecraft:custom_model_data","index":0,"default":-1}]},"on_false":{"type":"minecraft:model","model":"test:item/a"}}}"#,
+        );
+        write_test_file(
+            root,
+            "assets/test/items/breakable.json",
+            r#"{"model":{"type":"minecraft:condition","property":"minecraft:broken","on_true":{"type":"minecraft:model","model":"test:item/b"},"on_false":{"type":"minecraft:model","model":"test:item/a"}}}"#,
+        );
+        write_test_file(
+            root,
+            "assets/test/items/named_select.json",
+            r#"{"model":{"type":"minecraft:select","property":"minecraft:component","component":"minecraft:custom_name","cases":[{"when":"Special","model":{"type":"minecraft:model","model":"test:item/b"}}],"fallback":{"type":"minecraft:model","model":"test:item/a"}}}"#,
+        );
+        write_test_file(
+            root,
             "assets/test/items/potion.json",
             r#"{"model":{"type":"minecraft:model","model":"test:item/b","tints":[{"type":"minecraft:potion","default":-13083194}]}}"#,
         );
@@ -2987,7 +3230,7 @@ mod tests {
         .unwrap()
     }
 
-    fn assert_states_bit_equal(a: &ItemRenderState, b: &ItemRenderState, label: &str) {
+    pub(super) fn assert_states_bit_equal(a: &ItemRenderState, b: &ItemRenderState, label: &str) {
         assert_eq!(a.display, b.display, "{label}: display");
         assert_eq!(
             a.oversized_in_gui, b.oversized_in_gui,
@@ -3053,18 +3296,16 @@ mod tests {
             }
         }
 
-        // Dynamic item definitions must never hit the static cache.
+        // Truly dynamic or env-dependent item definitions must never hit the static cache.
         for dynamic in [
             "minecraft:air",
-            "test:foil_apple",
             "test:compass",
             "test:clock",
             "test:bow",
-            "test:trimmed",
-            "test:dyed",
             "test:potion",
             "test:bundle",
             "test:grass",
+            "test:named_select",
             "test:nonexistent",
         ] {
             assert!(!r.is_static_item(dynamic), "{dynamic} must not be static");
@@ -3077,58 +3318,27 @@ mod tests {
             assert!(reader.get(dynamic).is_none());
         }
 
-        // Component patches, damage, or zero count on an otherwise static item must bypass cache.
+        // Plain-item `is_static_item` / `StaticDisplayCache::get` still exclude items with
+        // prototype foil or component-driven models (those go through `resolve_static_stack`).
+        for component_driven in [
+            "test:foil_apple",
+            "test:trimmed",
+            "test:dyed",
+            "test:cmd",
+            "test:breakable",
+        ] {
+            assert!(
+                !r.is_static_item(component_driven),
+                "{component_driven} is not a plain-static item"
+            );
+            let mut reader = r.static_cache_for(DisplayContext::Ground).unwrap();
+            assert!(reader.get(component_driven).is_none());
+        }
+
+        // Zero-count stacks must always bypass cache.
         let empty = crate::items::ItemStack::new("test:widget", 0);
         assert!(
             r.resolve_static_stack(&empty, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut damaged = crate::items::ItemStack::new("test:widget", 1);
-        damaged.damage = 5;
-        assert!(
-            r.resolve_static_stack(&damaged, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut enchanted = crate::items::ItemStack::new("test:widget", 1);
-        enchanted
-            .data_mut()
-            .enchantments
-            .push((Arc::from("minecraft:sharpness"), 1));
-        assert!(
-            r.resolve_static_stack(&enchanted, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut custom_model_data = crate::items::ItemStack::new("test:widget", 1);
-        custom_model_data.data_mut().other.push((
-            "minecraft:custom_model_data".into(),
-            Tag::Compound(horizon_core::nbt::Compound::new()),
-        ));
-        assert!(
-            r.resolve_static_stack(&custom_model_data, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut named = crate::items::ItemStack::new("test:widget", 1);
-        named.data_mut().custom_name = Some(Tag::String("Renamed".into()));
-        assert!(
-            r.resolve_static_stack(&named, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut dyed = crate::items::ItemStack::new("test:widget", 1);
-        dyed.data_mut().dyed_color = Some(0x112233);
-        assert!(
-            r.resolve_static_stack(&dyed, DisplayContext::Ground)
-                .is_none()
-        );
-
-        let mut trimmed = crate::items::ItemStack::new("test:widget", 1);
-        trimmed.data_mut().trim = Some(("minecraft:gold".into(), "minecraft:coast".into()));
-        assert!(
-            r.resolve_static_stack(&trimmed, DisplayContext::Ground)
                 .is_none()
         );
 
@@ -3157,7 +3367,6 @@ mod tests {
         scratch = reused.layers;
         assert!(scratch.capacity() >= cap_before);
     }
-
     #[test]
     fn static_cache_invalidates_on_resource_pack_reload_and_cit() {
         use horizon_assets::item_model::NoEnv;
@@ -3674,6 +3883,7 @@ mod tests {
         let layer = LayerRender {
             geometry: LayerGeometry::Quads(baked),
             tints: Vec::new(),
+            nested: false,
             foil: FoilType::None,
             matrix: Mat4::IDENTITY,
             particle: String::from("test:item/a"),

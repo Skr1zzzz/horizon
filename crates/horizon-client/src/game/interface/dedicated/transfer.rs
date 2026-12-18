@@ -16,10 +16,13 @@ use serde_json::{Value, json};
 use std::time::Instant;
 
 impl Game<'_> {
-    /// A proxy's `player-*` request; the reply is one JSON line, `{"ok": true, ...}` or
-    /// `{"error": "..."}`. Each request writes one line to the log with what became of it
+    /// A player control request returns one JSON line, `{"ok": true, ...}` or
+    /// `{"error": "..."}`. Each proxy transfer writes one line to the log with what became of it
     /// (`arrivals::request_log`): a hand-over that failed leaves a trace.
     pub(super) fn player_request(&mut self, verb: &str, args: &str) -> Value {
+        if verb == "view-center" {
+            return self.control_view_center(args);
+        }
         // The name is read before the request runs: a release or a drop takes the player away.
         let name = args
             .split_whitespace()
@@ -38,6 +41,42 @@ impl Game<'_> {
         let (level, line) = arrivals::request_log(verb, name.as_deref(), args, &reply);
         super::log(level, &line);
         reply
+    }
+
+    /// Controls targeting a player a region holds are sent to that region as a task it runs at
+    /// its next tick, between two of its ticks as here, and answered from there. False when this game answers.
+    pub(super) fn forward_player_request(
+        &mut self,
+        verb: &str,
+        args: &str,
+        reply: &std::sync::mpsc::Sender<String>,
+    ) -> bool {
+        if !matches!(verb, "player-export" | "player-release" | "view-center") {
+            return false;
+        }
+        let Some(uuid) = args
+            .split_whitespace()
+            .next()
+            .and_then(arrivals::parse_uuid)
+        else {
+            return false;
+        };
+        if !self.away_player(uuid) {
+            return false;
+        }
+        let (verb, args) = (verb.to_owned(), args.to_owned());
+        let (reply, gone) = (reply.clone(), reply.clone());
+        self.regions.tasks.entity(
+            uuid,
+            move |owner| {
+                let answer = owner.player_request(&verb, &args);
+                let _ = reply.send(answer.to_string());
+            },
+            Some(Box::new(move |_| {
+                let _ = gone.send(json!({ "error": "the player is not here" }).to_string());
+            })),
+        );
+        true
     }
 
     /// Once a stop has begun (`/stop` from the console, a player or the control endpoint, or a stop

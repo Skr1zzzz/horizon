@@ -9,7 +9,7 @@ fn armor_slot_accepts(
     stack: &ItemStack,
     slot: usize,
 ) -> bool {
-    let wanted = ["head", "chest", "legs", "feet"][slot - 500];
+    let wanted = ["head", "chest", "legs", "feet"][slot - 560];
     horizon_client::item_sync::equippable_slot(stack, items).as_deref() == Some(wanted)
 }
 
@@ -38,6 +38,14 @@ impl Game<'_> {
         button: i32,
         input: horizon_client::menu::Input,
     ) -> bool {
+        // CreativeModeInventoryScreen.slotClicked checks before touching a
+        // display slot, hotbar stack or the Survival Inventory tab.
+        if self.screen == Screen::Creative
+            && input == horizon_client::menu::Input::Throw
+            && self.local_throw_limit() == Some(0)
+        {
+            return true;
+        }
         if let Some(slot) = slot
             && slot >= Creative::DISPLAY
             && self.creative_tab_open()
@@ -104,10 +112,11 @@ impl Game<'_> {
             search.move_cursor_to_end(false);
             search.highlight = 0;
         }
-        let first = self.creative_screen.first_row(&self.pack.names);
         let shown = self
             .creative_screen
-            .shown(&self.pack.names, first * 9 + slot - Creative::DISPLAY);
+            .display_window(&self.pack.names)
+            .stack(slot)
+            .cloned();
         let catalog = world_items!(self);
         // `ItemStack.getMaxStackSize`: the stack's own component before the item's,
         // so a stack that says 16 is taken 16 at a time.
@@ -179,6 +188,15 @@ impl Game<'_> {
             // On a server the clicks are the server's: predicted and sent.
             return self.remote_menu_ops(ops);
         }
+        // The owner's shift-click in a mod block entity's menu asks the mods first, as a
+        // guest's does (`lan_mod_quick_move`).
+        if let [(Some(slot), button @ 0..=1, Input::QuickMove)] = ops
+            && self.owner_mod_quick_move(*slot, *button)
+        {
+            // The mod moved the stack: the selected tool may be gone, as after any menu click.
+            self.apply_equipment();
+            return true;
+        }
         if let [(Some(slot), button, input)] = ops {
             self.crafter_slot_clicked(*slot, *button, *input);
         }
@@ -201,11 +219,28 @@ impl Game<'_> {
                 };
                 clicks.push((menu_slot, button, input));
             }
+            let mut detail_keys = Vec::new();
             for (menu_slot, button, input) in clicks {
-                if menu.click(env, menu_slot, button, input).is_err() {
-                    // Vanilla's server throws: nothing of this click is kept.
-                    return Some(false);
+                // `AbstractContainerMenu.clicked`: the "Container click"
+                // crash details are set before the click runs, because a
+                // throw becomes a `ReportedException` naming them.
+                let details = menu.crash_details(menu_slot, button, input);
+                for (key, value) in &details {
+                    horizon_client::crash::set_detail(key, value.clone());
+                    if !detail_keys.contains(key) {
+                        detail_keys.push(*key);
+                    }
                 }
+                if let Err(exception) = menu.click(env, menu_slot, button, input) {
+                    // The `ReportedException` equivalent: the crash hook
+                    // writes the report with the details above. The panic
+                    // unwinds `menu_session` before anything is copied
+                    // back, so nothing of this click is kept.
+                    panic!("{exception}");
+                }
+            }
+            for key in detail_keys {
+                horizon_client::crash::clear_detail(key);
             }
             Some(true)
         });
@@ -226,19 +261,18 @@ impl Game<'_> {
 
     /// The same slot model used for prediction, without running the click or
     /// recomputing recipes. Populate the rule context only if a part reads it.
-    pub(super) fn inventory_menu_slot_holds(
+    fn inventory_menu_slot_model(
         &self,
         name: &str,
         slot: usize,
-        stack: &ItemStack,
-    ) -> Option<u32> {
-        use horizon_client::menu::{Env, SlotRules};
+    ) -> Option<(horizon_client::menu::Kind, horizon_client::menu::Menu)> {
+        use horizon_client::menu::{Kind, PLAYER_INVENTORY_MENU, SlotRules};
         let kind = self.screen_menu_kind()?;
         let mut menu = self.screen_menu_model(kind);
         (slot < menu.slot_count()).then_some(())?;
         // A mod screen's hidden slots (`native_screen_slots`) are not in the
         // menu the server keeps either: nothing can go there.
-        if let horizon_client::menu::Kind::Mod(_) = kind
+        if let Kind::Mod(_) = kind
             && let Some(internal) = i32::try_from(slot)
                 .ok()
                 .and_then(|s| Self::inventory_screen_slot(name, s))
@@ -246,25 +280,39 @@ impl Game<'_> {
         {
             menu.hide_slot(slot);
         }
-        if kind == horizon_client::menu::Kind::CrafterBlock
+        if kind == Kind::CrafterBlock
             && let Some(BlockEntity::Crafter(c)) = self.container_kind()
         {
             for (i, off) in c.disabled.iter().enumerate() {
                 menu.data[i] = i32::from(*off);
             }
         }
-        if menu.registry_id().is_some_and(|id| self.listens(id)) {
+        let rules_id = menu
+            .registry_id()
+            .or((kind == Kind::Inventory).then_some(PLAYER_INVENTORY_MENU));
+        if rules_id.is_some_and(|id| self.listens(id)) {
             for (i, internal) in (0..)
                 .map_while(|s| Self::inventory_screen_slot(name, s))
                 .take(menu.slot_count())
                 .enumerate()
             {
                 // The rule context contains the menu's own containers, not the player's.
-                if internal >= 100 && !(500..=504).contains(&internal) {
+                if internal >= 100 && !(560..=564).contains(&internal) {
                     menu.load_slot(i, self.slot_view(internal));
                 }
             }
         }
+        Some((kind, menu))
+    }
+
+    pub(super) fn inventory_menu_slot_holds(
+        &self,
+        name: &str,
+        slot: usize,
+        stack: &ItemStack,
+    ) -> Option<u32> {
+        use horizon_client::menu::Env;
+        let (_, menu) = self.inventory_menu_slot_model(name, slot)?;
         let can_equip = self.menu_can_equip();
         let env = Env {
             enchantments: self.item_enchantments(),
@@ -272,6 +320,56 @@ impl Game<'_> {
             ..self.menu_env()
         };
         Some(menu.slot_holds(&env, slot, stack))
+    }
+
+    /// Client-side prediction of `Slot.mayPickup` from the open container screen's
+    /// menu model, using the client's own creative, level, station, and slot state.
+    pub(super) fn inventory_menu_slot_gives(&self, name: &str, slot: usize) -> Option<bool> {
+        use horizon_client::menu::{Env, Kind};
+        let (kind, mut menu) = self.inventory_menu_slot_model(name, slot)?;
+        menu.creative = self.creative;
+        menu.levels = self.experience.level;
+        if kind == Kind::Anvil
+            && let Some(s) = self.station.as_ref()
+        {
+            menu.data[0] = s.anvil.cost;
+        }
+        if kind == Kind::Merchant
+            && let Some(m) = self.station.as_ref().and_then(|s| s.merchant.as_ref())
+        {
+            menu.merchant = Some(m.session.clone());
+            for i in 0..2 {
+                if let Some(internal) = Self::inventory_screen_slot(name, i as i32) {
+                    menu.load_slot(i, self.slot_view(internal));
+                }
+            }
+        }
+        if matches!(kind, Kind::Inventory | Kind::Crafting | Kind::Mod(_))
+            && self.recipes().has_mod_crafting()
+        {
+            for (i, internal) in (0..)
+                .map_while(|s| Self::inventory_screen_slot(name, s))
+                .take(menu.slot_count())
+                .enumerate()
+            {
+                if internal >= 100 && !(560..=564).contains(&internal) {
+                    menu.load_slot(i, self.slot_view(internal));
+                }
+            }
+        }
+        if let Some(internal) = i32::try_from(slot)
+            .ok()
+            .and_then(|s| Self::inventory_screen_slot(name, s))
+        {
+            menu.load_slot(slot, self.slot_view(internal));
+        }
+        let can_equip = self.menu_can_equip();
+        let env = Env {
+            enchantments: self.item_enchantments(),
+            can_equip: Some(&can_equip),
+            ..self.menu_env()
+        };
+        Some(menu.slot_gives(&env, slot))
     }
 
     fn screen_menu_kind(&self) -> Option<horizon_client::menu::Kind> {
@@ -371,6 +469,7 @@ impl Game<'_> {
             table: bool,
             cells: usize,
             plain: bool,
+            equipment: bool,
         }
         impl Map {
             fn main(&self) -> usize {
@@ -386,8 +485,8 @@ impl Game<'_> {
                     match g {
                         200 => Some(0),
                         100..109 if g - 100 < self.cells => Some(1 + g - 100),
-                        500..504 if !self.table => Some(5 + g - 500),
-                        504 if !self.table => Some(45),
+                        560..564 if !self.table => Some(5 + g - 560),
+                        564 if !self.table => Some(45),
                         9..36 => Some(main + g - 9),
                         0..9 => Some(main + 27 + g),
                         _ => None,
@@ -397,6 +496,8 @@ impl Game<'_> {
                         300.. if g < 300 + self.container => Some(g - 300),
                         9..36 => Some(main + g - 9),
                         0..9 => Some(main + 27 + g),
+                        560..564 if self.equipment => Some(main + 36 + g - 560),
+                        564 if self.equipment => Some(main + 40),
                         _ => None,
                     }
                 }
@@ -407,8 +508,8 @@ impl Game<'_> {
                     match i {
                         0 => None,
                         1..=9 if i - 1 < self.cells => Some(100 + i - 1),
-                        5..9 if !self.table => Some(500 + i - 5),
-                        45 if !self.table => Some(504),
+                        5..9 if !self.table => Some(560 + i - 5),
+                        45 if !self.table => Some(564),
                         _ if i >= main && i < main + 27 => Some(9 + i - main),
                         _ if i >= main + 27 && i < main + 36 => Some(i - main - 27),
                         _ => None,
@@ -417,8 +518,14 @@ impl Game<'_> {
                     Some(300 + i)
                 } else if i < self.container + 27 {
                     Some(9 + i - self.container)
-                } else {
+                } else if i < self.container + 36 {
                     Some(i - self.container - 27)
+                } else if self.equipment && i < self.container + 40 {
+                    Some(560 + i - (self.container + 36))
+                } else if self.equipment && i == self.container + 40 {
+                    Some(564)
+                } else {
+                    None
                 }
             }
         }
@@ -482,6 +589,7 @@ impl Game<'_> {
                     table: kind == Kind::Crafting,
                     cells: self.craft_size * self.craft_size,
                     plain,
+                    equipment: matches!(kind, Kind::Mod(t) if t.player_equipment),
                 };
                 plain_map = Some(map);
                 (0..menu.slot_count()).map(|i| map.to_game(i)).collect()
@@ -548,12 +656,18 @@ impl Game<'_> {
         })
         .map(|held| self.level_maps(&held));
         let next_map = if merchant_open { self.peek_map_id() } else { 0 };
+        let map_pool = if merchant_open {
+            self.map_id_pool()
+        } else {
+            None
+        };
         let tag = |t: &str| self.structure_tag(t);
         let maps = trading::GameMaps {
             terrain: self.end.locator(),
             structure_tag: &tag,
             made: Default::default(),
             next_id: std::cell::Cell::new(next_map),
+            pool: map_pool,
         };
         let trade_env = horizon_client::merchant::TradeEnv {
             trades: &self.stations().trades,
@@ -569,6 +683,7 @@ impl Game<'_> {
             ..self.menu_env()
         };
         menu.creative = creative;
+        menu.throws_left = self.local_throw_limit();
         menu.selected = self.selected;
         menu.levels = self.experience.level;
         if anvil_open {
@@ -579,7 +694,7 @@ impl Game<'_> {
             menu.set_slot(&env, i, stack.clone());
         }
         // The off hand is part of the inventory even when the menu has no slot for it.
-        let offhand_mapped = game_of.contains(&Some(504));
+        let offhand_mapped = game_of.contains(&Some(564));
         if !offhand_mapped {
             menu.set_player_item(40, self.offhand.clone());
         }
@@ -771,7 +886,12 @@ impl Game<'_> {
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
             // AbstractFurnaceBlockEntity.setItem: only a new input restarts cooking.
-            f.input_clicked(&self.loop_context, world_recipes!(self), before[0].clone());
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before[0].clone(),
+            );
         }
         match equipment_before {
             Some(before) => self.player_equipment_changed(&before),
@@ -807,10 +927,21 @@ impl Game<'_> {
         }
     }
     pub(super) fn click_inventory(&mut self, right: bool) {
+        self.click_inventory_inner(right, true);
+    }
+    /// `click_inventory` for `inventory_press`, which already offered this
+    /// press to the recipe book: a refused repeat click on the last placed
+    /// recipe is unclaimed (`recipe_book_click` false), and dispatching to
+    /// the book again would reach the button underneath the alternatives
+    /// overlay it just consumed and place a different recipe instead.
+    pub(super) fn click_inventory_after_book(&mut self, right: bool) {
+        self.click_inventory_inner(right, false);
+    }
+    fn click_inventory_inner(&mut self, right: bool, try_book: bool) {
         if self.mod_browser_press(right) || self.mount_click(right) {
             return;
         }
-        if self.recipe_book_click(right) {
+        if try_book && self.recipe_book_click(right) {
             return;
         }
         if self.station_click(right) {
@@ -827,7 +958,7 @@ impl Game<'_> {
             return;
         };
         let batch = HudBatch::new(size, self.settings.gui_scale_inputs());
-        let Some(slot) = self.slot_at(&batch, self.cursor.0, self.cursor.1) else {
+        let Some(slot) = self.slot_at(&batch, self.cursor.input().0, self.cursor.input().1) else {
             return;
         };
         let held_shift = self.has_shift_down();
@@ -929,12 +1060,12 @@ impl Game<'_> {
             return;
         }
         if shift
-            && (slot < 36 || (500..504).contains(&slot) || (100..109).contains(&slot))
+            && (slot < 36 || (560..564).contains(&slot) || (100..109).contains(&slot))
             && self.inventory_quick_move(slot)
         {
             return;
         }
-        if (500..504).contains(&slot) {
+        if (560..564).contains(&slot) {
             let fits = self
                 .carried
                 .as_ref()
@@ -942,7 +1073,7 @@ impl Game<'_> {
             if !fits {
                 return;
             }
-            std::mem::swap(&mut self.carried, &mut self.armor[slot - 500]);
+            std::mem::swap(&mut self.carried, &mut self.armor[slot - 560]);
             self.apply_equipment();
             return;
         }
@@ -989,7 +1120,12 @@ impl Game<'_> {
                 .container
                 .and_then(|k| self.world.block_entities.get_mut(&k))
         {
-            f.input_clicked(&self.loop_context, world_recipes!(self), before);
+            f.input_clicked(
+                &self.loop_context,
+                world_recipes!(self),
+                world_items!(self),
+                before,
+            );
         }
     }
 
@@ -1041,23 +1177,23 @@ mod stack_component_click_tests {
             },
         );
         let helmet = ItemStack::new("minecraft:iron_helmet", 1);
-        assert!(armor_slot_accepts(&items, &helmet, 500));
-        assert!(!armor_slot_accepts(&items, &helmet, 501));
+        assert!(armor_slot_accepts(&items, &helmet, 560));
+        assert!(!armor_slot_accepts(&items, &helmet, 561));
 
         let mut patched = helmet.clone();
         patched.data_mut().set_other(
             "minecraft:equippable",
             Some(Tag::compound([("slot", Tag::String("chest".into()))])),
         );
-        assert!(!armor_slot_accepts(&items, &patched, 500));
-        assert!(armor_slot_accepts(&items, &patched, 501));
+        assert!(!armor_slot_accepts(&items, &patched, 560));
+        assert!(armor_slot_accepts(&items, &patched, 561));
 
         let mut removed = helmet.clone();
         removed.data_mut().set_other(
             "!minecraft:equippable",
             Some(Tag::compound(Vec::<(&str, Tag)>::new())),
         );
-        assert!(!armor_slot_accepts(&items, &removed, 500));
+        assert!(!armor_slot_accepts(&items, &removed, 560));
     }
 
     /// A merge takes as much as the target stack's own `max_stack_size`, so a

@@ -21,6 +21,7 @@ mod fluid_container;
 mod foreign;
 mod mod_properties;
 mod special;
+mod static_mask;
 pub use fluid_container::{FluidAppearance, FluidContainer, FluidContainerTextures};
 pub use mod_properties::{
     SpecialModelSlot, is_item_model_type, is_mod_id, is_range_property, is_select_property,
@@ -29,6 +30,7 @@ pub use mod_properties::{
     register_tint_sources, special_model_slot,
 };
 pub use special::{SpecialKind, SpecialModel};
+pub use static_mask::StaticComponentMask;
 
 type Result<T> = std::result::Result<T, DecodeError>;
 
@@ -476,24 +478,6 @@ pub struct SwitchCase {
 }
 
 impl ItemModelNode {
-    /// Whether this node tree always resolves to the exact same layers, transforms, and tints
-    /// for a plain stack (no component patch) regardless of [`Context`] (owner, level, display
-    /// context, seed, count) or [`ItemEnv`] callbacks.
-    pub fn is_static_without_components(&self) -> bool {
-        match self {
-            Self::Empty => true,
-            Self::Model(leaf) => leaf.tints.iter().all(TintSource::is_constant),
-            Self::Composite { models, .. } => models.iter().all(Self::is_static_without_components),
-            Self::Condition { .. }
-            | Self::Select { .. }
-            | Self::RangeDispatch { .. }
-            | Self::Special { .. }
-            | Self::RegisteredSpecial { .. }
-            | Self::FluidContainer(_)
-            | Self::BundleSelectedItem
-            | Self::Registered { .. } => false,
-        }
-    }
     pub fn decode(v: &Value) -> Result<Self> {
         let m = object(v)?;
         let kind = ident(required(m, "type")?)?;
@@ -1308,6 +1292,9 @@ pub enum LayerContent {
     },
     /// `MissingItemModel`.
     Missing,
+    /// A special renderer refused this stack. Unlike a missing resource, this also refuses
+    /// any containing special renderer's answer.
+    Refused,
     /// What a mod's registered special model type drew for the stack, prepared for drawing
     /// (`ItemEnv::special_model_parts`): each part's geometry is its own model's quads, posed
     /// under the layer's transform; the display transforms, particle and GUI light are `base`'s,
@@ -1335,16 +1322,28 @@ impl PartialEq for PreparedParts {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
-/// One resource model a mod's special model renderer draws.
+/// What a [`SpecialPart`] draws: a resource model of the packs or a nested item stack.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SpecialPartKind {
+    /// The model's id (`mymod:item/skillet_pan`), drawn as the model resource itself.
+    Model(String),
+    /// A nested item stack, resolved through the item model resolver at draw time under
+    /// `display`.
+    Stack {
+        stack: StackView,
+        display: DisplayContext,
+    },
+}
+/// One resource model or nested item stack a mod's special model renderer draws.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SpecialPart {
-    /// The model's id (`mymod:item/skillet_pan`), drawn as the model resource itself.
-    pub model: String,
+    /// What this part draws: a resource model of the packs or a nested item stack.
+    pub kind: SpecialPartKind,
     /// Where it is drawn, in the special model's space (blocks, as the base model's elements
-    /// over 16).
+    /// over 16). For a [`SpecialPartKind::Stack`] part, places the inner item's centre.
     pub pose: Mat4,
     /// ARGB per tint index, as an item model's `tints`; a quad whose index is past them draws
-    /// white.
+    /// white. Not used for a [`SpecialPartKind::Stack`] part.
     pub tints: Vec<i32>,
     /// Optional per-layer item display transform; when `None`, inherits the base model's display
     /// transform.
@@ -1747,7 +1746,7 @@ impl Resolve<'_> {
                     .special_model_parts(*slot, base, config, self.stack)
                 {
                     Some(prepared) => LayerContent::Parts(prepared),
-                    None => LayerContent::Missing,
+                    None => LayerContent::Refused,
                 };
                 out.layers.push(Layer {
                     content,

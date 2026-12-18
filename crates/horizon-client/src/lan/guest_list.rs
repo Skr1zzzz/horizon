@@ -375,7 +375,11 @@ impl GuestList {
         let (mut outputs, mut views) = (outputs.into_iter(), views.iter_mut());
         let mut viewers = Vec::with_capacity(self.rows.len());
         for g in self.rows.iter_mut() {
-            let (spectator, horizon) = (g.spectator(), g.is_horizon());
+            let (spectator, horizon, negotiated_general) =
+                (g.spectator(), g.is_horizon(), g.negotiated_general_entity());
+            // The exact head yaw goes to a client in this level that negotiated it; a
+            // client viewing the level from another is not sent it.
+            let head_sync = visible(g) && g.negotiated_head_rotation_sync();
             let (chunks, sources, tracker, out, gone, moved) = if visible(g) {
                 let Some((out, gone)) = outputs.next() else {
                     continue;
@@ -399,11 +403,14 @@ impl GuestList {
             } else {
                 continue;
             };
+            let general_entity = sources.is_none() && negotiated_general;
             viewers.push(super::entity::Viewer {
                 entity_id: g.entity_id,
                 spectator,
                 permission: g.permission,
                 horizon,
+                head_sync,
+                general_entity,
                 moved,
                 position: g.position,
                 view_distance: g.view_distance,
@@ -446,6 +453,11 @@ impl GuestList {
         index: usize,
     ) -> Option<&mut [Option<crate::items::ItemStack>]> {
         Some(&mut self.rows.get_mut(index)?.ender_items)
+    }
+
+    /// Borrow only the player's warden spawn tracker at this collection index.
+    pub fn warden_mut(&mut self, index: usize) -> Option<&mut crate::sculk::WardenSpawnTracker> {
+        Some(&mut self.rows.get_mut(index)?.warden)
     }
 
     /// Borrow only the stored menu items at this collection index.
@@ -698,6 +710,17 @@ impl GuestList {
         self.name_keys.clear();
         self.reset_written();
     }
+    pub(super) fn take_rows(&mut self) -> Vec<Guest> {
+        let rows = std::mem::take(&mut self.rows);
+        self.reindex();
+        rows
+    }
+
+    pub(super) fn sort_by_connection(&mut self) {
+        self.rows.sort_by_key(|guest| guest.conn);
+        self.reindex();
+    }
+
     pub fn reverse(&mut self) {
         self.rows.reverse();
         self.reindex();

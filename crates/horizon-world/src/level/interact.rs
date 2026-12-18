@@ -1112,4 +1112,15 @@ impl Behaviours {
         sim.game_event(pos, "minecraft:block_change");
         InteractionResult::Success
     }
+
+    /// `BlockPlaceContext.canPlace`: whether the item can replace its target.
+    /// Only player placement can fall back to the block beside the click.
+    pub fn block_place_can_place<L: LevelAccess + ?Sized>(
+        &self,
+        level: &mut L,
+        ticks: &mut Ticks,
+        ctx: &super::PlaceContext,
+    ) -> bool {
+        self.sim(level, ticks).replaceable_placement(ctx).is_some()
+    }
 }

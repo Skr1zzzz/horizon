@@ -647,6 +647,9 @@ pub(crate) fn session_tree(
         features.iter().any(|f| f == MINECART_IMPROVEMENTS),
         registry,
     );
+    if dedicated {
+        super::tree_extra::register_horizon_dedicated(&mut tree, 0);
+    }
     if horizon {
         horizon_commands(&mut tree, 0);
     }
@@ -662,6 +665,12 @@ pub(crate) fn session_tree(
     }
     tree
 }
+/// Whether `name` is one of Horizon's own session tool commands (`/modprofile`, `/pregen`),
+/// which mod usages never merge into.
+pub fn is_session_tool(name: &str) -> bool {
+    matches!(name, "modprofile" | "pregen")
+}
+
 /// Whether this process is a dedicated server, whose tree has the dedicated
 /// commands (`/op`, `/ban`, `/whitelist`...). Single player's server thread
 /// and a LAN world are integrated servers: vanilla registers none of them.
@@ -718,6 +727,10 @@ pub(crate) fn game_tree_with(
         (false, false, false) => release_dispatcher(),
         _ => TREES[tree_slot(dev, horizon, dedicated, supervised)].get_or_init(|| {
             let mut d = build_for(dev, dedicated);
+            // The health commands are on for every dedicated server; `/pregen` waits for its flag.
+            if dedicated {
+                super::tree_extra::register_horizon_dedicated(&mut d, 0);
+            }
             if horizon {
                 horizon_commands(&mut d, 0);
             }

@@ -122,7 +122,7 @@ fn the_shadow_map_may_follow_options() {
     };
     let m = Manifest::parse(&with(
         "option = \"reflections\"\nresolution_option = \"shadow_size\"\n\
-         distance_option = \"shadow_reach\"\n",
+         distance_option = \"shadow_reach\"\nentities_option = \"reflections\"\n",
     ))
     .unwrap();
     let s = m.shadow.unwrap();
@@ -130,18 +130,29 @@ fn the_shadow_map_may_follow_options() {
         (
             s.option.as_deref(),
             s.resolution_option.as_deref(),
-            s.distance_option.as_deref()
+            s.distance_option.as_deref(),
+            s.entities_option.as_deref()
         ),
         (
             Some("reflections"),
             Some("shadow_size"),
-            Some("shadow_reach")
+            Some("shadow_reach"),
+            Some("reflections")
         )
     );
     let cases = [
         (
             "option = \"shadows\"\n",
             "shadow.option: `shadows` is no option",
+        ),
+        (
+            "entities_option = \"mob_shadows\"\n",
+            "shadow.entities_option: `mob_shadows` is no bool option",
+        ),
+        // A choice's first value would read as off.
+        (
+            "entities_option = \"shadow_size\"\n",
+            "shadow.entities_option: `shadow_size` is no bool option",
         ),
         // An int below 256 texels, words, a float.
         (
@@ -753,6 +764,15 @@ fn materials_name_blocks_and_move_sprites_to_the_translucent_pass() {
     // An empty name after any namespace.
     assert!(Manifest::parse(&format!("{head}blocks = [\"#c:\"]\n")).is_err());
     assert!(Manifest::parse(&format!("{head}blocks = [\"#:\"]\n")).is_err());
+    // Nonempty but not a tag's name: a second `#`, an empty namespace, two colons, capitals.
+    for malformed in ["##logs", "#:logs", "#a:b:c", "#Logs", "#c:#ores", "#logs!"] {
+        let text = format!("{head}blocks = [\"{malformed}\"]\n");
+        assert!(Manifest::parse(&text).is_err(), "{malformed}");
+    }
+    for named in ["#minecraft:mineable/axe", "#c:ores", "#my_mod.x-1:a/b"] {
+        let text = format!("{head}blocks = [\"{named}\"]\n");
+        assert!(Manifest::parse(&text).is_ok(), "{named}");
+    }
     assert_eq!(
         m.translucent_layers(&[(0, 9), (2, 8)], 4),
         [false, false, true, false]

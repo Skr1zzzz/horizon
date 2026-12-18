@@ -10,17 +10,19 @@ use horizon_client::{
     containers::BlockEntity,
     effects::{EffectInstance, PlayerEffects},
     fast_hash::{FxHashMap, FxHashSet},
-    mobs::{Mob, Species, Who, allay, equine, warden},
+    mobs::{Mob, Species, Who, allay, equine, warden, warden_brain},
     particles::{ParticleOptions, ParticleType},
     sculk::{self, Context, Info, SculkEntity, SculkKind, WardenSpawnTracker},
     text::Text,
 };
 use horizon_client_core::who::EventSource;
-use horizon_world::level::sculk::{CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS};
 use horizon_core::{
     geometry::{Aabb, Direction, Vec3},
     position::BlockPos,
     random::RandomSource,
+};
+use horizon_world::level::sculk::{
+    CALIBRATED_ACTIVE_TICKS, PULSE_TICKS, SENSOR_ACTIVE_TICKS, SHRIEKING_TICKS,
 };
 use horizon_world::registry::BlockStateId;
 use mod_api::client::particles::PositionSource;
@@ -33,6 +35,7 @@ struct Standing {
     source: EventSource,
     thrower: Option<[i32; 4]>,
     at: [f64; 3],
+    step: BlockPos,
 }
 impl Standing {
     fn of(source: EventSource, p: Vec3) -> Self {
@@ -40,6 +43,7 @@ impl Standing {
             source,
             thrower: None,
             at: [p.x, p.y, p.z],
+            step: BlockPos::containing(p.subtract(Vec3::new(0.0, 0.2, 0.0))),
         }
     }
 }
@@ -92,6 +96,7 @@ struct VehicleMotion {
     id: u32,
     at: Vec3,
     bounds: Aabb,
+    support: Option<BlockPos>,
     on_ground: bool,
     /// `Entity.isOnRails`: only a minecart's `onRails`.
     on_rails: bool,
@@ -116,7 +121,8 @@ pub(super) struct PlayerEvents {
 
 #[derive(Default)]
 pub(super) struct SculkState {
-    /// The player's warning level toward a warden.
+    /// The warning level toward a warden of the player in place: the game's
+    /// own, or a served player's own (`Guest::warden`) for their turn.
     pub tracker: WardenSpawnTracker,
     tables: Tables,
     /// The sculk block entities in the order they were added.
@@ -134,15 +140,27 @@ pub(super) struct SculkState {
     mounts: FxHashMap<Who, (u32, [f64; 3])>,
     /// How many health-taking hits were already posted for each mob.
     damaged: FxHashMap<u32, u64>,
+    /// Mobs teleported since this scan's snapshot: their sample is stale.
+    teleported: FxHashSet<u32>,
     /// Set while the mobs' events are posted (`tick_mob_sculk_events`).
     mob_slots: Option<MobSlots>,
     last_health: Option<f32>,
     /// The darkness effect's blend factor, previous and current tick.
     pub darkness: (f32, f32),
-    /// Who causes the block changes being processed (the player's actions).
-    pub actor: Option<Who>,
+    /// Who causes the block changes being processed (the player's actions, or a
+    /// breaking entity a mod named, living or not).
+    pub actor: Option<EventSource>,
     ticks: u32,
     pub tracker_loaded: bool,
+    /// Who sets off the shrieker `try_shriek` is trying, whose tracker
+    /// `try_to_warn` warns with (`try_shriek_by`).
+    shrieker: ShriekPlayer,
+    /// The vibration the sensor `activate_sensor` activates for, as it was
+    /// heard (`activate_sensor_by`): its relayed events keep that source.
+    heard: Option<Info>,
+    /// The served player who threw the projectile whose landing
+    /// `projectile_landed_event` posts, by UUID (`projectile_landed_by`).
+    thrower: Option<[i32; 4]>,
     /// The wardens' and allays' slots in the mob list, and the list they were
     /// read from: see `listener_slots`.
     listeners: Vec<u32>,
@@ -153,6 +171,28 @@ pub(super) struct SculkState {
     /// first active tick primes instead of replaying what happened while
     /// nothing could hear it.
     trackers_primed: bool,
+}
+
+/// The player who set a shrieker off, as far as their warden spawn tracker
+/// goes (`SculkShriekerBlockEntity.tryShriek`'s `player`).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum ShriekPlayer {
+    /// The player in place: a served player in their turn, else the game's own.
+    #[default]
+    InPlace,
+    /// A served player outside their turn, by connection.
+    Guest(u32),
+    /// A player whose tracker is out of reach: one who left since, or the
+    /// player in place on a server, which has none of its own.
+    Gone,
+}
+
+/// Where a warned player's tracker is kept while `try_to_warn` reads it.
+#[derive(Clone, Copy)]
+enum Kept {
+    InPlace,
+    Guest(usize),
+    Gone,
 }
 
 /// How far from a warden's or an allay's feet an event may be heard: their
@@ -166,7 +206,7 @@ fn dist_sqr_f(a: [f64; 3], b: [f64; 3]) -> f64 {
 }
 
 /// The source of a blast's `minecraft:explode` (`ServerExplosion.source`).
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(in crate::game) struct BlastEventSource {
     /// The entity `level.explode` was given: a creeper, a primed TNT, a wind
     /// charge, a fireball; none for a bed or a respawn anchor.
@@ -179,6 +219,10 @@ pub(in crate::game) struct BlastEventSource {
     /// in vanilla's level while its blast goes off (`Creeper.explodeCreeper`
     /// discards it after), though it may have left the mob list already.
     pub exploding: bool,
+    /// The exploding source's bounds, captured while it was still in the mob
+    /// list: `Warden.canTargetEntity`'s border check reads them after the
+    /// source has gone (`None` keeps the captured verdict).
+    pub source_bounds: Option<Aabb>,
 }
 impl BlastEventSource {
     /// A blast set off by `source` itself.
@@ -196,6 +240,7 @@ impl BlastEventSource {
             owner,
             guest: guest.filter(|_| owner == Some(Who::Player)),
             exploding: false,
+            source_bounds: None,
         }
     }
 }
@@ -342,7 +387,15 @@ fn dist_sqr(a: [i32; 3], b: (i32, i32, i32)) -> i64 {
 impl Game<'_> {
     /// Run `f` with the player as the cause of the block changes it makes.
     pub(super) fn with_player_actor<T>(&mut self, f: impl FnOnce(&mut Self) -> T) -> T {
-        let prior = self.sculk.actor.replace(Who::Player);
+        self.with_sculk_actor(Some(Who::Player.into()), f)
+    }
+    /// Run `f` with `actor` as the cause of the block changes it makes.
+    pub(super) fn with_sculk_actor<T>(
+        &mut self,
+        actor: Option<EventSource>,
+        f: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let prior = std::mem::replace(&mut self.sculk.actor, actor);
         let out = f(self);
         self.sculk.actor = prior;
         out
@@ -446,12 +499,14 @@ impl Game<'_> {
             .then(|| self.sculk.tracker.to_nbt())
     }
     /// Write the tracker into the player data being saved. With a LAN owner,
-    /// `store_owner` rewrites that from the owner's guest, so it puts the
-    /// tracker there as well (`playerdata::with_warden`).
+    /// `store_owner` rewrites that from the owner's guest, whose own tracker
+    /// (`Guest::warden`) `playerdata::store` writes.
     pub(super) fn save_warden_tracker(&mut self) {
         // Vanilla always stores it: read the saved one before writing.
         self.load_warden_tracker();
-        let tag = self.sculk.tracker.to_nbt();
+        let Some(tag) = self.warden_tracker_tag() else {
+            return;
+        };
         let extra = self
             .level
             .player_extra
@@ -460,9 +515,10 @@ impl Game<'_> {
             map.insert("warden_spawn_tracker".into(), tag);
         }
     }
-    /// Who is causing the block changes being processed.
+    /// Who is causing the block changes being processed, when it is a living
+    /// actor (a non-living cause has no `Who`).
     pub(super) fn sculk_actor(&self) -> Option<Who> {
-        self.sculk.actor
+        self.sculk.actor.and_then(EventSource::actor)
     }
 
     // ---- setup and the block entity index ----
@@ -685,6 +741,15 @@ impl Game<'_> {
             .player
             .as_ref()
             .map_or((true, true), |p| (p.health.dead_or_dying(), self.creative));
+        let hidden = self.lan.as_ref().is_some_and(|host| {
+            self.lan_acting_uuid
+                .or_else(|| {
+                    self.level
+                        .player_uuid
+                        .map(horizon_client::lan::playerdata::ints_uuid)
+                })
+                .is_some_and(|uuid| host.hub.hidden.contains_key(&uuid))
+        });
         Context {
             source: Some(Who::Player.into()),
             owner: None,
@@ -695,10 +760,40 @@ impl Game<'_> {
             spectator: self.spectator(),
             stepping_carefully: self.keys.held(Action::Sneak),
             dampens: false,
-            targetable: !dead && !creative && !self.spectator(),
+            targetable: !dead && !creative && !self.spectator() && !hidden,
             living: true,
             player: true,
         }
+    }
+    /// `GameEvent.Context.of(guest, state)`: a server player other than the
+    /// window's own, read from its guest record (while it acts, its own turn
+    /// swaps it into the player slot and [`Self::player_context`] reads it).
+    /// Its UUID is known here, so the context names it as vanilla's does.
+    pub(in crate::game) fn guest_player_context(
+        &self,
+        conn: u32,
+        state: Option<BlockStateId>,
+    ) -> Option<Context> {
+        let g = self.lan.as_ref()?.hub.guest(conn)?;
+        let dead = g.dead || g.health <= 0.0;
+        let hidden = self
+            .lan
+            .as_ref()
+            .is_some_and(|host| host.hub.hidden.contains_key(&g.uuid));
+        Some(Context {
+            source: Some(Who::Player.into()),
+            owner: None,
+            affected_state: state,
+            source_uuid: Some(horizon_client::lan::playerdata::uuid_ints(g.uuid)),
+            owner_uuid: None,
+            dampening_state: self.state_dampens(state),
+            spectator: g.spectator(),
+            stepping_carefully: g.sneaking,
+            dampens: false,
+            targetable: !dead && !g.creative() && !g.spectator() && !hidden,
+            living: true,
+            player: true,
+        })
     }
     /// `GameEvent.Context.of(mob, state)`.
     pub(super) fn mob_context(&mut self, id: u32, state: Option<BlockStateId>) -> Context {
@@ -749,6 +844,16 @@ impl Game<'_> {
                 ..Context::default()
             },
         }
+    }
+
+    /// `Entity.teleport` moves a mob without `Entity.move`: no distance is
+    /// walked, so its next step counts from where it landed (#15158,
+    /// mob_command_damage_vibration: a `/tp` posted a STEP).
+    pub(in crate::game) fn sculk_mob_teleported(&mut self, id: u32, at: Vec3) {
+        if let Some(steps) = self.sculk.steps.get_mut(&Who::Mob(id)) {
+            steps.last = [at.x, at.y, at.z];
+        }
+        self.sculk.teleported.insert(id);
     }
 
     /// `GameEvent.Context.of(entity, state)` for a non-living entity.
@@ -854,7 +959,16 @@ impl Game<'_> {
         }
         let ctx = if mod_api::__private::listened(mod_api::HookId::VanillaGameEvent) {
             let ctx = make_ctx(self);
-            let cause = event_cause(ctx.source, self.lan_acting_entity);
+            // A player source outside any guest's turn (a guest boat
+            // driver's splash on the common server tick) names its guest by
+            // UUID in the context: the hook's cause is that guest.
+            let named_player = match ctx.source {
+                Some(EventSource::Player) => ctx
+                    .source_uuid
+                    .and_then(|uuid| self.guest_entity_by_uuid(uuid)),
+                _ => None,
+            };
+            let cause = event_cause(ctx.source, self.lan_acting_entity, named_player);
             let mut cancel = false;
             self.native_vanilla_game_event(
                 self.dim.id(),
@@ -956,12 +1070,16 @@ impl Game<'_> {
         ctx
     }
     /// The saved UUID of a vibration's mob through the save layer's
-    /// `save_who_uuid`. `Who::Player` stays `None`: on a server it can be the
-    /// acting guest as well as the host, so it names no single entity here.
+    /// `save_who_uuid`, and a served player's own in their turn, which tells
+    /// the shrieker whose tracker to warn (`shriek_player`). The game's own
+    /// player stays `None`.
     fn vibration_uuid(&self, who: Option<Who>) -> Option<[i32; 4]> {
         match who {
             Some(who @ Who::Mob(_)) => self.save_who_uuid(who),
-            _ => None,
+            Some(Who::Player) => self
+                .lan_acting_uuid
+                .map(horizon_client::lan::playerdata::uuid_ints),
+            None => None,
         }
     }
     /// The mob at `index` hears a game event, if it is a warden or an allay.
@@ -1051,8 +1169,21 @@ impl Game<'_> {
         state: Option<BlockStateId>,
         sourceless: bool,
     ) {
-        let who = if sourceless { None } else { self.sculk.actor };
-        self.post_block_game_event(event, [pos.x, pos.y, pos.z], who, state);
+        let source = if sourceless { None } else { self.sculk.actor };
+        match source {
+            // A non-living cause (an item or projectile a mod named as breaker)
+            // keeps its full entity source, as `post_contextual_game_event` posts it.
+            Some(EventSource::Entity(id)) => {
+                let ctx = self.entity_event_context(id, state);
+                self.post_game_event(event, center((pos.x, pos.y, pos.z)), ctx);
+            }
+            living => self.post_block_game_event(
+                event,
+                [pos.x, pos.y, pos.z],
+                living.and_then(EventSource::actor),
+                state,
+            ),
+        }
     }
 
     fn occluded(&self, origin: [f64; 3], dest: [f64; 3]) -> bool {
@@ -1181,14 +1312,46 @@ impl Game<'_> {
             return;
         }
         let now = self.world.game_time;
-        let ctx = warden::heard_by(*ctx, &self.mob_teams(), self.mobs[index].id);
+        // `Warden.canTargetEntity` on the source: its box within the border
+        // (an armor stand has no player or mob actor, so it is refused in
+        // `heard_by` itself).
+        let geometry = self.border.geometry();
+        let source_in_border = match ctx.source.and_then(|s| s.actor()) {
+            Some(Who::Player) => self
+                .player
+                .as_ref()
+                .is_some_and(|p| warden_brain::box_within_border(Some(geometry), p.bounds())),
+            // A mob out of the list (an exploding creeper) has no box to
+            // look up here: `explode_event` already applied this border
+            // half to the carried bounds, in the `targetable` it restored.
+            Some(Who::Mob(id)) => self
+                .mobs
+                .iter()
+                .find(|m| m.id == id)
+                .is_none_or(|m| warden_brain::box_within_border(Some(geometry), m.bounds())),
+            None => true,
+        };
+        let ctx = warden_brain::heard_by(
+            *ctx,
+            &self.mob_teams(),
+            self.mobs[index].id,
+            source_in_border,
+        );
         let (occludes, world) = (&self.sculk.tables.occludes, &self.world);
-        let avoided = warden::listen(&mut self.mobs[index], now, event, pos, &ctx, |a, b| {
-            sculk::is_occluded(a, b, |p| {
-                let state = world.block(p.x, p.y, p.z);
-                occludes.get(state.0 as usize).copied().unwrap_or(false)
-            })
-        });
+        let avoided = warden::listen(
+            &mut self.mobs[index],
+            now,
+            event,
+            pos,
+            &ctx,
+            Some(geometry),
+            |a, b| {
+                sculk::is_occluded(a, b, |p| {
+                    let state = world.block(p.x, p.y, p.z);
+                    occludes.get(state.0 as usize).copied().unwrap_or(false)
+                })
+            },
+        );
         if avoided {
             self.trigger_player("minecraft:avoid_vibration");
         }
@@ -1218,17 +1381,17 @@ impl Game<'_> {
 
     // ---- ticking ----
 
-    /// The entity phase of a tick for sculk: the player's warden spawn
-    /// tracker (`ServerPlayer.tick`), and the events of entities standing on
-    /// and moving over blocks.
+    /// The entity phase of a tick for sculk: the game's own player's warden
+    /// spawn tracker (`ServerPlayer.tick`; served players tick theirs in
+    /// `tick_guests`), and the events of entities standing on and moving over
+    /// blocks.
     pub(super) fn tick_sculk_entities(&mut self) {
         self.sculk.ticks = self.sculk.ticks.wrapping_add(1);
         // Its steps as spans for `horizon-report` (nothing is read while spans are off).
         let mut laps = horizon_client::spans::laps();
         self.sculk_prepare();
         laps.lap("sculk_prepare");
-        self.load_warden_tracker();
-        self.sculk.tracker.tick();
+        self.tick_warden_tracker();
         self.tick_darkness_blend();
         laps.lap("sculk_wardens");
         // Idle fast path (#14221): with no sculk block listener loaded, no
@@ -1340,18 +1503,7 @@ impl Game<'_> {
                 self.step_on_redstone_ore(at, false, false);
             }
         }
-        for i in 0..self.dropped.len() {
-            let (at, on_ground) = {
-                let d = &self.dropped[i];
-                (
-                    [d.position.x, d.position.y, d.position.z],
-                    d.on_ground,
-                )
-            };
-            if on_ground && ticking(at[0].floor() as i32, at[2].floor() as i32) {
-                self.step_on_redstone_ore(at, false, false);
-            }
-        }
+        self.item_redstone_steps();
     }
     /// Prime the trackers for the first tick with a listener, from the
     /// counters the entities keep themselves: a mob's and the player's
@@ -1483,8 +1635,13 @@ impl Game<'_> {
             .iter()
             .filter_map(|&key| {
                 let (cx, cz) = (key.0 >> 4, key.2 >> 4);
-                // `LevelChunk.isTicking`: its own chunk's entities loaded too.
-                if !ticks(cx, cz)
+                // `LevelChunk.isTicking`: inside the world border first,
+                // then its own chunk's entities loaded too.
+                if !self
+                    .border
+                    .geometry()
+                    .is_within_bounds(f64::from(key.0), f64::from(key.2), 0.0)
+                    || !ticks(cx, cz)
                     || pending.contains(&(cx, cz))
                     || matches!(entities.get(&key), Some(BlockEntity::Sculk(e)) if e.idle())
                 {
@@ -1602,22 +1759,19 @@ impl Game<'_> {
                         e.last_frequency = frequency;
                     }
                     let power = sculk::redstone_strength(distance, radius);
-                    self.activate_sensor(key, info.source, info.owner, power, frequency)?;
+                    self.activate_sensor_by(key, info, power, frequency)?;
                 }
             }
             SculkKind::Shrieker => {
-                // `tryGetPlayer(context.sourceEntity())`: a projectile counts
-                // for its owner only when that is a player
-                // (`Projectile.getOwner() instanceof ServerPlayer`), any other
-                // source for the player that steers it.
-                let by_player = match info.owner {
-                    Some(owner) => owner == Who::Player,
-                    None => {
-                        let source = info.source.and_then(EventSource::actor);
-                        source == Some(Who::Player) || self.rides_player(source)
-                    }
+                // tryGetPlayer: the projectile's owner, else the source.
+                let player = match info.owner {
+                    Some(owner) => self.shriek_player(owner, info.owner_uuid),
+                    None => info
+                        .source
+                        .and_then(EventSource::actor)
+                        .and_then(|source| self.shriek_player(source, info.source_uuid)),
                 };
-                self.try_shriek(key, by_player)?;
+                self.try_shriek_by(key, player)?;
             }
             SculkKind::Catalyst => {}
         }
@@ -1630,6 +1784,33 @@ impl Game<'_> {
     /// a pig without a carrot on a stick.
     fn rides_player(&self, who: Option<Who>) -> bool {
         matches!(who, Some(Who::Mob(id)) if self.mobs.iter().any(|m| m.id == id && equine::controlled(m)))
+    }
+    /// `SculkShriekerBlockEntity.tryGetPlayer(entity)`: the player `who` is,
+    /// or rides, by whose tracker the shriek warns. A served player's events
+    /// keep their UUID (`vibration_uuid`); a ridden mob's rider is the player
+    /// in place or the served player on it.
+    fn shriek_player(&self, who: Who, uuid: Option<[i32; 4]>) -> Option<ShriekPlayer> {
+        let guests = self
+            .lan
+            .as_ref()
+            .map_or(&[][..], |host| host.hub.guests.as_slice());
+        match who {
+            Who::Player => Some(match uuid.map(horizon_client::lan::playerdata::ints_uuid) {
+                Some(uuid) if self.lan_acting_uuid != Some(uuid) => guests
+                    .iter()
+                    .find(|g| g.uuid == uuid)
+                    .map_or(ShriekPlayer::Gone, |g| ShriekPlayer::Guest(g.conn)),
+                _ => ShriekPlayer::InPlace,
+            }),
+            Who::Mob(id) if self.rides_player(Some(who)) => Some(
+                guests
+                    .iter()
+                    .find(|g| g.vehicle == Some(id))
+                    .filter(|_| self.riding != Some(id))
+                    .map_or(ShriekPlayer::InPlace, |g| ShriekPlayer::Guest(g.conn)),
+            ),
+            Who::Mob(_) => None,
+        }
     }
     /// `SculkSensorBlock.activate`.
     ///
@@ -1653,7 +1834,9 @@ impl Game<'_> {
         };
         let mut active_ticks = None;
         self.native_sculk_pulse_length("sensor_active", default, &mut active_ticks);
-        self.with_level(|b, level, ticks| b.sculk_sensor_activate(level, ticks, pos, power, active_ticks));
+        self.with_level(|b, level, ticks| {
+            b.sculk_sensor_activate(level, ticks, pos, power, active_ticks)
+        });
         self.process_level_events()?;
         // tryResonateVibration.
         if (1..=15).contains(&frequency) {
@@ -1662,7 +1845,7 @@ impl Game<'_> {
                 let relative = (key.0 + n[0], key.1 + n[1], key.2 + n[2]);
                 let state = self.world.block(relative.0, relative.1, relative.2);
                 if self.state_is(&self.sculk.tables.resonator, state) {
-                    let ctx = self.event_source_context(source, Some(state));
+                    let ctx = self.relay_context(source, Some(state));
                     let ctx = self.with_projectile_owner(ctx, owner);
                     self.post_game_event(
                         sculk::RESONANCE[frequency as usize - 1],
@@ -1678,11 +1861,46 @@ impl Game<'_> {
                 }
             }
         }
-        let ctx = self.event_source_context(source, None);
+        let ctx = self.relay_context(source, None);
         let ctx = self.with_projectile_owner(ctx, owner);
         self.post_game_event(sculk::TENDRILS_CLICKING, center(key), ctx);
         self.with_level(|b, level, ticks| b.sculk_sensor_click(level, ticks, pos));
         self.process_level_events()
+    }
+    /// `activate(sourceEntity, ...)` for a vibration the sensor heard:
+    /// [`Self::activate_sensor`], whose relayed events keep the source as
+    /// `heard` names it (`relay_context`): a served player's UUID after their
+    /// turn, a projectile's owner.
+    fn activate_sensor_by(
+        &mut self,
+        key: (i32, i32, i32),
+        heard: Info,
+        power: i32,
+        frequency: i32,
+    ) -> Result<()> {
+        let outer = self.sculk.heard.replace(heard);
+        let activated = self.activate_sensor(key, heard.source, heard.owner, power, frequency);
+        self.sculk.heard = outer;
+        activated
+    }
+    /// The context of an event a sensor relays from `source`
+    /// (`GameEvent.Context.of(sourceEntity, state)`), still naming the source
+    /// the vibration was heard from when `activate_sensor_by` activates for it
+    /// (`sculk::relayed_context`).
+    fn relay_context(
+        &mut self,
+        source: Option<EventSource>,
+        state: Option<BlockStateId>,
+    ) -> Context {
+        let ctx = self.event_source_context(source, state);
+        match self.sculk.heard.filter(|heard| heard.source == source) {
+            Some(heard) => {
+                let owner_is_player =
+                    heard.owner == Some(Who::Player) || self.rides_player(heard.owner);
+                sculk::relayed_context(ctx, &heard, owner_is_player)
+            }
+            None => ctx,
+        }
     }
     /// `SculkSensorBlock.stepOn` and `SculkShriekerBlock.stepOn`: standing on
     /// them is heard (or seen) every tick. `Entity.applyEffectsFromBlocks`
@@ -1711,6 +1929,7 @@ impl Game<'_> {
         {
             standing.push(Standing {
                 thrower: i.thrower,
+                step: self.legacy_on_pos(i.position, i.support.supporting_block),
                 ..Standing::of(EventSource::Entity(i.id), i.position)
             });
         }
@@ -1719,14 +1938,20 @@ impl Game<'_> {
             .iter()
             .filter(|o| o.on_ground && ticks_at(o.position))
         {
-            standing.push(Standing::of(EventSource::Entity(o.id), o.position));
+            standing.push(Standing {
+                step: self.legacy_on_pos(o.position, o.support.supporting_block),
+                ..Standing::of(EventSource::Entity(o.id), o.position)
+            });
         }
         for t in self
             .tnts
             .iter()
             .filter(|t| t.on_ground && ticks_at(t.position))
         {
-            standing.push(Standing::of(EventSource::Entity(t.id), t.position));
+            standing.push(Standing {
+                step: self.legacy_on_pos(t.position, t.support.supporting_block),
+                ..Standing::of(EventSource::Entity(t.id), t.position)
+            });
         }
         for a in self
             .armor_stands
@@ -1754,14 +1979,10 @@ impl Game<'_> {
             source,
             thrower,
             at,
+            step,
         } in standing
         {
-            // getOnPosLegacy: 0.2 below the feet.
-            let key = (
-                at[0].floor() as i32,
-                (at[1] - 0.2).floor() as i32,
-                at[2].floor() as i32,
-            );
+            let key = (step.x, step.y, step.z);
             if !self.sculk.index.contains(&key) {
                 continue;
             }
@@ -1805,20 +2026,15 @@ impl Game<'_> {
                 }
                 KIND_SHRIEKER => match (who, thrower) {
                     // SculkShriekerBlockEntity.tryGetPlayer: the player, the
-                    // player riding a mob, or the player who threw an item.
+                    // player riding a mob, or the player who threw an item,
+                    // warning with that player's own tracker.
                     (Some(who), _) => {
-                        if who == Who::Player || self.rides_player(Some(who)) {
-                            let _ = self.try_shriek(key, true);
-                        }
+                        let player = self.shriek_player(who, None);
+                        let _ = self.try_shriek_by(key, player);
                     }
                     (None, Some(uuid)) => {
-                        let mut found = false;
-                        self.for_each_player(|g| {
-                            if !found && g.acting_uuid() == uuid {
-                                found = true;
-                                let _ = g.try_shriek(key, true);
-                            }
-                        });
+                        let player = self.shriek_player(Who::Player, Some(uuid));
+                        let _ = self.try_shriek_by(key, player);
                     }
                     (None, None) => {}
                 },
@@ -1838,6 +2054,14 @@ impl Game<'_> {
                 .rules
                 .bool_at(horizon_client::gamerules::vanilla::SPAWN_WARDENS)
     }
+    /// `tryShriek(level, player)`: [`Self::try_shriek`], warning with the
+    /// tracker of `player` (none: not a player, and nothing happens).
+    fn try_shriek_by(&mut self, key: (i32, i32, i32), player: Option<ShriekPlayer>) -> Result<()> {
+        self.sculk.shrieker = player.unwrap_or_default();
+        let shrieked = self.try_shriek(key, player.is_some());
+        self.sculk.shrieker = ShriekPlayer::InPlace;
+        shrieked
+    }
     /// `SculkShriekerBlockEntity.tryShriek`.
     fn try_shriek(&mut self, key: (i32, i32, i32), by_player: bool) -> Result<()> {
         if !by_player {
@@ -1855,7 +2079,60 @@ impl Game<'_> {
         }
         Ok(())
     }
-    /// `WardenSpawnTracker.tryWarn` for the one player.
+    /// The level's players a shriek may warn (`level.getPlayers`), each with
+    /// the tracker of their own and where it is kept: the player in place,
+    /// the served players resting in this level, and the trigger wherever
+    /// they are (a new tracker for one out of reach).
+    fn warned_players(&self, trigger: ShriekPlayer) -> (Vec<sculk::WarnedPlayer>, Vec<Kept>) {
+        let mut players = Vec::new();
+        let mut kept = Vec::new();
+        if let Some(p) = self.player.as_ref()
+            && (!self.lan_acting_fake || trigger == ShriekPlayer::InPlace)
+        {
+            players.push(sculk::WarnedPlayer {
+                position: [p.position.x, p.position.y, p.position.z],
+                spectator: self.spectator(),
+                alive: !p.health.dead_or_dying(),
+                trigger: trigger == ShriekPlayer::InPlace,
+                tracker: self.sculk.tracker,
+            });
+            kept.push(Kept::InPlace);
+        }
+        if let Some(host) = self.lan.as_ref() {
+            for (i, g) in host.hub.guests.iter().enumerate() {
+                // A record whose turn is running holds another player's tracker.
+                if self.lan_guest_swaps.contains(&g.conn) {
+                    continue;
+                }
+                let triggered = trigger == ShriekPlayer::Guest(g.conn);
+                if triggered || (g.participates_in_player_simulation() && host.hub.here(g)) {
+                    players.push(sculk::WarnedPlayer {
+                        position: g.position,
+                        spectator: g.spectator(),
+                        alive: !g.dead && g.health > 0.0,
+                        trigger: triggered,
+                        tracker: g.warden,
+                    });
+                    kept.push(Kept::Guest(i));
+                }
+            }
+        }
+        if !players.iter().any(|p| p.trigger) {
+            players.push(sculk::WarnedPlayer {
+                position: [0.0; 3],
+                spectator: false,
+                alive: false,
+                trigger: true,
+                tracker: WardenSpawnTracker::default(),
+            });
+            kept.push(Kept::Gone);
+        }
+        (players, kept)
+    }
+    /// `WardenSpawnTracker.tryWarn(level, pos, player)`: the players near the
+    /// shrieker and the one who set it off (`sculk.shrieker`) share the highest
+    /// of their own trackers, raised once (`sculk::try_warn_nearby`); the
+    /// others keep theirs.
     fn try_to_warn(&mut self, key: (i32, i32, i32)) -> bool {
         let c = center(key);
         let warden_nearby = self.mobs.iter().any(|m| {
@@ -1865,10 +2142,32 @@ impl Game<'_> {
                 && (m.position.y + f64::from(m.height()) / 2.0 - c[1]).abs() < 24.0
                 && (m.position.z - c[2]).abs() < 24.0
         });
-        // The only player is the one who set it off.
-        let mut trackers = [self.sculk.tracker];
-        let level = WardenSpawnTracker::try_warn(&mut trackers, warden_nearby);
-        self.sculk.tracker = trackers[0];
+        let trigger = match self.sculk.shrieker {
+            // The acting guest's tracker is the one in place, not in their record.
+            ShriekPlayer::Guest(conn) if self.lan_acting == Some(conn) => ShriekPlayer::InPlace,
+            // A server has no player of its own.
+            ShriekPlayer::InPlace if self.player.is_none() => ShriekPlayer::Gone,
+            other => other,
+        };
+        let (mut players, kept) = self.warned_players(trigger);
+        let level = sculk::try_warn_nearby(c, &mut players, warden_nearby);
+        if level.is_some() {
+            for (player, place) in players.iter().zip(kept) {
+                match place {
+                    Kept::InPlace => self.sculk.tracker = player.tracker,
+                    Kept::Guest(i) => {
+                        if let Some(tracker) = self
+                            .lan
+                            .as_mut()
+                            .and_then(|host| host.hub.guests.warden_mut(i))
+                        {
+                            *tracker = player.tracker;
+                        }
+                    }
+                    Kept::Gone => {}
+                }
+            }
+        }
         match level {
             Some(level) => {
                 if let Some(e) = self.sculk_entity(key) {
@@ -1945,6 +2244,16 @@ impl Game<'_> {
             let r = &mut self.world.random;
             let dx = r.next_int_bound(11).unwrap_or(0) - 5;
             let dz = r.next_int_bound(11).unwrap_or(0) - 5;
+            // `SpawnUtil.trySpawnMob` refuses a candidate outside the
+            // world border (the block position itself, margin 0) before
+            // it looks for ground or creates the mob, then retries.
+            if !self.border.geometry().is_within_bounds(
+                f64::from(key.0 + dx),
+                f64::from(key.2 + dz),
+                0.0,
+            ) {
+                continue;
+            }
             let Some(at) = self.spawn_position(key.0 + dx, key.1 + 6, key.2 + dz, 6) else {
                 continue;
             };
@@ -2417,7 +2726,11 @@ impl Game<'_> {
         owner: Option<Who>,
         at: [f64; 3],
     ) {
-        self.projectile_source_event("minecraft:projectile_land", id, owner, at);
+        let player = owner == Some(Who::Player) || self.rides_player(owner);
+        // Taken, so an event posted while this one is heard doesn't name them.
+        let thrower = self.sculk.thrower.take();
+        let ctx = sculk::projectile_land_context(id, owner, thrower, player);
+        self.post_game_event("minecraft:projectile_land", at, ctx);
     }
     /// An event of the projectile `id` itself (`Context.of(this)`): the
     /// projectile is its source and the shooter its owner, also once the
@@ -2460,12 +2773,16 @@ impl Game<'_> {
         let ctx = self.event_source_context(blast.source, None);
         let mut ctx = self.with_projectile_owner(ctx, blast.owner);
         // A creeper out of the list is still a living source a warden may
-        // target (`Warden.canTargetEntity` while it explodes).
+        // target (`Warden.canTargetEntity` while it explodes), with the
+        // source bounds it carried winning the border half of that check
+        // (`warden_listen` cannot look the mob up any more).
         if blast.exploding
             && let Some(EventSource::Mob(id)) = blast.source
             && self.mob_slot(id).is_none()
         {
-            ctx.targetable = true;
+            ctx.targetable = blast.source_bounds.is_none_or(|b| {
+                warden_brain::box_within_border(Some(self.border.geometry()), b)
+            });
         }
         self.post_game_event("minecraft:explode", at, ctx);
     }
@@ -2482,6 +2799,26 @@ impl Game<'_> {
             Who::Player => true,
         });
         BlastEventSource::projectile(id, owner, guest)
+    }
+    /// [`Self::projectile_landed_event`] for a projectile the served player
+    /// `guest` threw, named by their UUID (`VibrationInfo.projectileOwnerUuid`):
+    /// a trident lands outside their turn, and a projectile that hits another
+    /// player lands in that player's turn, where `Who::Player` is someone
+    /// else. A shrieker a sensor's click sets off from it then warns by the
+    /// thrower's own tracker.
+    pub(in crate::game) fn projectile_landed_by(
+        &mut self,
+        id: u32,
+        owner: Option<Who>,
+        guest: Option<u32>,
+        at: [f64; 3],
+    ) {
+        let thrower = guest
+            .and_then(|conn| self.lan.as_ref()?.hub.guest(conn))
+            .map(|g| horizon_client::lan::playerdata::uuid_ints(g.uuid));
+        let outer = std::mem::replace(&mut self.sculk.thrower, thrower);
+        self.projectile_landed_event(id, owner, at);
+        self.sculk.thrower = outer;
     }
     /// A projectile's own event (`gameEvent(event)`, `Context.of(this, state)`):
     /// its owner as the projectile's owner, `state` the affected state. A
@@ -2514,23 +2851,27 @@ impl Game<'_> {
         ctx.player = owner == Some(Who::Player);
         self.post_game_event(event, at, ctx);
     }
-    /// The state HIT_GROUND names for an entity of `bounds` landing at
-    /// `position` (`Entity.checkFallDamage`): its supporting block's
-    /// (`mainSupportingBlockPos`), else the block at `getOnPosLegacy`.
-    pub(super) fn landing_state(&self, position: Vec3, bounds: Aabb) -> BlockStateId {
-        let p = self.landing_pos(position, bounds);
+    /// `Entity.checkFallDamage` for a landing reported by its footprint
+    /// (armor stands). Movers that recorded a support use it directly.
+    pub(super) fn landing_pos(&self, position: Vec3, bounds: Aabb) -> BlockPos {
+        self.supporting_block(position, bounds)
+            .unwrap_or_else(|| self.legacy_on_pos(position, None))
+    }
+    /// `Entity.checkFallDamage` uses the actual support for HIT_GROUND,
+    /// which can be different from the legacy cell used by `Block.fallOn`.
+    pub(super) fn landing_state(&self, position: Vec3, support: Option<BlockPos>) -> BlockStateId {
+        let p = support.unwrap_or_else(|| self.legacy_on_pos(position, None));
         self.world.block(p.x, p.y, p.z)
     }
-    /// Where [`Self::landing_state`] reads its block: the supporting block,
-    /// else `getOnPosLegacy`.
-    pub(super) fn landing_pos(&self, position: Vec3, bounds: Aabb) -> BlockPos {
-        self.supporting_block(position, bounds).unwrap_or_else(|| {
-            BlockPos::new(
-                position.x.floor() as i32,
-                (position.y - 0.2).floor() as i32,
-                position.z.floor() as i32,
-            )
-        })
+    /// `Entity.getOnPosLegacy`: keep the supporting column, including the
+    /// special heights of fences, walls and gates.
+    pub(super) fn legacy_on_pos(&self, position: Vec3, support: Option<BlockPos>) -> BlockPos {
+        crate::motion::legacy_block_support_at(
+            &self.world,
+            self.world_movement(),
+            position,
+            support,
+        )
     }
     /// The player shot or threw something.
     pub(super) fn player_projectile_shot(&mut self) {
@@ -2554,31 +2895,25 @@ impl Game<'_> {
             let present: HashSet<u32> = self.dropped.iter().map(|item| item.id).collect();
             self.sculk.falling_items.retain(|id| present.contains(id));
         }
-        // Dropped items are entities too: Entity.applyEffectsFromBlocks, from
-        // ItemEntity.tick, so only for the items in entity-ticking chunks.
+        self.item_redstone_steps();
+    }
+    /// `ItemEntity.tick` steps on redstone ore even on a tick with no move.
+    fn item_redstone_steps(&mut self) {
         let ticking = self.entity_ticking_area();
-        let items: Vec<[f64; 3]> = self
-            .dropped
-            .iter()
-            .filter(|i| {
-                i.on_ground && ticking(i.position.x.floor() as i32, i.position.z.floor() as i32)
-            })
-            .map(|i| [i.position.x, i.position.y, i.position.z])
-            .collect();
-        for at in items {
-            self.step_on_redstone_ore(at, false, false);
+        for i in 0..self.dropped.len() {
+            let item = &self.dropped[i];
+            let p = item.position;
+            if item.on_ground && ticking(p.x.floor() as i32, p.z.floor() as i32) {
+                let on = self.legacy_on_pos(p, item.support.supporting_block);
+                self.redstone_ore_at([on.x, on.y, on.z], false);
+            }
         }
     }
 
     /// `Entity.checkFallDamage` for item movement: retain a fall across an
     /// exact-height contact, without changing the saved fall-distance getter.
-    pub(super) fn item_landing_event(
-        &mut self,
-        id: u32,
-        previous: Vec3,
-        position: Vec3,
-        on_ground: bool,
-    ) {
+    pub(super) fn item_landing_event(&mut self, item: &horizon_client::entities::ItemEntity) {
+        let (id, previous, position) = (item.id, item.previous, item.position);
         let at = [position.x, position.y, position.z];
         if self.in_water_at(at) {
             self.sculk.falling_items.remove(&id);
@@ -2587,13 +2922,8 @@ impl Game<'_> {
         if position.y < previous.y {
             self.sculk.falling_items.insert(id);
         }
-        if on_ground && self.sculk.falling_items.remove(&id) {
-            // EntityType.ITEM: 0.25 by 0.25.
-            let bounds = Aabb::new(
-                Vec3::new(position.x - 0.125, position.y, position.z - 0.125),
-                Vec3::new(position.x + 0.125, position.y + 0.25, position.z + 0.125),
-            );
-            self.post_landing_event(position, bounds, false);
+        if item.on_ground && self.sculk.falling_items.remove(&id) {
+            self.post_landing_event(position, item.support.supporting_block, false);
         }
     }
 
@@ -2601,14 +2931,14 @@ impl Game<'_> {
     pub(in crate::game) fn post_landing_event(
         &mut self,
         position: Vec3,
-        bounds: Aabb,
+        support: Option<BlockPos>,
         living: bool,
     ) {
         if self.remote.is_some() || self.options.execution_role.is_client() {
             return;
         }
         self.sculk_prepare();
-        let state = self.landing_state(position, bounds);
+        let state = self.landing_state(position, support);
         let mut context = self.who_context(None, Some(state));
         context.living = living;
         self.post_game_event(
@@ -2656,8 +2986,11 @@ impl Game<'_> {
 
     /// `RedStoneOreBlock.spawnParticles`: a red dust puff for each face of the
     /// ore that is not against a solid block. Non-axis coordinates draw from
-    /// the client level random, x then y then z. It is `level.addParticle`, so
-    /// only the local player's own click or step draws it, not a guest's turn.
+    /// the level random, x then y then z: the server's `world.random` on the
+    /// server (`interact`/`attack`, whose `addParticle` draws still count),
+    /// the client level random in remote prediction. It is
+    /// `level.addParticle`, so only the local player's own click or step
+    /// draws it, not a guest's turn.
     pub(super) fn redstone_ore_particles(&mut self, pos: [i32; 3]) {
         if self.lan_acting.is_some()
             || !matches!(
@@ -2686,6 +3019,8 @@ impl Game<'_> {
             for axis in 0..3 {
                 at[axis] = if step[axis] != 0 {
                     0.5 + 0.5625 * f64::from(step[axis])
+                } else if self.remote.is_none() && !self.options.execution_role.is_client() {
+                    f64::from(self.world.random.next_float())
                 } else {
                     f64::from(self.particles.level_random().next_float())
                 };
@@ -2714,6 +3049,9 @@ impl Game<'_> {
             (at[1] - 0.2).floor() as i32,
             at[2].floor() as i32,
         ];
+        self.redstone_ore_at(pos, burst);
+    }
+    fn redstone_ore_at(&mut self, pos: [i32; 3], burst: bool) {
         self.sculk_prepare();
         let state = self.world.block(pos[0], pos[1], pos[2]);
         if self.state_is(&self.sculk.tables.redstone_ore, state) {
@@ -2725,12 +3063,58 @@ impl Game<'_> {
         }
     }
 
-    /// `RedStoneOreBlock.useItemOn`: a right-click lights the ore whatever the
-    /// hand holds. PASS when the hand holds a block item, which goes on
-    /// to be placed; SUCCESS otherwise.
+    /// `BlockPlaceContext.canPlace` for a click on the ore at `pos` through
+    /// `face`, in the real placement context of the click (clicked face and
+    /// point, inside flag, the player's yaw, pitch and sneaking, the held
+    /// item): the clicked cell or the cell past the face can be replaced.
+    pub(super) fn redstone_ore_can_place(
+        &mut self,
+        pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
+        held: Option<&horizon_client::items::ItemStack>,
+    ) -> bool {
+        let Some(held) = held.filter(|s| {
+            self.res
+                .items()
+                .get(&s.item)
+                .is_some_and(|i| i.block.is_some())
+        }) else {
+            return false;
+        };
+        let face = Direction::ALL
+            .into_iter()
+            .find(|d| d.normal() == face)
+            .unwrap_or(Direction::Up);
+        let ctx = horizon_world::level::PlaceContext {
+            clicked_pos: BlockPos::new(pos[0], pos[1], pos[2]),
+            face,
+            hit: Vec3::new(point[0], point[1], point[2]),
+            inside,
+            source: horizon_world::level::PlacementSource::Player {
+                yaw: self.yaw,
+                pitch: self.pitch,
+                sneaking,
+            },
+            item: held.item.to_string(),
+            can_use_game_master_blocks: self.can_use_game_master_blocks(),
+        };
+        self.with_level(|b, level, ticks| b.block_place_can_place(level, ticks, &ctx))
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the ore's interact runs whatever the
+    /// hand holds — dust on the client, lit on the server. PASS (placement
+    /// continues) only when the hand holds a block item that can be placed
+    /// (`BlockPlaceContext.canPlace`); SUCCESS otherwise.
     pub(super) fn use_redstone_ore(
         &mut self,
         pos: [i32; 3],
+        face: [i32; 3],
+        point: [f64; 3],
+        inside: bool,
+        sneaking: bool,
         held: Option<&horizon_client::items::ItemStack>,
     ) -> Result<Option<mod_api::InteractionResult>> {
         use mod_api::InteractionResult as Answer;
@@ -2742,20 +3126,16 @@ impl Game<'_> {
         }
         self.redstone_ore_particles(pos);
         self.attack_block(pos)?;
-        let block_item = held.is_some_and(|s| {
-            self.res
-                .items()
-                .get(&s.item)
-                .is_some_and(|i| i.block.is_some())
-        });
-        Ok(Some(if block_item {
-            Answer::Pass
-        } else {
-            Answer::Success
-        }))
+        Ok(Some(
+            if self.redstone_ore_can_place(pos, face, point, inside, sneaking, held) {
+                Answer::Pass
+            } else {
+                Answer::Success
+            },
+        ))
     }
 
-    pub(super) fn tick_mob_sculk_events(&mut self) {
+    pub(in crate::game) fn tick_mob_sculk_events(&mut self) {
         let snapshot: Vec<(
             u32,
             [f64; 3],
@@ -2800,6 +3180,7 @@ impl Game<'_> {
             listeners,
             next_entity: self.next_entity,
         });
+        self.sculk.teleported.clear();
         // Steps, landings, splashes, flaps and stepping on redstone ore come
         // from the mob's own tick (Entity.move, LivingEntity.aiStep's
         // applyEffectsFromBlocks), which ServerLevel.tick runs only in
@@ -2808,7 +3189,20 @@ impl Game<'_> {
         // mobs tick). Damage and mounting are raised by `hurt` and
         // `startRiding`, ticking or not.
         let ticking = self.entity_ticking_area();
-        for (id, at, on_ground, in_water, species, damaged, vehicle, age, resting) in snapshot {
+        for (id, mut at, mut on_ground, mut in_water, species, mut damaged, mut vehicle, age, resting) in
+            snapshot
+        {
+            // A mob a hook moved after the snapshot ticks from where it is
+            // now: `last` was reset there, so no step is walked. Its mount
+            // (a `/tp` dismounts) and damage count are likewise the live ones.
+            if self.sculk.teleported.contains(&id)
+                && let Some(m) = self.mobs.iter().find(|m| m.id == id)
+            {
+                at = [m.position.x, m.position.y, m.position.z];
+                (on_ground, in_water) = (m.on_ground, m.fluids.in_water);
+                vehicle = m.extra.mount;
+                damaged = m.combat.damage_count();
+            }
             let ticked = self.creatures.ticked.contains(&id)
                 || ticking(at[0].floor() as i32, at[2].floor() as i32);
             if on_ground && ticked {
@@ -2938,7 +3332,7 @@ impl Game<'_> {
             == horizon_client::blocks::Fluid::Water
     }
     /// `Entity.checkSupportingBlock`: the block under this box closest to the
-    /// entity. Everything but the player works it out when it asks (Breeze ground dust too).
+    /// entity, for living callers that still query their current footprint.
     pub(in crate::game) fn supporting_block(
         &self,
         position: Vec3,
@@ -3101,6 +3495,7 @@ impl Game<'_> {
             id: c.id,
             at: c.position,
             bounds: c.bounds(),
+            support: c.support.supporting_block,
             on_ground: c.on_ground,
             on_rails: c.on_rails,
             in_water: c.in_water,
@@ -3109,6 +3504,7 @@ impl Game<'_> {
             id: b.id,
             at: b.position,
             bounds: b.bounds(),
+            support: b.support.supporting_block,
             on_ground: b.on_ground,
             on_rails: false,
             in_water: b.in_liquid(),
@@ -3150,16 +3546,13 @@ impl Game<'_> {
         self.sculk_prepare();
         // Entity.getOnPos: mainSupportingBlockPos on the ground, else the
         // block 1.0E-5 below the feet.
-        let on_pos = v
-            .on_ground
-            .then(|| self.supporting_block(v.at, v.bounds))
-            .flatten()
-            .map(|p| [p.x, p.y, p.z])
-            .unwrap_or([
+        let on_pos = v.support.map(|p| [p.x, p.y, p.z]).unwrap_or_else(|| {
+            [
                 at[0].floor() as i32,
-                (at[1] - 1.0e-5).floor() as i32,
+                (v.bounds.min_position().y - f64::from(1.0e-5_f32)).floor() as i32,
                 at[2].floor() as i32,
-            ]);
+            ]
+        });
         let state = self.world.block(on_pos[0], on_pos[1], on_pos[2]);
         let climbable = self.state_is(&self.sculk.tables.climbable, state);
         let travelled = if climbable {
@@ -3298,9 +3691,15 @@ fn flaps(species: Species, resting: bool, on_ground: bool, age: u32) -> bool {
     }
 }
 
-fn event_cause(source: Option<EventSource>, acting_player: Option<u32>) -> Option<u32> {
+fn event_cause(
+    source: Option<EventSource>,
+    acting_player: Option<u32>,
+    named_player: Option<u32>,
+) -> Option<u32> {
     match source {
-        Some(EventSource::Player) => acting_player,
+        // The acting player while a turn runs; else the player the context
+        // names by UUID (a guest outside any turn).
+        Some(EventSource::Player) => acting_player.or(named_player),
         Some(EventSource::Mob(id) | EventSource::Entity(id)) => Some(id),
         None => None,
     }
@@ -3312,14 +3711,103 @@ mod tests {
 
     #[test]
     fn game_event_cause_uses_acting_guest() {
-        assert_eq!(event_cause(Some(Who::Player.into()), Some(42)), Some(42));
-        assert_eq!(event_cause(Some(Who::Player.into()), None), None);
-        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(42), None), Some(42));
+        assert_eq!(event_cause(Some(Who::Player.into()), None, None), None);
+        // Nobody acting, but the context names the player by UUID (a guest
+        // boat driver's splash): that guest is the cause.
+        assert_eq!(event_cause(Some(Who::Player.into()), None, Some(42)), Some(42));
+        // An acting guest still wins over the named one.
+        assert_eq!(event_cause(Some(Who::Player.into()), Some(7), Some(42)), Some(7));
+        assert_eq!(event_cause(Some(Who::Mob(7).into()), Some(42), None), Some(7));
         assert_eq!(
-            event_cause(Some(EventSource::Entity(99)), Some(42)),
+            event_cause(Some(EventSource::Entity(99)), Some(42), None),
             Some(99)
         );
-        assert_eq!(event_cause(None, Some(42)), None);
+        assert_eq!(event_cause(None, Some(42), Some(42)), None);
+    }
+
+    /// `RedStoneOreBlock.useItemOn`: the interact runs unconditionally —
+    /// dust and lit in every arm. PASS (placement continues) only for a
+    /// block item whose placement cell can be replaced; a solid cell or a
+    /// non-block item answers SUCCESS instead.
+    #[test]
+    #[ignore = "daily"]
+    fn redstone_ore_passes_only_when_the_held_block_can_be_placed() {
+        use crate::game::native_entity_refs::tests::with_game;
+        use horizon_client::{chunk::Chunk, items::ItemStack};
+        use mod_api::InteractionResult;
+        use std::sync::Arc;
+
+        with_game(|game| {
+            game.options.dedicated = Some(Vec::new());
+            game.world
+                .chunks
+                .insert((0, 0), Arc::new(Chunk::empty(0, 0)));
+            // The dust limiter drops particles past 32 blocks of the camera.
+            game.particles.camera = [1.5, 65.5, 1.5];
+            let registry = game.pack.assets.registry;
+            let ore = registry.default_state("minecraft:redstone_ore").unwrap();
+            let stone = registry.default_state("minecraft:stone").unwrap();
+            let air = registry.default_state("minecraft:air").unwrap();
+            let lit = |game: &Game<'_>| {
+                game.pack
+                    .assets
+                    .registry
+                    .state(game.world.block(1, 64, 1))
+                    .and_then(|s| s.properties.get("lit").cloned())
+                    == Some("true".into())
+            };
+            let click = |game: &mut Game<'_>, held: &ItemStack| {
+                game.particles.clear();
+                let answer = game
+                    .use_redstone_ore(
+                        [1, 64, 1],
+                        [0, 1, 0],
+                        [1.5, 65.0, 1.5],
+                        false,
+                        false,
+                        Some(held),
+                    )
+                    .unwrap();
+                // Spawned dust queues in the engine until its next tick.
+                let level = horizon_client::particles::ParticleLevel {
+                    world: &game.world,
+                    facts: game.res.facts(),
+                    collision: game.collision,
+                    player: None,
+                    cached_chunk: std::cell::Cell::new(None),
+                };
+                game.particles.tick(&level);
+                (answer, !game.particles.is_empty())
+            };
+            let block_item = ItemStack::new("minecraft:stone", 1);
+            let stick = ItemStack::new("minecraft:stick", 1);
+            game.world.set(1, 64, 1, ore).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Pass), true),
+                "air above: interact lights and dusts, then passes to placement"
+            );
+            assert!(lit(game), "the interact lit the ore even on the PASS arm");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, stone).unwrap();
+            assert_eq!(
+                click(game, &block_item),
+                (Some(InteractionResult::Success), true),
+                "a solid cell above cannot take the block: SUCCESS, still lit and dusted"
+            );
+            assert!(lit(game), "the ore lit");
+
+            game.world.set(1, 64, 1, ore).unwrap();
+            game.world.set(1, 65, 1, air).unwrap();
+            assert_eq!(
+                click(game, &stick),
+                (Some(InteractionResult::Success), true),
+                "a non-block item: SUCCESS, lit and dusted whatever stands above"
+            );
+            assert!(lit(game), "the ore lit");
+        });
     }
 
     #[test]
@@ -4006,6 +4494,47 @@ mod tests {
         });
     }
 
+    /// `SpawnUtil.trySpawnMob`: a candidate outside the world border is
+    /// refused before the mob is created, so a shrieker whose every
+    /// candidate is outside a far border summons nothing, while the
+    /// same ground inside a wide border summons the warden.
+    #[test]
+    #[ignore = "daily"]
+    fn a_warden_summon_stays_inside_the_world_border() {
+        use crate::game::native_entity_refs::tests::with_game;
+
+        with_game(|game| {
+            step_on_world(game);
+            let stone = game
+                .pack
+                .assets
+                .registry
+                .default_state("minecraft:stone")
+                .unwrap();
+            for x in -6..=6 {
+                for z in -6..=6 {
+                    game.world.set(x, 64, z, stone).unwrap();
+                }
+            }
+            let wardens = |game: &Game<'_>| {
+                game.mobs
+                    .iter()
+                    .filter(|m| m.kind.id == "minecraft:warden")
+                    .count()
+            };
+            // A border far from the shrieker: every candidate is outside.
+            game.border.set_center([1000.0, 1000.0]);
+            game.border.set_size(10.0);
+            assert!(!game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 0);
+            // The same ground inside a wide border summons.
+            game.border.set_center([0.0, 0.0]);
+            game.border.set_size(100.0);
+            assert!(game.try_summon_warden((0, 65, 0), 4));
+            assert_eq!(wardens(game), 1);
+        });
+    }
+
     /// `vanilla_game_event` hears `GameEvent.Context.affectedState`: the state a context
     /// was made with reaches the listener, and a context made with none reads as None.
     #[test]
@@ -4047,6 +4576,55 @@ mod tests {
             });
         });
         assert_eq!(*heard.lock().unwrap(), vec![Some(BlockStateId(3)), None]);
+    }
+
+    /// Each served player keeps a warden spawn tracker of their own
+    /// (`ServerPlayer.wardenSpawnTracker`): A setting a shrieker off raises
+    /// A's, never B's across the map, and B's own shriek isn't held by A's
+    /// cooldown. Each one's tracker ticks once a tick (`ServerPlayer.tick`).
+    #[test]
+    #[ignore = "daily"]
+    fn a_shriek_warns_only_the_served_players_near_it() {
+        crate::game::native_guest_turn_tests::with_guests(|game| {
+            let tracker = |game: &Game<'_>, conn: u32| {
+                let guests = &game.lan.as_ref().unwrap().hub.guests;
+                guests[guests.connection_index(conn).unwrap()].warden
+            };
+            let raised = |warning_level: i32| WardenSpawnTracker {
+                ticks_since_last_warning: 0,
+                warning_level,
+                cooldown_ticks: 200,
+            };
+            // A (12) stays by the shrieker; B (13) stands a hundred blocks off.
+            let guests = &mut game.lan.as_mut().unwrap().hub.guests;
+            let b = guests.connection_index(13).unwrap();
+            guests.update(b, |g| {
+                g.position = [103.0, 64.0, 5.0];
+                g.warden.set_warning_level(2);
+            });
+            let warned = game
+                .as_guest(12, |game| game.try_to_warn((3, 63, 5)))
+                .unwrap();
+            assert!(warned);
+            assert_eq!(tracker(game, 12), raised(1));
+            let b_before = WardenSpawnTracker {
+                warning_level: 2,
+                ..Default::default()
+            };
+            assert_eq!(tracker(game, 13), b_before, "B is far away");
+            // A vibration of B's sets one off by B after B's turn: A's cooldown
+            // holds nothing there.
+            game.sculk.shrieker = ShriekPlayer::Guest(13);
+            assert!(game.try_to_warn((103, 63, 5)));
+            game.sculk.shrieker = ShriekPlayer::InPlace;
+            assert_eq!(tracker(game, 13), raised(3));
+            assert_eq!(tracker(game, 12), raised(1));
+            game.tick_guests();
+            for conn in [12, 13] {
+                let t = tracker(game, conn);
+                assert_eq!((t.ticks_since_last_warning, t.cooldown_ticks), (1, 199));
+            }
+        });
     }
 
     /// The wardens that hear an event are those in the list when it is

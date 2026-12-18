@@ -306,6 +306,10 @@ pub struct Sprites {
     /// Smallest native layer before array-size resampling.
     pub minimum_size: u32,
     pub pixels: Vec<u8>,
+    /// Native-resolution first frames (square RGBA8, at the layer's native longer side) retained by
+    /// [`Sprites::finish`] for layers whose native side exceeded [`Self::size`]. Empty when every
+    /// texture fits in the chosen array edge.
+    pub oversized_pixels: BTreeMap<u32, Vec<u8>>,
     pub layers: BTreeMap<String, u32>,
     pub animations: Vec<SpriteAnimation>,
     pub opaque: Vec<bool>,
@@ -315,12 +319,16 @@ pub struct Sprites {
     /// Each layer's frames at the texture's own resolution, its longer side first, and the
     /// frame shown first. Square unless `shapes` names the layer.
     native: Vec<(u32, Arc<Vec<Vec<u8>>>, usize)>,
+    /// Per-layer 2D prefix sums of non-opaque texels across all frames, built lazily for
+    /// [`Sprites::region_opaque`] and cleared by [`Sprites::finish`].
+    alpha_prefix: Vec<std::sync::OnceLock<Box<[u32]>>>,
     /// The width and height of the frames of each layer whose frames are not square: they are
     /// squared once, at the layers' size, by [`Sprites::finish`].
     shapes: std::collections::HashMap<u32, [u32; 2]>,
-    /// Each layer's LabPBR maps (`_n` normals, `_s` specular) beside its texture: their
-    /// frames at their own resolution (square).
-    pbr: Vec<[Option<(u32, Arc<Vec<Vec<u8>>>)>; 2]>,
+    /// LabPBR maps (`_n` normals, `_s` specular) beside their texture, by layer: only layers
+    /// that have either map appear (a layer absent here has neither), so the common case
+    /// retains no per-layer slots. Their frames are at their own resolution (square).
+    pbr: BTreeMap<u32, [Option<(u32, Arc<Vec<Vec<u8>>>)>; 2]>,
     /// The layers' normal and specular maps at `pbr_size`, layer after layer, set by
     /// [`Sprites::finish`]: empty when no texture has either.
     pub normals: Vec<u8>,
@@ -349,6 +357,12 @@ pub struct Sprites {
     dropped: std::collections::HashSet<String>,
     /// The one missing texture layer those share.
     overflow_layer: Option<u32>,
+    /// Names whose load failed, so their layer is the missing texture's: they are not loaded
+    /// sprites, whatever [`Sprites::layers`] holds for them.
+    failed: std::collections::HashSet<String>,
+    /// Layers [`Sprites::insert_flat`] made itself, by name: a resource texture under the same
+    /// name never stands in for the synthetic flat layer.
+    flat_layers: std::collections::HashMap<String, u32>,
 }
 /// The most block sprite layers the renderer draws from: the arrays the opened adapter binds
 /// (`gfx::adapter_sprite_arrays`, eight until one is open) of the layers known before the GPU
@@ -646,7 +660,7 @@ impl Sprites {
     /// cache file in `root`.
     pub fn with_disk_cache(root: &ResourceRoot) -> Self {
         Self {
-            source: root.source().clone(),
+            source: root.block_source().clone(),
             disk: crate::sprite_cache::SpriteCache::open(root),
             ..Self::default()
         }
@@ -695,13 +709,25 @@ impl Sprites {
             }
         };
         let (columns, rows) = (source(range(0), width), source(range(1), height));
-        frames.iter().all(|frame| {
-            rows.clone().all(|y| {
-                columns
-                    .clone()
-                    .all(|x| frame[(y * width + x) * 4 + 3] == 255)
-            })
-        })
+        if columns.is_empty() || rows.is_empty() {
+            return true;
+        }
+        let query = |prefix: &[u32]| {
+            let stride = width + 1;
+            // Grouped so neither difference underflows: each is a non-negative count of the
+            // rows' texels left of `columns.end` and of `columns.start`, and the first covers the second.
+            let non_opaque = (prefix[rows.end * stride + columns.end]
+                - prefix[rows.start * stride + columns.end])
+                - (prefix[rows.end * stride + columns.start]
+                    - prefix[rows.start * stride + columns.start]);
+            non_opaque == 0
+        };
+        if let Some(slot) = self.alpha_prefix.get(layer as usize) {
+            let prefix = slot.get_or_init(|| build_non_opaque_prefix(frames, width, height));
+            query(prefix)
+        } else {
+            query(&build_non_opaque_prefix(frames, width, height))
+        }
     }
     /// Lay every layer out at one size: the largest texture's (resource packs
     /// may ship 32x, 64x... textures, like vanilla's stitched atlas), rounded
@@ -717,13 +743,19 @@ impl Sprites {
         self.lay_out(false);
     }
     fn lay_out(&mut self, pixels: bool) {
-        // Prefetched textures nothing inserted.
+        let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
+        self.lay_out_with_budget(pixels, budget);
+    }
+    fn lay_out_with_budget(&mut self, pixels: bool, budget: u64) {
+        // Prefetched textures nothing inserted, and baking-time alpha tables.
         self.ready = Default::default();
         self.ready_bytes = 0;
+        for slot in &mut self.alpha_prefix {
+            *slot = std::sync::OnceLock::new();
+        }
         let layers = self.native.len().max(1) as u64;
         let largest = self.native.iter().map(|n| n.0).max().unwrap_or(SPRITE_SIZE);
         self.minimum_size = self.native.iter().map(|n| n.0).min().unwrap_or(SPRITE_SIZE);
-        let budget = TEXTURE_BUDGET.load(std::sync::atomic::Ordering::Relaxed);
         let size = side_within_mipped(largest, layers, budget);
         if pixels {
             log::info!(
@@ -733,8 +765,9 @@ impl Sprites {
         }
         if !pixels {
             self.pixels = Vec::new();
+            self.oversized_pixels.clear();
             self.animations = Vec::new();
-            self.pbr = Vec::new();
+            self.pbr.clear();
             self.size = size;
             return;
         }
@@ -742,16 +775,31 @@ impl Sprites {
         let layer_bytes = size as usize * size as usize * 4;
         self.pixels.clear();
         self.pixels.reserve_exact(layer_count * layer_bytes);
+        self.oversized_pixels.clear();
         // Only the frame each layer shows first is made at the layers' size, streamed directly
-        // into `self.pixels` without intermediate per-layer allocations. Animations keep their
-        // frames as decoded (shared, not copied); the animator makes them at its own edge and
-        // charges what it builds first (`gfx::animate`).
+        // into `self.pixels` without intermediate per-layer allocations. Layers whose native edge
+        // exceeds the chosen array edge keep their native first frame in `self.oversized_pixels`
+        // for CPU pixel readback (`block_sprites::sprite_pixels`). Animations keep their frames as
+        // decoded (shared, not copied); the animator makes them at its own edge and charges what
+        // it builds first (`gfx::animate`).
         for (layer, (from, frames, initial)) in self.native.iter().enumerate() {
             let frame = &frames[*initial];
             match self.shapes.get(&(layer as u32)) {
-                Some(&[w, h]) => region_layer_into(frame, w, [0, 0, w, h], size, &mut self.pixels),
+                Some(&[w, h]) => {
+                    region_layer_into(frame, w, [0, 0, w, h], size, &mut self.pixels);
+                    if *from > size {
+                        let mut native = Vec::with_capacity(*from as usize * *from as usize * 4);
+                        region_layer_into(frame, w, [0, 0, w, h], *from, &mut native);
+                        self.oversized_pixels.insert(layer as u32, native);
+                    }
+                }
                 None if *from == size => self.pixels.extend_from_slice(frame),
-                None => resample_into(frame, *from, size, &mut self.pixels),
+                None => {
+                    resample_into(frame, *from, size, &mut self.pixels);
+                    if *from > size {
+                        self.oversized_pixels.insert(layer as u32, frame.clone());
+                    }
+                }
             }
         }
         for animation in &mut self.animations {
@@ -762,7 +810,7 @@ impl Sprites {
         self.size = size;
         self.normals.clear();
         self.specular.clear();
-        let largest_map = self.pbr.iter().flatten().flatten().map(|m| m.0).max();
+        let largest_map = self.pbr.values().flatten().flatten().map(|m| m.0).max();
         self.pbr_size = largest_map.map_or(SPRITE_SIZE, |l| {
             pbr_side(
                 l,
@@ -779,17 +827,18 @@ impl Sprites {
             // into pre-reserved buffers. Animations share the companion frames as stored without
             // moving `self.pbr` out, so repeated layouts keep every map aligned with its layer.
             let map_layer_bytes = pbr_size as usize * pbr_size as usize * 4;
-            self.normals.reserve_exact(self.pbr.len() * map_layer_bytes);
-            self.specular
-                .reserve_exact(self.pbr.len() * map_layer_bytes);
-            for (layer, maps) in self.pbr.iter().enumerate() {
+            self.normals.reserve_exact(layer_count * map_layer_bytes);
+            self.specular.reserve_exact(layer_count * map_layer_bytes);
+            let no_maps: [Option<(u32, Arc<Vec<Vec<u8>>>)>; 2] = [None, None];
+            for (layer, (_, _, initial)) in self.native.iter().enumerate() {
+                let maps = self.pbr.get(&(layer as u32)).unwrap_or(&no_maps);
                 for (map, (out, none)) in maps.iter().zip([
                     (&mut self.normals, FLAT_NORMAL),
                     (&mut self.specular, NO_SPECULAR),
                 ]) {
                     match map {
                         Some((from, frames)) => {
-                            let initial = self.native[layer].2 % frames.len();
+                            let initial = *initial % frames.len();
                             resample_into(&frames[initial], *from, pbr_size, out);
                         }
                         None => {
@@ -805,11 +854,12 @@ impl Sprites {
                 }
             }
             for animation in &mut self.animations {
-                if let Some(maps) = self.pbr.get(animation.layer as usize) {
-                    animation.materials = maps
+                animation.materials = match self.pbr.get(&animation.layer) {
+                    Some(maps) => maps
                         .each_ref()
-                        .map(|map| map.as_ref().map(|(_, frames)| Arc::clone(frames)));
-                }
+                        .map(|map| map.as_ref().map(|(_, frames)| Arc::clone(frames))),
+                    None => [None, None],
+                };
             }
         } else {
             for animation in &mut self.animations {
@@ -820,10 +870,21 @@ impl Sprites {
     /// [`Sprites::insert`] without the missing-texture fallback: a file that doesn't load is an
     /// error, and nothing is added.
     pub fn try_insert(&mut self, name: &str) -> Result<u32> {
+        // A name an earlier `insert` recorded the missing texture for did not load, even
+        // though `layers` now holds a layer for it.
+        if self.failed.contains(name) || self.dropped.contains(name) {
+            return Err(format!("{name} did not load").into());
+        }
         match self.layers.get(name) {
             Some(layer) => Ok(*layer),
             None => self.load(name, None),
         }
+    }
+    /// The names whose layer is the missing texture's, failed loads and capacity drops alike:
+    /// callers that must refuse an unloaded sprite (a fluid look's) read this instead of
+    /// trusting [`Sprites::layers`] alone.
+    pub fn missing_sprites(&self) -> std::collections::HashSet<String> {
+        self.failed.union(&self.dropped).cloned().collect()
     }
     /// Load a sprite id or resource file only when its PNG fits the byte limit,
     /// including cached layers. The checked bytes are reused when decoding.
@@ -871,6 +932,7 @@ impl Sprites {
         match loaded {
             Ok(layer) => Ok(layer),
             Err(e) => {
+                self.failed.insert(name.to_owned());
                 // `MissingTextureAtlasSprite.getLocation()`: vanilla models name the
                 // missing texture on purpose (block/air.json's particle), #853.
                 if name != "minecraft:missingno" {
@@ -902,11 +964,36 @@ impl Sprites {
             .collect();
         let layer = u32::try_from(self.native.len())?;
         self.opaque.push(true);
-        self.pbr.push([None, None]);
         self.translucent.push(false);
         self.mips.push(crate::mipmap::Settings::default());
         self.native.push((SPRITE_SIZE, Arc::new(vec![frame]), 0));
+        self.alpha_prefix.push(std::sync::OnceLock::new());
         self.native_charges.push(0);
+        Ok(layer)
+    }
+    /// A solid `SPRITE_SIZE` x `SPRITE_SIZE` opaque white layer registered under `name`, added on
+    /// first use. Used when a fluid look has no sprite and needs a flat tinted block-array layer.
+    pub fn insert_flat(&mut self, name: &str) -> Result<u32> {
+        // Only a layer this made is the flat layer: a resource texture under the same name
+        // keeps its own layer and must not supply the synthetic white frame.
+        if let Some(&layer) = self.flat_layers.get(name) {
+            return Ok(layer);
+        }
+        let layer = if self.full() {
+            self.failed.insert(name.to_owned());
+            self.overflow_layer()
+        } else {
+            let frame = vec![255u8; (SPRITE_SIZE * SPRITE_SIZE * 4) as usize];
+            let layer = u32::try_from(self.native.len())?;
+            self.opaque.push(true);
+            self.translucent.push(false);
+            self.mips.push(crate::mipmap::Settings::default());
+            self.native.push((SPRITE_SIZE, Arc::new(vec![frame]), 0));
+            self.native_charges.push(0);
+            self.flat_layers.insert(name.to_owned(), layer);
+            layer
+        };
+        self.layers.insert(name.to_owned(), layer);
         Ok(layer)
     }
     /// Whether one more layer would pass [`max_layers`] (keeping room for the shared missing
@@ -1209,6 +1296,9 @@ impl Sprites {
         let old_frames = Arc::clone(&self.native[l].1);
         let old_charge = std::mem::take(&mut self.native_charges[l]);
         self.native[l] = self.native[s].clone();
+        if let Some(slot) = self.alpha_prefix.get_mut(l) {
+            *slot = std::sync::OnceLock::new();
+        }
         match self.shapes.get(&source).copied() {
             Some(shape) => self.shapes.insert(layer, shape),
             None => self.shapes.remove(&layer),
@@ -1216,7 +1306,11 @@ impl Sprites {
         self.opaque[l] = self.opaque[s];
         self.translucent[l] = self.translucent[s];
         self.mips[l] = self.mips[s];
-        self.pbr[l] = self.pbr[s].clone();
+        if let Some(maps) = self.pbr.get(&source).cloned() {
+            self.pbr.insert(layer, maps);
+        } else {
+            self.pbr.remove(&layer);
+        }
         self.animations.retain(|a| a.layer != layer);
         if old_charge > 0 {
             if let Some(other) = self
@@ -1541,15 +1635,45 @@ impl Sprites {
         self.mips.push(settings);
         self.opaque.push(opaque);
         self.translucent.push(translucent);
-        self.pbr.push(pbr);
+        if pbr.iter().any(Option::is_some) {
+            self.pbr.insert(layer, pbr);
+        }
         self.layers.insert(name.to_owned(), layer);
         self.native.push((side, frames, initial));
+        self.alpha_prefix.push(std::sync::OnceLock::new());
         self.native_charges.push(bytes);
         if frame_size != [side, side] {
             self.shapes.insert(layer, frame_size);
         }
         Ok(layer)
     }
+}
+
+/// `(width + 1) x (height + 1)` summed-area table counting texels with alpha < 255 in any frame.
+fn build_non_opaque_prefix(frames: &[Vec<u8>], width: usize, height: usize) -> Box<[u32]> {
+    let stride = width + 1;
+    let mut prefix = vec![0u32; (height + 1) * stride];
+    for frame in frames {
+        for y in 0..height {
+            let row = (y + 1) * stride + 1;
+            let src = y * width * 4;
+            for x in 0..width {
+                if frame[src + x * 4 + 3] != 255 {
+                    prefix[row + x] = 1;
+                }
+            }
+        }
+    }
+    for y in 1..=height {
+        let row = y * stride;
+        let prev = (y - 1) * stride;
+        let mut row_sum = 0u32;
+        for x in 1..=width {
+            row_sum += prefix[row + x];
+            prefix[row + x] = prefix[prev + x] + row_sum;
+        }
+    }
+    prefix.into_boxed_slice()
 }
 
 /// Most frames one animated sprite may be cut into. Real sheets have a few hundred (the largest
@@ -1891,7 +2015,7 @@ mod tests {
                 (SPRITE_SIZE, Arc::clone(&native), 1),
                 (8, Arc::clone(&smaller), 0),
             ],
-            pbr: vec![[None, None], [None, None]],
+            pbr: BTreeMap::new(),
             animations: vec![
                 test_frames(0, pixels.clone(), metadata),
                 test_frames(1, smaller.as_ref().clone(), metadata),
@@ -1974,13 +2098,13 @@ mod tests {
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
                 (SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0),
             ],
-            pbr: vec![
+            pbr: BTreeMap::from([(
+                0,
                 [
                     Some((16, Arc::new(vec![[9, 8, 7, 6].repeat(16 * 16)]))),
                     None,
                 ],
-                [None, None],
-            ],
+            )]),
             ..Default::default()
         };
         sprites.finish();
@@ -2005,13 +2129,16 @@ mod tests {
                 (16, Arc::new(vec![vec![0; 16 * 16 * 4]; 4]), 2),
                 (128, Arc::new(vec![vec![0; 128 * 128 * 4]]), 0),
             ],
-            pbr: vec![
-                [None, Some((16, Arc::new(maps.clone())))],
-                [
-                    None,
-                    Some((128, Arc::new(vec![[7, 7, 7, 255].repeat(128 * 128)]))),
-                ],
-            ],
+            pbr: BTreeMap::from([
+                (0, [None, Some((16, Arc::new(maps.clone())))]),
+                (
+                    1,
+                    [
+                        None,
+                        Some((128, Arc::new(vec![[7, 7, 7, 255].repeat(128 * 128)]))),
+                    ],
+                ),
+            ]),
             animations: vec![test_frames(
                 0,
                 vec![vec![0; 16 * 16 * 4]; 4],
@@ -2040,10 +2167,13 @@ mod tests {
         assert_eq!(side(64), 64);
         let mut sprites = Sprites {
             native: vec![(16, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0)],
-            pbr: vec![[
-                Some((64, Arc::new(vec![[9, 8, 7, 6].repeat(64 * 64)]))),
-                None,
-            ]],
+            pbr: BTreeMap::from([(
+                0,
+                [
+                    Some((64, Arc::new(vec![[9, 8, 7, 6].repeat(64 * 64)]))),
+                    None,
+                ],
+            )]),
             ..Default::default()
         };
         sprites.finish();
@@ -2114,7 +2244,7 @@ mod tests {
     fn textures_without_labpbr_maps_keep_none() {
         let mut sprites = Sprites {
             native: vec![(SPRITE_SIZE, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0)],
-            pbr: vec![[None, None]],
+            pbr: BTreeMap::new(),
             ..Default::default()
         };
         sprites.finish();
@@ -2710,10 +2840,13 @@ mod tests {
         let normal_1 = vec![[70, 80, 90, 255].repeat(16 * 16)];
         let mut sprites = Sprites {
             native: vec![(16, Arc::new(vec![vec![0; 16 * 16 * 4]; 2]), 1)],
-            pbr: vec![[
-                Some((16, Arc::new(normal_0.clone()))),
-                Some((16, Arc::new(spec_0.clone()))),
-            ]],
+            pbr: BTreeMap::from([(
+                0,
+                [
+                    Some((16, Arc::new(normal_0.clone()))),
+                    Some((16, Arc::new(spec_0.clone()))),
+                ],
+            )]),
             animations: vec![test_frames(
                 0,
                 vec![vec![0; 16 * 16 * 4]; 2],
@@ -2734,7 +2867,7 @@ mod tests {
             .push((16, Arc::new(vec![vec![0; 16 * 16 * 4]]), 0));
         sprites
             .pbr
-            .push([Some((16, Arc::new(normal_1.clone()))), None]);
+            .insert(1, [Some((16, Arc::new(normal_1.clone()))), None]);
         sprites.finish();
         let layer_bytes = 16 * 16 * 4;
         assert_eq!(sprites.normals.len(), 2 * layer_bytes);
@@ -3100,7 +3233,7 @@ mod png_size_tests {
         let mut sprites = super::Sprites {
             native: vec![(2048, native.clone(), 0)],
             shapes: std::collections::HashMap::from([(0, [2048, 1])]),
-            pbr: vec![[None, None]],
+            pbr: std::collections::BTreeMap::new(),
             animations: vec![super::test_frames(0, frames, r#"{"frametime":1}"#)],
             ..Default::default()
         };
@@ -3235,5 +3368,278 @@ mod png_size_tests {
             error.to_string().contains("16385x16384 PNG is larger"),
             "{error}"
         );
+    }
+
+    #[test]
+    fn insert_flat_registers_an_opaque_white_layer_once() {
+        let mut sprites = super::Sprites::default();
+        let first = sprites
+            .insert_flat(crate::fluid_render::FLAT_SPRITE)
+            .unwrap();
+        let second = sprites
+            .insert_flat(crate::fluid_render::FLAT_SPRITE)
+            .unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            sprites.layers.get(crate::fluid_render::FLAT_SPRITE),
+            Some(&first)
+        );
+        assert_eq!(sprites.native.len(), 1);
+        assert_eq!(sprites.native[0].0, super::SPRITE_SIZE);
+        assert!(sprites.opaque[0]);
+        assert!(!sprites.translucent[0]);
+        assert!(sprites.native[0].1[0].iter().all(|&b| b == 255));
+    }
+
+    /// `insert` stands in the missing texture for a name that does not load, and that layer
+    /// must not pass as a loaded sprite afterwards: `try_insert` refuses it and the name is
+    /// among the missing sprites.
+    #[test]
+    fn a_failed_load_is_not_a_loaded_sprite_for_try_insert() {
+        let mut sprites = super::Sprites::default();
+        let layer = sprites.insert("demo:block/oil").unwrap();
+        assert_eq!(sprites.layers["demo:block/oil"], layer);
+        assert!(sprites.try_insert("demo:block/oil").is_err());
+        assert!(sprites.missing_sprites().contains("demo:block/oil"));
+    }
+
+    /// A resource texture shipped under the flat name keeps its own layer: `insert_flat`
+    /// registers its synthetic white layer instead of reusing those pixels.
+    #[test]
+    fn insert_flat_never_reuses_a_resource_texture_under_its_name() {
+        use horizon_assets::resource_source::Resource;
+        let name = crate::fluid_render::FLAT_SPRITE;
+        let path = crate::atlas_sources::texture_resource(name, "textures");
+        let mut sprites = super::Sprites::new(super::ResourceSource::indexed(
+            [(
+                path,
+                Resource::bytes(png_of(16, 16, &vec![9u8; 16 * 16 * 4])),
+            )]
+            .into_iter()
+            .collect(),
+        ));
+        let resource = sprites.try_insert(name).unwrap();
+        assert_eq!(sprites.native[resource as usize].1[0][0], 9);
+        let flat = sprites.insert_flat(name).unwrap();
+        assert_ne!(flat, resource);
+        assert_eq!(sprites.layers[name], flat);
+        assert!(sprites.native[flat as usize].1[0].iter().all(|&b| b == 255));
+        assert_eq!(sprites.insert_flat(name).unwrap(), flat);
+    }
+
+    #[test]
+    fn oversized_sprites_retain_native_pixels_while_normal_packs_stay_unchanged() {
+        let oversized_32 = pattern(32, 32);
+        let normal_16 = pattern(16, 16);
+        let non_square_32x16 = pattern(32, 16);
+        let mut sprites = super::Sprites {
+            native: vec![
+                (32, std::sync::Arc::new(vec![oversized_32.clone()]), 0),
+                (16, std::sync::Arc::new(vec![normal_16.clone()]), 0),
+                (32, std::sync::Arc::new(vec![non_square_32x16.clone()]), 0),
+            ],
+            shapes: std::collections::HashMap::from([(2, [32, 16])]),
+            pbr: std::collections::BTreeMap::new(),
+            ..Default::default()
+        };
+        let at = |layer| crate::block_sprites::SpriteRef {
+            array: 0,
+            layer,
+            animated: false,
+            cutout: false,
+        };
+
+        // Budget small enough that `side_within_mipped` chooses 16 px for 3 layers:
+        // 32x32 and 32x16 exceed the array edge, 16x16 fits.
+        sprites.lay_out_with_budget(true, 3 * 16 * 16 * 4 * 2);
+        assert_eq!(sprites.size, 16);
+        assert_eq!(sprites.pixels.len(), 3 * 16 * 16 * 4);
+        assert!(sprites.oversized_pixels.contains_key(&0));
+        assert!(!sprites.oversized_pixels.contains_key(&1));
+        assert!(sprites.oversized_pixels.contains_key(&2));
+
+        let req = [at(0), at(1), at(2)];
+        let got = crate::block_sprites::sprite_pixels(
+            &sprites.pixels,
+            &sprites.oversized_pixels,
+            sprites.size,
+            u32::MAX,
+            &req,
+        );
+        assert_eq!(got[0].as_deref(), Some(oversized_32.as_slice()));
+        assert_eq!(got[1].as_deref(), Some(normal_16.as_slice()));
+        let mut expected_non_square = Vec::new();
+        super::region_layer_into(
+            &non_square_32x16,
+            32,
+            [0, 0, 32, 16],
+            32,
+            &mut expected_non_square,
+        );
+        assert_eq!(got[2].as_deref(), Some(expected_non_square.as_slice()));
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &req,
+            ),
+            (32 * 32 * 4 + 16 * 16 * 4 + 32 * 32 * 4) as u64
+        );
+
+        // With enough budget, the array edge is 32 px: nothing is oversized and readback uses the
+        // array-edge squares.
+        sprites.lay_out_with_budget(true, super::DEFAULT_TEXTURE_BUDGET);
+        assert_eq!(sprites.size, 32);
+        assert!(sprites.oversized_pixels.is_empty());
+        let normal_pack = crate::block_sprites::sprite_pixels(
+            &sprites.pixels,
+            &sprites.oversized_pixels,
+            sprites.size,
+            u32::MAX,
+            &req,
+        );
+        assert_eq!(normal_pack[0].as_deref(), Some(oversized_32.as_slice()));
+        assert_eq!(normal_pack[1].as_ref().map(Vec::len), Some(32 * 32 * 4));
+        assert_eq!(
+            normal_pack[2].as_deref(),
+            Some(expected_non_square.as_slice())
+        );
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &req,
+            ),
+            (3 * 32 * 32 * 4) as u64
+        );
+
+        // Server / no-pixel layout drops retained oversized frames too.
+        sprites.lay_out_with_budget(false, 3 * 16 * 16 * 4 * 2);
+        assert!(sprites.oversized_pixels.is_empty());
+        assert_eq!(
+            crate::block_sprites::sprite_pixels(
+                &sprites.pixels,
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &[at(0)],
+            ),
+            [None]
+        );
+        assert_eq!(
+            crate::block_sprites::sprite_pixel_bytes(
+                sprites.pixels.len(),
+                &sprites.oversized_pixels,
+                sprites.size,
+                u32::MAX,
+                &[at(0)],
+            ),
+            0
+        );
+    }
+
+    #[test]
+    fn region_opaque_matches_texel_scan_across_frames_and_shapes() {
+        use std::sync::Arc;
+        let mut sprites = super::Sprites::default();
+
+        // Layer 0: 16x16 animated with holes in different frames at (2, 3) and (12, 11).
+        let mut f0 = vec![255u8; 16 * 16 * 4];
+        f0[(3 * 16 + 2) * 4 + 3] = 0;
+        let mut f1 = vec![255u8; 16 * 16 * 4];
+        f1[(11 * 16 + 12) * 4 + 3] = 128;
+        sprites.opaque.push(false);
+        sprites.translucent.push(true);
+        sprites.mips.push(crate::mipmap::Settings::default());
+        sprites
+            .native
+            .push((16, Arc::new(vec![f0.clone(), f1.clone()]), 0));
+        sprites.alpha_prefix.push(std::sync::OnceLock::new());
+        sprites.native_charges.push(0);
+
+        // Layer 1: non-square 16x8 (`shapes = [16, 8]`) with a hole at (14, 6).
+        let mut rect = vec![255u8; 16 * 8 * 4];
+        rect[(6 * 16 + 14) * 4 + 3] = 0;
+        sprites.opaque.push(false);
+        sprites.translucent.push(false);
+        sprites.mips.push(crate::mipmap::Settings::default());
+        sprites.native.push((16, Arc::new(vec![rect.clone()]), 0));
+        sprites.alpha_prefix.push(std::sync::OnceLock::new());
+        sprites.native_charges.push(0);
+        sprites.shapes.insert(1, [16, 8]);
+
+        // Layer 2: opaque 16x16 for the `show_as` invalidation check below.
+        let solid = vec![255u8; 16 * 16 * 4];
+        sprites.opaque.push(false);
+        sprites.translucent.push(false);
+        sprites.mips.push(crate::mipmap::Settings::default());
+        sprites.native.push((16, Arc::new(vec![solid]), 0));
+        sprites.alpha_prefix.push(std::sync::OnceLock::new());
+        sprites.native_charges.push(0);
+
+        let linear_scan = |layer: u32, uv: &[[f32; 2]; 4]| -> bool {
+            let (side, frames, _) = &sprites.native[layer as usize];
+            let [width, height] = sprites.shapes.get(&layer).copied().unwrap_or([*side; 2]);
+            let side = *side as usize;
+            let (width, height) = (width as usize, height as usize);
+            let range = |axis: usize| {
+                let lo = uv.iter().map(|p| p[axis]).fold(f32::INFINITY, f32::min);
+                let hi = uv.iter().map(|p| p[axis]).fold(f32::NEG_INFINITY, f32::max);
+                let clamp = |v: f32| (v.max(0.0) as usize).min(side);
+                clamp((lo * side as f32).floor())..clamp((hi * side as f32).ceil())
+            };
+            let source = |r: std::ops::Range<usize>, extent: usize| match r.is_empty() {
+                true => 0..0,
+                false => {
+                    let map = |i: usize| (i as u64 * extent as u64 / side as u64) as usize;
+                    map(r.start)..map(r.end - 1) + 1
+                }
+            };
+            let (cols, rows) = (source(range(0), width), source(range(1), height));
+            frames.iter().all(|frame| {
+                rows.clone()
+                    .all(|y| cols.clone().all(|x| frame[(y * width + x) * 4 + 3] == 255))
+            })
+        };
+
+        let uv_box = |u0: f32, v0: f32, u1: f32, v1: f32| [[u0, v0], [u1, v0], [u1, v1], [u0, v1]];
+        let cases = [
+            uv_box(0.0, 0.0, 1.0, 1.0),
+            uv_box(0.0, 0.0, 0.5, 0.5),
+            uv_box(0.5, 0.0, 1.0, 0.5),
+            uv_box(0.5, 0.5, 1.0, 1.0),
+            uv_box(0.0, 0.5, 0.5, 1.0),
+            uv_box(2.0 / 16.0, 3.0 / 16.0, 3.0 / 16.0, 4.0 / 16.0),
+            uv_box(3.0 / 16.0, 3.0 / 16.0, 4.0 / 16.0, 4.0 / 16.0),
+            uv_box(0.5, 0.5, 0.5, 0.5),
+            // A hole above-left of the box, which `D - B - C + A` underflowed on.
+            uv_box(4.0 / 16.0, 4.0 / 16.0, 8.0 / 16.0, 8.0 / 16.0),
+        ];
+        for layer in [0u32, 1u32] {
+            for uv in &cases {
+                assert_eq!(
+                    sprites.region_opaque(layer, uv),
+                    linear_scan(layer, uv),
+                    "layer {layer} uv {uv:?}"
+                );
+            }
+        }
+        assert!(sprites.alpha_prefix[0].get().is_some());
+        assert!(sprites.alpha_prefix[1].get().is_some());
+
+        // `finish` drops the tables and later queries rebuild them.
+        sprites.lay_out_with_budget(true, super::DEFAULT_TEXTURE_BUDGET);
+        assert!(sprites.alpha_prefix[0].get().is_none());
+        assert!(!sprites.region_opaque(0, &uv_box(0.0, 0.0, 0.5, 0.5)));
+        assert!(sprites.region_opaque(0, &uv_box(0.5, 0.0, 1.0, 0.5)));
+
+        // `show_as` drops the cached table when a layer's pixels change.
+        sprites.show_as(0, 2);
+        assert!(sprites.alpha_prefix[0].get().is_none());
+        assert!(sprites.region_opaque(0, &uv_box(0.0, 0.0, 1.0, 1.0)));
     }
 }

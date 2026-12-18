@@ -69,10 +69,12 @@ impl ModFeature for FeatureAdapter {
             .ok_or("the placing world has no block registry")?;
         let worker = WorkerResources::shared(registry)
             .map_err(|_| "the placing world's mod block states are not bound yet")?;
+        let biome_keys = worker.biome_keys();
         let mut context = Placing {
             world,
             random: Draws(random),
             worker: &worker,
+            biome_keys,
             config: &self.config,
             owner: self.owner,
         };
@@ -119,9 +121,6 @@ fn unbacked(warned: &AtomicBool, owner: Owner, what: &str) {
         );
     }
 }
-static DIMENSION_WARNED: AtomicBool = AtomicBool::new(false);
-static BIOME_WARNED: AtomicBool = AtomicBool::new(false);
-static FLAGS_WARNED: AtomicBool = AtomicBool::new(false);
 static BLOCK_ENTITY_WARNED: AtomicBool = AtomicBool::new(false);
 
 /// The engine's feature world, as a [`FeatureContext`].
@@ -129,6 +128,7 @@ struct Placing<'a> {
     world: &'a mut dyn ModFeatureWorld,
     random: Draws<'a>,
     worker: &'a WorkerResources,
+    biome_keys: Option<Arc<mod_api::__private::BiomeKeys>>,
     config: &'a DatapackEntry,
     owner: Owner,
 }
@@ -152,8 +152,7 @@ impl FeatureContext for Placing<'_> {
         self.world.seed()
     }
     fn dimension(&mut self) -> Option<&str> {
-        unbacked(&DIMENSION_WARNED, self.owner, "the dimension id");
-        None
+        self.world.dimension()
     }
     fn state(&self, block: BlockKey) -> BlockState {
         self.worker.state(block)
@@ -175,23 +174,20 @@ impl FeatureContext for Placing<'_> {
         let name = mod_api::__private::with_tag_name(tag, |name| name.map(str::to_owned))?;
         self.world.block_in_tag(pos, &name)
     }
-    fn biome(&mut self, _: [i32; 3]) -> Option<BiomeKey> {
-        unbacked(&BIOME_WARNED, self.owner, "the biome at a position");
-        None
+    fn biome(&mut self, pos: [i32; 3]) -> Option<BiomeKey> {
+        let name = self.world.biome(pos)?;
+        self.biome_keys.as_deref()?.key(name)
+    }
+    fn noise_biome_is(&mut self, quart: [i32; 3], id: &str) -> Option<bool> {
+        self.world.noise_biome_is(quart, id)
+    }
+    fn sea_level(&mut self) -> Option<i32> {
+        self.world.sea_level()
     }
     fn ensure_can_write(&mut self, pos: [i32; 3]) -> bool {
         self.world.ensure_can_write(pos)
     }
     fn set_block(&mut self, pos: [i32; 3], state: BlockState, flags: BlockUpdateFlags) -> bool {
-        let feature_flags = BlockUpdateFlags::NEIGHBORS | BlockUpdateFlags::CLIENTS;
-        if flags.bits() != feature_flags.bits() {
-            unbacked(
-                &FLAGS_WARNED,
-                self.owner,
-                "a block write with flags other than NEIGHBORS | CLIENTS",
-            );
-            return false;
-        }
         let Ok(state) = self.worker.index.to_engine(state) else {
             return false;
         };
