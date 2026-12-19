@@ -5,6 +5,9 @@ use horizon_core::nbt::Tag;
 use horizon_core::provenance::{StackId, in_disk_codec};
 use std::sync::Arc;
 
+pub use crate::item_json::{
+    ItemJsonCodecError, item_from_json, item_from_json_with, item_to_json, item_to_json_with,
+};
 pub use horizon_core::provenance::STACK_ID_NBT_KEY;
 
 pub(crate) fn encode_stack_id(entries: &mut Vec<(&'static str, Tag)>, id: StackId, disk: bool) {
@@ -23,7 +26,7 @@ pub(crate) fn decode_stack_id(tag: &Tag, disk: bool) -> StackId {
 
 /// Canonicalize the saved forms of `BlockPredicate.CODEC` and the identifiers
 /// in `attribute_modifiers` on the fresh ItemStack save.
-fn canonical_saved_components(components: &mut Tag) {
+pub(crate) fn canonical_saved_components(components: &mut Tag) {
     for key in [
         "minecraft:can_break",
         "minecraft:can_place_on",
@@ -264,7 +267,8 @@ fn decode_persistent_item<'a>(
     let canonical = match (saved, prototype(&id)) {
         (Some(Tag::Compound(patch)), Some(prototype)) => {
             let mut patch = patch.clone();
-            crate::item_data::prototype_patch(&mut patch, prototype).then_some(Tag::Compound(patch))
+            crate::item_data::prototype_patch_for_item(&id, &mut patch, prototype)
+                .then_some(Tag::Compound(patch))
         }
         _ => None,
     };
@@ -297,7 +301,8 @@ pub(crate) fn decode_item<'a>(
     let canonical = match (saved, prototype(&id)) {
         (Some(Tag::Compound(patch)), Some(prototype)) => {
             let mut patch = patch.clone();
-            crate::item_data::prototype_patch(&mut patch, prototype).then_some(Tag::Compound(patch))
+            crate::item_data::prototype_patch_for_item(&id, &mut patch, prototype)
+                .then_some(Tag::Compound(patch))
         }
         _ => None,
     };
