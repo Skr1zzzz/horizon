@@ -32,6 +32,7 @@ struct Level {
     stations: StationData,
     facts: BlockFacts,
     world: World,
+    item_areas: ItemAreas,
     /// How many pickups ran the thrower's reward.
     rewards: u32,
     /// What the picking villager carried when each reward ran: the stack
@@ -101,8 +102,10 @@ impl Level {
                 woods: Default::default(),
                 sign_texts: Default::default(),
                 experience: Default::default(),
+                contacts: Default::default(),
             },
             world: World::new(BlockStateId(0), 0),
+            item_areas: ItemAreas::default(),
             rewards: 0,
             carried_at_reward: Vec::new(),
             reward: 0,
@@ -146,6 +149,7 @@ fn villager_type() -> Arc<MobType> {
         max_head_x_rot: 40.0,
         max_head_y_rot: 75.0,
         ambient_interval: 80,
+        spawn_reinforcements: 0.0,
         flags: Default::default(),
         model: Arc::new(Part {
             name: "root".into(),
@@ -177,6 +181,7 @@ impl MobLevel for Level {
             stations: &self.stations,
             facts: &self.facts,
             world: &mut self.world,
+            item_areas: &mut self.item_areas,
         }
     }
     fn mobs(&self) -> &[Mob] {
@@ -318,7 +323,7 @@ impl VillagerLevel for Level {
     fn mob_joined(&mut self, _: usize, _: bool) {
         unreachable!()
     }
-    fn biome_facts(&self, _: i32, _: i32, _: i32) -> spawning::BiomeFacts {
+    fn biome_villager_type(&self, _: [i32; 3]) -> VillagerType {
         unreachable!()
     }
     fn spawn_mob_raw(&mut self, _: &str, _: [f64; 3], _: bool) -> Option<u32> {
@@ -342,7 +347,10 @@ impl VillagerLevel for Level {
     fn compost_items(&mut self, _: usize, _: [i32; 3]) {
         unreachable!()
     }
-    fn hurt_by_player_uuid(&self, _: u32) -> Option<[i32; 4]> {
+    fn building_blocker_boxes(&self) -> Vec<Aabb> {
+        unreachable!()
+    }
+    fn hurt_by_uuid(&mut self, _: u32, _: Who) -> Option<[i32; 4]> {
         unreachable!()
     }
     fn player_uuid_of(&self, _: Option<u32>) -> Option<[i32; 4]> {
