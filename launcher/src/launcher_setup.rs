@@ -12,6 +12,7 @@ impl Launcher {
     pub(crate) fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
         let migration_error = instances::absorb_held_selection().err();
         horizon_launcher::game_shader_api::draws_here();
+        horizon_launcher::native_status::draws_here();
         horizon_launcher::storage::eviction::cleanup_after_start();
         let (tx, rx) = channel();
         let appearance = cx.observe_window_appearance(window, |this, window, cx| {
@@ -20,9 +21,10 @@ impl Launcher {
         });
         let window_handle = window.window_handle();
         cx.spawn(async move |this, cx| loop {
-            cx.background_executor()
-                .timer(Duration::from_millis(80))
-                .await;
+            // Every 80 ms, or at once when a start hands the game over (`play_step::send_now`).
+            let tick = cx.background_executor().timer(Duration::from_millis(80));
+            let woken = play_step::waker().notified();
+            futures_util::future::select(std::pin::pin!(tick), std::pin::pin!(woken)).await;
             if this
                 .update(cx, |this, cx| this.drain(window_handle, cx))
                 .is_err()
@@ -42,7 +44,7 @@ impl Launcher {
                     if s.partner_hidden || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE {
                         return false;
                     }
-                    // On screen on every page: the card in the sidebar, the banner on Servers.
+                    // Count while the launcher is open so the Servers page banner can be hidden.
                     s.partner_seen_secs += 10;
                     if s.partner_seen_secs % 60 == 0
                         || s.partner_seen_secs >= partner::SEEN_BEFORE_HIDE
@@ -77,6 +79,31 @@ impl Launcher {
         {
             std::thread::spawn(|| {
                 let _ = horizon_launcher::desktop::repair(backend::exe_path());
+            });
+        }
+        // macOS: the .dmg only puts Horizon.app in Applications, so Terminal can't find
+        // `horizon-launcher`. Link it into ~/.local/bin and the shell's PATH (`cli_path`),
+        // unless the player turned that off. Only from the app bundle: a test or development
+        // binary leaves the real home alone.
+        #[cfg(target_os = "macos")]
+        if settings.cli_path() && backend::app_bundle(backend::exe_path()).is_some() {
+            std::thread::spawn(|| {
+                if !Settings::load().cli_path() {
+                    // Turned off since this start read it: install nothing.
+                    return;
+                }
+                if let Ok(installed) = horizon_launcher::cli_path::install(backend::exe_path()) {
+                    if !Settings::load().cli_path() {
+                        // Turned off while this worker ran: the player's last choice wins.
+                        let _ = horizon_launcher::cli_path::remove();
+                        return;
+                    }
+                    if installed.startup.is_some() {
+                        crate::glass_toast::say(tr(
+                            "horizon-launcher is now in Terminal: turn it off in Settings › About.",
+                        ));
+                    }
+                }
             });
         }
         let installed = backend::installed();
@@ -182,6 +209,8 @@ impl Launcher {
             pending_consent: None,
             consent_error: None,
             native_for: None,
+            native_failed_request: None,
+            native_tools_install: None,
             native_built_mods: Vec::new(),
             rooms: Default::default(),
             native_builds: Default::default(),
@@ -254,6 +283,7 @@ impl Launcher {
             sign_in_target: None,
             auth_busy: HashMap::new(),
             auth_next: 0,
+            pending_recheck: None,
             sign_in: None,
             sign_in_state: None,
             keychain: None,
@@ -263,6 +293,7 @@ impl Launcher {
             starting_instance: None,
             pre_launch_stop: None,
             play_when_prepared: None,
+            auto_prepared: None,
             friend_code: line_edit::LineEdit::new(String::new(), 256, 32),
             friend_focused: false,
             window_width: 0.,
@@ -284,7 +315,7 @@ impl Launcher {
             perf: perf::Perf::new("session"),
             install_started: None,
             prepare_started: None,
-            prepare_tag: None,
+            prepare_job: None,
             download_seen: None,
             home_tab: home_tabs::HomeTab::from_env(),
             home_menu: Default::default(),
@@ -296,6 +327,10 @@ impl Launcher {
             mod_preview: Default::default(),
             project_icons: Default::default(),
             play_pressed: None,
+            play_spawned: None,
+            registry_after_exit: false,
+            drained_at: std::time::SystemTime::now(),
+            renew_checked: None,
             play_step: Default::default(),
             bench: perf::Bench::from_env(),
             packs: Vec::new(),
@@ -322,6 +357,7 @@ impl Launcher {
             pictures: Default::default(),
             game_packs: packs_page::Packs::default(),
             shader_answers: 0,
+            native_answers: 0,
             world_packs: datapacks_page::WorldPacks::default(),
             export: None,
             launch: None,
@@ -482,7 +518,7 @@ impl Launcher {
             .is_none_or(|t| t.elapsed() >= Duration::from_secs(60))
             || (self.accounts.accounts.iter()).any(|a| !self.auth_status.contains_key(&a.uuid))
         {
-            self.load_auth_statuses(false);
+            self.load_auth_statuses(true);
         }
         self.load_profile_heads();
         // A Turn off question left open isn't still asked the next time Settings opens.

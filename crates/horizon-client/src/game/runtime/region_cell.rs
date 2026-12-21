@@ -115,8 +115,8 @@ pub(super) struct CellState {
 
 /// What the watchdog found of a region.
 pub(super) enum Watch {
-    /// It ticks, or waits for its next tick.
-    Fine,
+    /// How long the current tick has run in ms if it has passed the last tick's duration.
+    Fine(Option<f32>),
     /// Its last tick failed (a panic): its game, as the tick left it.
     Failed(String, Option<Box<Game<'static>>>),
     /// It has been in one tick for this long, past the limit.
@@ -355,10 +355,15 @@ impl RegionCell {
         if let Some(e) = st.failed.clone() {
             return Watch::Failed(e, st.game.take());
         }
-        match st.ticking {
-            Some(since) if since.elapsed() >= hang_limit() => Watch::Hung(since.elapsed()),
-            _ => Watch::Fine,
+        let Some(since) = st.ticking else {
+            return Watch::Fine(None);
+        };
+        let elapsed = since.elapsed();
+        if elapsed >= hang_limit() {
+            return Watch::Hung(elapsed);
         }
+        let ms = elapsed.as_secs_f32() * 1000.0;
+        Watch::Fine((ms > st.took).then_some(ms))
     }
 
     /// The region's own TPS over the last five seconds (at most its tick rate), its tick count and how long its
@@ -367,11 +372,14 @@ impl RegionCell {
         let st = self.lock();
         let now = Instant::now();
         let window = Duration::from_secs(5);
-        let n = st
+        // Tick ends are chronological and trimmed on every completion. Only
+        // the oldest entries can have aged out since the last tick.
+        let expired = st
             .ends
             .iter()
-            .filter(|t| now.duration_since(**t) <= window)
+            .take_while(|t| now.duration_since(**t) > window)
             .count();
+        let n = st.ends.len() - expired;
         let span = st
             .ends
             .front()
@@ -388,13 +396,16 @@ impl RegionCell {
 
     /// The region's thread: a tick whenever one is due and the game is parked, until it is let go.
     fn run(self: Arc<Self>) {
-        // The mods' phase is each thread's own: a region ticks an open world, as the server's thread does, so the
-        // native mods it calls may use the world's API here (`check_access`). The pool thread's own phase comes
-        // back when the region lets it go.
+        // The mods' phase and load-bound block-state index are each thread's own: a region ticks
+        // an open world, as the server's thread does, so native hooks converting `BlockStateId` or
+        // querying `block_state::current()` / `block_listens()` work on every worker thread. Both
+        // TLS slots (plus `change_cause::active()`) are restored when the region lets the pool
+        // thread go.
         let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        let mut block_states = BlockStateScope::enter();
         horizon_threads::release_if_asked();
         loop {
-            let (mut w, work) = {
+            let (mut w, work, due_at) = {
                 let mut st = self.lock();
                 loop {
                     if st.retired || st.failed.is_some() {
@@ -429,10 +440,13 @@ impl RegionCell {
                 let began = Instant::now();
                 st.ticking = Some(began);
                 // The schedule counts from when the tick was due, not from when it started.
-                st.next = Some(st.next.map_or(began, |at| at.min(began)));
+                let due_at = st.next.map_or(began, |at| at.min(began));
+                st.next = Some(due_at);
                 let game = st.game.take().expect("parked");
-                (game, std::mem::take(&mut st.inbox))
+                (game, std::mem::take(&mut st.inbox), due_at)
             };
+            block_states.sync(w.pack.assets.registry);
+            Game::sync_block_change_causes();
             #[cfg(test)]
             // A one-shot fault is taken when the tick starts: one set while a tick runs hits the next, not none.
             let fault = {
@@ -443,6 +457,8 @@ impl RegionCell {
                 }
             };
             let began = Instant::now();
+            use super::region_profile::{Phase, detail_lap};
+            super::region_profile::begin_worker();
             let mut report = Report::default();
             // The passes its tick takes are its own: its save waits for them, not for another region's.
             let scope = w.regions.pass_owner.scope();
@@ -466,6 +482,7 @@ impl RegionCell {
                 if w.region_abandoned() {
                     return Ok(());
                 }
+                detail_lap(Phase::Inbox);
                 w.with_residency_tick(|w| w.tick_region_phases())
                     .map_err(|e| e.to_string())?;
                 // Let go during its tick (a hang that ended): it claims nothing more.
@@ -473,16 +490,27 @@ impl RegionCell {
                     return Ok(());
                 }
                 // The end of its own tick: the sections it needs, a split, a merge to ask for.
+                detail_lap(Phase::Finish);
                 report = w.region_topology();
+                detail_lap(Phase::Topology);
                 w.fill_region_report(&mut report);
                 w.post_level_owned_copies();
+                detail_lap(Phase::Report);
                 Ok(())
             }))
             .unwrap_or_else(|_| Err("a region thread panicked".to_owned()));
             drop(scope);
             let took = began.elapsed();
-            super::region_profile::record_region_tick(took);
             let interval = w.region_tick_interval();
+            super::region_profile::record_region_tick(
+                took,
+                result.is_ok() && report.seen.is_some(),
+                began.saturating_duration_since(due_at),
+                interval,
+            );
+            if let Some(host) = w.lan.as_mut() {
+                host.hub.anticheat_record_tick_duration(took);
+            }
             let mut st = self.lock();
             let now = Instant::now();
             st.ticking = None;
@@ -549,5 +577,99 @@ impl Game<'_> {
             .abandoned
             .as_ref()
             .is_some_and(|a| a.load(Ordering::Acquire))
+    }
+}
+
+/// RAII guard for the worker thread's `api_values::block_state` index and `change_cause::active`
+/// flag. Restores the thread's previous values on exit so pool threads and tests never leak TLS.
+struct BlockStateScope {
+    prev_index: Option<Arc<crate::game::api_values::block_state::Index>>,
+    prev_cause_active: bool,
+    installed: *const crate::game::api_values::block_state::Index,
+}
+
+impl BlockStateScope {
+    fn enter() -> Self {
+        let prev_index = crate::game::api_values::block_state::current().ok();
+        let installed = prev_index.as_ref().map_or(std::ptr::null(), Arc::as_ptr);
+        let prev_cause_active = horizon_world::level::change_cause::active();
+        Self {
+            prev_index,
+            prev_cause_active,
+            installed,
+        }
+    }
+
+    /// Ensures the worker thread's `block_state` TLS matches `registry`'s `WorkerResources`
+    /// index, doing zero allocations on steady-state ticks when the `Arc<Index>` pointer is
+    /// unchanged.
+    fn sync(&mut self, registry: &horizon_world::registry::BlockRegistry) {
+        if let Ok(worker) = crate::game::native_worldgen::WorkerResources::get(registry) {
+            let ptr = Arc::as_ptr(&worker.index);
+            if self.installed != ptr {
+                crate::game::api_values::block_state::install(Arc::clone(&worker.index));
+                self.installed = ptr;
+            }
+        }
+    }
+}
+
+impl Drop for BlockStateScope {
+    fn drop(&mut self) {
+        match self.prev_index.take() {
+            Some(index) => crate::game::api_values::block_state::install(index),
+            None => crate::game::api_values::block_state::clear(),
+        }
+        horizon_world::level::change_cause::set_active(self.prev_cause_active);
+    }
+}
+
+#[cfg(test)]
+mod block_state_scope_tests {
+    use super::BlockStateScope;
+    use crate::game::api_values::block_state;
+    use crate::game::native_worldgen::WorkerResources;
+    use horizon_world::registry::{BlockRegistry, BlockStateId};
+    use std::sync::Arc;
+
+    #[test]
+    fn block_state_scope_syncs_and_restores_previous_tls_on_drop() {
+        let _phase = mod_api::__private::PhaseOwner::scope(mod_api::__private::ModPhase::World);
+        mod_platform::__private::part_tests::install_parts_fixture(&[]).unwrap();
+        let facts = r#"{"defaults":{"minecraft:air":0,"minecraft:stone":1},"states":[["a",true,false,"","minecraft:air"],["s",false,false,"","minecraft:stone"]]}"#;
+        let registry = Arc::new(BlockRegistry::from_facts_json(facts.as_bytes()).unwrap());
+        crate::game::api_values::resolve_block_definitions(&registry).unwrap();
+        let expected_index = WorkerResources::get(&registry).unwrap().index.clone();
+
+        // Run on a fresh thread where `block_state::INDEX` starts as `None` and
+        // `change_cause::active()` starts as `false`, matching a region worker thread.
+        std::thread::spawn(move || {
+            assert!(block_state::current().is_err());
+            assert!(!horizon_world::level::change_cause::active());
+            {
+                let mut scope = BlockStateScope::enter();
+                scope.sync(&registry);
+                let bound = block_state::current().expect("worker TLS bound");
+                assert!(Arc::ptr_eq(&bound, &expected_index));
+                assert!(
+                    crate::game::api_values::TryIntoApi::try_into_api(&BlockStateId(1)).is_ok()
+                );
+                // Steady-state re-sync keeps the same Arc without panicking or changing pointers.
+                scope.sync(&registry);
+                assert!(Arc::ptr_eq(&block_state::current().unwrap(), &expected_index));
+                horizon_world::level::change_cause::set_active(true);
+                assert!(horizon_world::level::change_cause::active());
+            }
+            assert!(
+                block_state::current().is_err(),
+                "BlockStateScope drop must restore prior None TLS"
+            );
+            assert!(
+                !horizon_world::level::change_cause::active(),
+                "BlockStateScope drop must restore prior change_cause::active()"
+            );
+        })
+        .join()
+        .unwrap();
     }
 }

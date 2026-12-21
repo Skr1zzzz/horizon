@@ -7,7 +7,6 @@ use horizon_client::motion::MotionEvent;
 impl Game<'_> {
     /// Run equipment continuations with the acting player installed on the real host.
     /// The source ID belongs to the world's damage catalog throughout the hit.
-    #[allow(clippy::too_many_arguments)]
     pub(super) fn hurt_player_equipment(
         &mut self,
         source: horizon_world::damage_source::DamageTypeId,
@@ -99,6 +98,13 @@ impl Game<'_> {
                     armor_weapon,
                 )?
         };
+        // `Player.hurtServer` offset 48, before difficulty scaling and
+        // `super.hurtServer`: the shoulder parrots come off inside the hit,
+        // before the helmet/armour wear and the finish that broadcasts the
+        // damage, even when the hit is refused later or scaled to zero.
+        if hit.shoulders_to_remove() {
+            self.remove_entities_on_shoulder();
+        }
         if let Some(damage) = hit.helmet_damage() {
             let hit_source = hit.source(attack);
             self.hurt_helmet(&hit_source, damage);
@@ -122,6 +128,12 @@ impl Game<'_> {
             .as_mut()
             .ok_or("missing damage target")?
             .finish_hurt(&mut level, &self.health_resources, rules, hit)?;
+        // The parrots already came off above, inside the hit: `finish_hurt`
+        // recorded the same step on the body, so clear it — a later drain
+        // must not take a parrot that lands after this hit.
+        if outcome.shoulders_to_remove && let Some(p) = self.player.as_mut() {
+            p.shoulder_removal_pending = false;
+        }
         // Tell the local player's active input device at the accepted-damage point. Polling
         // health later can miss a complete simulation step, and a guest's damage belongs to that
         // guest rather than the host's controller.
@@ -358,14 +370,24 @@ impl Game<'_> {
         let Some(held) = self.held().cloned() else {
             return;
         };
+        // `hurtWithoutBreaking` only wears a damageable stack, to at most
+        // its (possibly overridden) maximum less one. Damageability reads
+        // the item prototype too (`wear` only the stack's own data), so it
+        // is checked before `wear` can roll Unbreaking or fire durability.
+        if !horizon_client::stations::is_damageable(world_items!(self), &held) {
+            return;
+        }
         let amount = self.wear(&held, amount);
-        let max = self.trident_max_damage(&held);
-        if amount == 0 || max == 0 {
+        if amount == 0 {
+            return;
+        }
+        let max = horizon_client::stations::max_damage(world_items!(self), &held);
+        if max <= 0 {
             return;
         }
         self.edit_block_use_stack(|slot| {
             if let Some(stack) = slot.as_mut() {
-                stack.damage = (stack.damage + amount).min(max - 1);
+                stack.damage = (stack.damage + amount).min((max - 1) as u32);
             }
         });
     }

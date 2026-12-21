@@ -87,15 +87,9 @@ fn cacheable_saved_state(tag: &Tag) -> bool {
 /// The string-valued entries of a compound tag field, lossily decoded: a
 /// missing or non-compound field reads as no entries, and a non-string
 /// value is skipped (an invalid value for its property).
-fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
-    match tag.get(key) {
-        Some(Tag::Compound(map)) => map
-            .iter()
-            .filter_map(|(k, v)| match v {
-                Tag::String(v) => Some((k.to_string_lossy(), v.to_string_lossy())),
-                _ => None,
-            })
-            .collect(),
+pub fn string_properties(tag: &Tag, key: &str) -> Vec<(String, String)> {
+    match tag {
+        Tag::Compound(map) => horizon_core::nbt::string_properties(map, key),
         _ => Vec::new(),
     }
 }
@@ -572,6 +566,48 @@ mod tests {
     use super::*;
     use horizon_core::nbt::{Compound, JavaString};
 
+    /// The whole pack (`HORIZON_TEST_RESOURCES`: a prepared resource root):
+    /// every state the registry holds, from `facts.json` and from the
+    /// registry snapshot, has the name and the properties `facts.json` lists
+    /// for it, as an independent parse of the file reads them.
+    #[test]
+    #[ignore = "daily"]
+    fn every_state_of_the_pack_reads_the_properties_of_facts_json() {
+        let root = std::path::PathBuf::from(
+            std::env::var("HORIZON_TEST_RESOURCES").expect("HORIZON_TEST_RESOURCES"),
+        );
+        let bytes = std::fs::read(root.join("facts.json")).unwrap();
+        let json: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let rows = json["states"].as_array().unwrap();
+        let check = |registry: &BlockRegistry| {
+            assert_eq!(registry.len(), rows.len());
+            for (i, row) in rows.iter().enumerate() {
+                let state = registry.state(BlockStateId(i as u32)).unwrap();
+                let wanted = &row[4];
+                let (name, properties) = match wanted {
+                    serde_json::Value::String(name) => (name.as_str(), BTreeMap::new()),
+                    _ => (
+                        wanted["id"].as_str().unwrap(),
+                        wanted["properties"]
+                            .as_object()
+                            .map(|map| {
+                                map.iter()
+                                    .map(|(k, v)| (k.clone(), v.as_str().unwrap().to_owned()))
+                                    .collect()
+                            })
+                            .unwrap_or_default(),
+                    ),
+                };
+                assert_eq!(state.name, name, "state {i}");
+                assert_eq!(state.properties.len(), properties.len(), "state {i}");
+                assert!(state.properties.iter().eq(properties.iter()), "state {i}");
+                assert_eq!(registry.id(state), Some(BlockStateId(i as u32)));
+            }
+        };
+        let (from_json, _) = crate::level::data::load_registry_with_flags(&root).unwrap();
+        check(&from_json);
+    }
+
     fn state(name: &str, properties: &[(&str, &str)]) -> Tag {
         let mut map = Compound::new();
         map.insert(JavaString::from("id"), Tag::String(name.into()));
@@ -760,6 +796,47 @@ mod tests {
         );
         assert_eq!(registry.tolerant_state_id("test:nope", &[]), None);
     }
+    #[test]
+    fn strict_resolve_supplies_defaults_and_rejects_bad_entries() {
+        let registry = registry();
+        let resolve = |name: &str, properties: &[(&str, &str)]| {
+            let descriptor = BlockState::from_nbt(&state(name, properties)).unwrap();
+            registry.resolve(&descriptor)
+        };
+        assert_eq!(resolve("minecraft:stone", &[]).unwrap(), BlockStateId(1));
+        assert_eq!(resolve("test:log", &[]).unwrap(), BlockStateId(3));
+        assert_eq!(
+            resolve("test:log", &[("axis", "z")]).unwrap(),
+            BlockStateId(4)
+        );
+        assert_eq!(
+            resolve("test:door", &[("open", "true"), ("facing", "north")]).unwrap(),
+            BlockStateId(7)
+        );
+        assert_eq!(
+            resolve("test:door", &[("open", "true")]).unwrap(),
+            BlockStateId(7)
+        );
+        assert!(
+            resolve("minecraft:nope", &[])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown block name")
+        );
+        assert!(
+            resolve("test:log", &[("bogus", "x")])
+                .unwrap_err()
+                .to_string()
+                .contains("unknown block property")
+        );
+        assert!(
+            resolve("test:log", &[("axis", "bogus")])
+                .unwrap_err()
+                .to_string()
+                .contains("invalid block property value")
+        );
+    }
+
     #[test]
     fn saved_cache_is_bounded_and_registry_local_under_concurrency() {
         let registry = registry();

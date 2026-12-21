@@ -453,7 +453,7 @@ impl Tasks {
         let Some(shared) = maps.get(&dim) else {
             return SERVER;
         };
-        if shared.server_owns(chunk) {
+        if shared.server_owns(chunk) || shared.server_holds(chunk) {
             return SERVER;
         }
         shared.map.owner_of_chunk(chunk).map_or(SERVER, |o| o.id)
@@ -474,6 +474,10 @@ impl Tasks {
             local,
             finish,
         });
+    }
+
+    pub(in crate::game) fn pending_gathers_len(&self) -> usize {
+        lock(&self.gathers).len()
     }
 
     /// The gathered commands that have every answer, or have waited long enough, with what came in.
@@ -655,6 +659,33 @@ impl Game<'_> {
         self.regions.tasks.owner(dim, chunk) == id
     }
 
+    /// Owner of `chunk` in `dim` when it is not owned by this game; `None` when this game owns
+    /// `chunk` locally (including when regions are inactive for `dim`).
+    pub(super) fn foreign_chunk_owner(&self, dim: Dim, chunk: (i32, i32)) -> Option<RegionId> {
+        if let Some(link) = self.regions.link.as_ref() {
+            if self.dim != dim {
+                return Some(SERVER);
+            }
+            if link.shared.server_holds(chunk) {
+                return Some(SERVER);
+            }
+            match link.shared.map.owner_of_chunk(chunk) {
+                Some(o) if o.id == link.id => None,
+                Some(o) => Some(o.id),
+                None => Some(SERVER),
+            }
+        } else if let Some(set) = self.regions.resident.get(&dim) {
+            if set.shared.server_owns(chunk) || set.shared.server_holds(chunk) {
+                None
+            } else {
+                set.shared.map.owner_of_chunk(chunk).map(|o| o.id)
+            }
+        } else {
+            let owner = self.regions.tasks.owner(dim, chunk);
+            (owner != SERVER).then_some(owner)
+        }
+    }
+
     /// Where the player `uuid` stands, when this game holds them.
     pub(super) fn place_of_player(&self, uuid: u128) -> Option<Place> {
         let g = self
@@ -768,7 +799,12 @@ impl Game<'_> {
         let Some(conn) = self
             .lan
             .as_ref()
-            .and_then(|h| h.hub.guests.iter().find(|g| g.uuid == uuid && g.placed))
+            .and_then(|h| {
+                h.hub
+                    .guests
+                    .iter()
+                    .find(|g| g.uuid == uuid && g.placed && !g.is_virtual_operator())
+            })
             .map(|g| g.conn)
         else {
             return;
@@ -791,8 +827,16 @@ impl Game<'_> {
             self.arrive_player(target, arrival);
             return;
         }
+        // Clean up source-region attachments before handing the player off: dismount any
+        // vehicle (clearing mount rider & guest.vehicle), discard any active fishing bobber,
+        // and close any open container menu (decrementing opener counts in this region).
+        self.as_guest(conn, |g| g.stop_riding());
+        if let Some(play) = self.lan.as_mut().and_then(|h| h.play.get_mut(&conn)) {
+            play.hook.discard();
+        }
+        self.guest_close_menus_and_tell(conn);
         let dim = self.dim;
-        let Some(kit) = self.lan.as_mut().and_then(|h| h.take_player_kit(conn, dim)) else {
+        let Some(kit) = self.take_player_kit(conn, dim) else {
             return;
         };
         self.bind_lan_residents();
@@ -817,12 +861,14 @@ impl Game<'_> {
         let conn = kit.guest.conn;
         let dim = self.dim;
         let on_server = self.regions.link.is_none();
-        let Some(host) = self.lan.as_mut() else {
+        if self.lan.is_none() {
             return;
-        };
-        host.give_player_kit(kit, dim);
+        }
+        self.give_player_kit(kit, dim);
         if on_server {
-            host.hub.release_away_conns(&[conn]);
+            if let Some(host) = self.lan.as_mut() {
+                host.hub.release_away_conns(&[conn]);
+            }
             self.forget_away_conn(conn);
         }
         self.bind_lan_residents();
