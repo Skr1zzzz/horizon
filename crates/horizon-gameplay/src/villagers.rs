@@ -526,6 +526,7 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                 };
                 j = k;
             }
+            let kept = l.dropped()[j].stack == before.stack;
             if rest.as_ref().is_none_or(|r| r.count < before.stack.count) {
                 l.take(id, before);
             }
@@ -535,7 +536,12 @@ pub fn villager_pickups<L: VillagerLevel + ?Sized>(l: &mut L) {
                     scan.removed(j);
                 }
                 Some(rest) => {
-                    l.parts().dropped[j].stack.count = rest.count;
+                    // Vanilla shrinks the stack it read before the
+                    // callback: one the reward put on the item in its
+                    // place keeps what the reward gave it.
+                    if kept {
+                        l.parts().dropped[j].stack.count = rest.count;
+                    }
                     j += 1;
                 }
             }

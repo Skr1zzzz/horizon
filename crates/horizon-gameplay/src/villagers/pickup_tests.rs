@@ -41,7 +41,7 @@ struct Level {
     /// What the reward does: 0 removes an earlier mob and item, 1 removes
     /// the picking villager and an earlier mob, 2 removes a distant item
     /// and appends another one (same list length), 3 removes the picked
-    /// item itself.
+    /// item itself, 4 replaces the picked item's stack.
     reward: u8,
     /// Each pickup shown (`LivingEntity.take`): the collector, then the item.
     taken: Vec<(u32, u32)>,
@@ -97,7 +97,7 @@ impl Level {
             items: Items::empty(),
             stations,
             facts: BlockFacts {
-                states: Vec::new(),
+                states: Default::default(),
                 air: BlockStateId(0),
                 woods: Default::default(),
                 sign_texts: Default::default(),
@@ -268,6 +268,10 @@ impl MobLevel for Level {
             3 => {
                 let at = self.dropped.iter().position(|e| e.id == item.id).unwrap();
                 self.dropped.remove(at);
+            }
+            4 => {
+                let e = self.dropped.iter_mut().find(|e| e.id == item.id).unwrap();
+                e.stack = ItemStack::new("minecraft:bread", 10);
             }
             _ => {
                 self.mobs.remove(0);
@@ -522,4 +526,26 @@ fn a_reward_that_removes_the_picked_item_leaves_the_stack_in_and_the_pass_going(
         "the picked item is gone once, by the reward"
     );
     assert_eq!(level.taken, [(3, 14)], "no second take for the gone item");
+}
+
+/// `InventoryCarrier.pickUpItem` holds the stack it read before
+/// `onItemPickup`: one the reward puts on the item in its place
+/// (`/data` reloads the entity with a new stack) is not the one a partial
+/// pickup shrinks.
+#[test]
+fn a_partial_pickup_leaves_the_stack_a_reward_put_on_the_item() {
+    let mut level = Level::new();
+    level.reward = 4;
+    let picker = level.mobs.iter_mut().find(|m| m.id == 2).unwrap();
+    // Room for two more bread.
+    let carried = villager::ext_mut(picker);
+    for _ in 0..7 {
+        carried.add_item(ItemStack::new("minecraft:egg", 64), 64);
+    }
+    carried.add_item(ItemStack::new("minecraft:bread", 62), 64);
+    villager_pickups(&mut level);
+    let m = level.mobs.iter().find(|m| m.id == 2).unwrap();
+    assert_eq!(villager::ext(m).unwrap().count_item("minecraft:bread"), 64);
+    let left = level.dropped.iter().find(|e| e.id == 12).unwrap();
+    assert_eq!(left.stack.count, 10, "the reward's stack is left as it is");
 }
