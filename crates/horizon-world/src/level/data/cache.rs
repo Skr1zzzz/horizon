@@ -27,8 +27,8 @@ use std::{
 };
 
 const MAGIC: &[u8; 8] = b"HZBEHAV\0";
-const VERSION: u32 = 6;
-const FILE_NAME: &str = "behaviours-v6.bin";
+const VERSION: u32 = 7;
+const FILE_NAME: &str = "behaviours-v7.bin";
 const REGISTRY_MAGIC: &[u8; 8] = b"HZREGIS\0";
 const REGISTRY_VERSION: u32 = 2;
 const REGISTRY_FILE_NAME: &str = "registry-v2.bin";
@@ -141,6 +141,7 @@ struct Block {
     sounds: SoundsSnapshot,
     item: String,
     dynamic_shape: bool,
+    no_loot: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -608,6 +609,7 @@ impl Snapshot {
                 sounds: SoundsSnapshot::from(block.sounds.as_ref()),
                 item: block.item.to_string(),
                 dynamic_shape: block.dynamic_shape,
+                no_loot: block.no_loot,
             })
             .collect();
         let items = behaviours
@@ -708,14 +710,15 @@ impl Snapshot {
                     dampening: wire.dampening,
                     hardness: wire.hardness,
                     push: push(wire.push)?,
-                    resolved_push: super::super::piston_reactions::CachedReaction::new(push(
-                        wire.push,
-                    )?),
                     instrument: wire.instrument,
                     shape: wire.shape,
                 })
             })
-            .collect::<io::Result<Vec<_>>>()?;
+            .collect::<io::Result<InternedTable<StateFacts>>>()?;
+        let resolved_push = facts
+            .iter()
+            .map(|fact| super::super::piston_reactions::CachedReaction::new(fact.push))
+            .collect();
         let f = self.fluid_tags;
         let fluid_tags = FluidTags {
             water: f[0],
@@ -774,6 +777,7 @@ impl Snapshot {
                     sounds: Arc::new(Sounds::from(wire.sounds)),
                     item: Arc::from(wire.item),
                     dynamic_shape: wire.dynamic_shape,
+                    no_loot: wire.no_loot,
                 })
             })
             .collect::<io::Result<Vec<_>>>()?;
@@ -821,6 +825,7 @@ impl Snapshot {
             all_tags,
             hot_tags,
             facts,
+            resolved_push,
             shapes,
             shape_info,
             fluid_tags,

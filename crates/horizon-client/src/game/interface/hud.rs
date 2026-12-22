@@ -221,6 +221,13 @@ impl Game<'_> {
                 self.draw_screen_phase(batch, horizon_client::screen_draw::RenderPhase::Foreground);
             }
             self.draw_screen_with_post_hook(batch);
+            if self.title_replacement_up() {
+                // The not-affiliated notice is force-drawn over a title
+                // replacement, after the mod screen's own drawing.
+                if let Some(title) = &self.title {
+                    title.draw_notice_text(&self.gui.atlas, batch);
+                }
+            }
             self.draw_toasts(batch, false);
             self.draw_tutorial_toasts(batch, false);
             self.draw_pack_toasts(batch, false);
@@ -259,7 +266,7 @@ impl Game<'_> {
                     .then_some(
                         &mut decorate as &mut horizon_client::multiplayer::DecorateServerRow<'_>,
                     );
-                title.set_title_banner_parallax(self.settings.extras.title_banner_parallax);
+                title.set_title_banner_mode(self.settings.extras.title_banner_mode);
                 title.draw_with_items(
                     &self.gui.atlas,
                     Some(&self.pack.item_renderer),

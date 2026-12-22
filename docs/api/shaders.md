@@ -53,7 +53,7 @@ shared = ["common.wgsl"]   # optional: WGSL put before every stage's file, in or
 
 [sky]                      # each stage is optional, but a pack has at least one
 file = "sky.wgsl"
-clouds = true              # optional: false when the pack draws its own clouds
+clouds = true              # optional: false, an option id (on while non-zero), or { option = "clouds", values = [1] }
 sun = true                 # optional: false when the pack draws its own sun
 moon = true                # optional: false when the pack draws its own moon
 stars = true               # optional: false when the pack draws its own stars
@@ -157,6 +157,8 @@ gpu_ms = 1.5               # optional: the GPU time the pack aims to add (0 to 1
 
 [reflection]               # optional, needs [material]: when the water mirror (`reflection`) is drawn
 option = "reflections"     # optional: drawn while this option is not 0 (else whenever the material reads it)
+scale = 0.5                # optional: 1 or 0.5 (0.5 when absent): share of the world's size (half capped at 1920; full capped at device limit)
+scale_option = "hi_mirror" # optional: a bool (false = 0.5, true = 1) or choice of scales (1 or 0.5) that replaces `scale`
 
 [displacement]             # optional, needs [material]: relief as geometry near the camera
 distance = 12.0            # optional: how far, in blocks (4 to 32); eases out over the last quarter
@@ -174,8 +176,9 @@ so a parallax effect fades out where the geometry took over.
 
 An option's `override` has the type of its kind: `bool`, `f32`, `i32`, or `u32` for a choice (the index of the
 value). The pack holds only the manifest, the `.wgsl` files it names (each used, UTF-8, 256 KiB at most),
-`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all. A `.hshader` is built
-the same way every time (files in path order, fixed dates), so a pack's SHA-256 depends only on its files.
+`README.md`, `LICENSE` (`.md`, `.txt`) and `icon.png`, under plain paths, 8 MiB in all, and the `.bin` files its
+`[[resource]]` entries name, 64 MiB more. A `.hshader` is built the same way every time (files in path order,
+fixed dates), so a pack's SHA-256 depends only on its files.
 
 Native selections are saved as `horizon:<id>`; option values live in
 `shaderpacks/.horizon-options/<id>.txt`. Updates and file renames keep both. Existing filename
@@ -223,7 +226,8 @@ keeps drawing. What a pack works with:
   block entities, dropped and framed items, particles; `input.kind` says which), from its texture, tint, vanilla's
   shade and hurt flash, its light and a normal, with the material stage's shadow maps and coloured lights. It returns
   the material stage's `Surface`, so a pack lights both with one function. The game draws every
-  `kind` through it (0 to 4), the hand under `blend = "gamma"`; the reference lists what stays Horizon's.
+  `kind` through it (0 to 4), the hand under `blend = "gamma"` (or into the world picture before post stages under
+  `hand = "scene"`). Engine TAA and frame generation keep the hand in the overlay. The reference lists what stays Horizon's.
 - **`[frame] primaries`**: `"bt709"` (the default) or `"bt2020"`, the primaries of every colour a stage reads or
   returns. BT.2020 holds colours outside sRGB, which HDR displays show. It needs `blend = "linear"`. `Frame` says
   which in `primaries`, with that space's luminance weights in `luminance`, after `black_level`. `"bt2020"` passes
@@ -266,11 +270,13 @@ file = "material.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the material cuts its own holes
 surface_material = true    # optional, default false: `set_surface` packs smoothness, reflectance, porosity, emission, data and the id into the surface target, and the stage gets `set_surface_material`
 surface_albedo = true      # optional, default false: terrain (and, under `[entity] surface`, entities) writes the albedo/light/ao target the post's `albedo_at` reads; terrain draws single-sampled
+translucent_surface = true # optional, default false: the frontmost translucent terrain (water, glass, ice) also writes a surface layer, which post and compute passes read through `translucent_surface_at`
 
 [entity]                   # optional: the colour of entities, block entities, items and particles
 file = "entity.wgsl"
 coverage = "engine"        # optional: engine (default) or pack, when the stage cuts or fades entities itself
 surface = true             # optional, default false: the stage gets `set_surface`, and `surface_at` reads entities too
+hand = "overlay"           # optional: overlay (default) or scene, to draw the first-person hand before post stages and bind `hand_mask`
 
 [frame]
 blend = "gamma"            # optional: gamma (default) or linear
@@ -333,6 +339,45 @@ An overlay showing what each pass draws (F3 already shows what each costs).
 
 ## Changelog
 
+- 2026-12-21: API 0.2 (addition, experimental): `[material] translucent_surface = true` (off by default) adds a
+  surface layer for the frontmost translucent terrain (water, stained glass, ice): the material's translucent
+  fragments also store their `set_surface` values and depth, laid out as the solid terrain's are. Post and compute
+  passes read it through `translucent_surface_at(texel)` (`scene_translucent_surface`, binding 84), `present` where
+  translucent terrain is the frontmost thing in `scene_depth`, which then holds its depth. So a post pass can light
+  and denoise water and glass once, where the material pays for every overlapping layer. A device without
+  independent blending refuses a pack that sets the key; a pack without it is built as before (#25549).
+- 2026-12-20: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 128 options): a pack may declare
+  1024 options (was 128), room for a port of a full Iris ray-traced pack, whose camera and lens presets, colour
+  grading and cloud styles take about 810 (#25547). Every pack that passed still passes, unchanged; the 32 option
+  pages of up to 64 items each still bound what the menu lists.
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses the key): a `[[resource]]` buffer may name
+  a `file`, a `.bin` path in the pack of exactly `buffer` bytes, raw and little-endian as WGSL reads them. The buffer
+  holds it when it is made and again whenever its `keep` clears it, in place of zeros, so a pack ships a noise volume,
+  a star catalogue or a lookup table instead of generating it. A pack's `.bin` files may take 64 MiB together,
+  besides the 8 MiB of the rest (#25550).
+- 2026-12-20: API 0.2 (addition, experimental; an older 0.2 build refuses a pack that uses it): a kept buffer's
+  `element` may be `"atomic<f32>"`, for light splatted by many invocations at once (#25315). A compute pass that writes
+  such a buffer `x` gets `x_add(i, value)`, `x_load(i)` and `x_store(i, value)` in place of the array, and a stage that
+  reads it has `array<f32>`. The add is the GPU's own where it has one (Vulkan and Metal), and a compare-and-swap loop
+  where it doesn't, as on DirectX 12: the pack's WGSL is the same on both, and `frame.has_float_atomics` tells them
+  apart. A pack without such a buffer is built from the same WGSL as before, a test holds.
+- 2026-12-19: API 0.2 (addition): `[sky] clouds` now also accepts an option id (`clouds = "<option>"`,
+  keeping Minecraft's clouds while the option is non-zero) or a table (`clouds = { option = "<option>", values = [1] }`,
+  keeping them when an `int` or `choice` option matches one of the listed values) (#25321). Boolean `true` and
+  `false` keep their existing behavior, and an option referenced only by `[sky] clouds` needs no `override`.
+- 2026-12-19: API 0.2 (change, experimental; an older 0.2 build refuses a pack past 16 `[[resource]]` entries, 4
+  `[[before_world]]` entries or 32 MiB of buffers): a pack may declare 32 `[[resource]]` entries (was 16), still from
+  binding 96 of group 3, two bindings each, now up to 159; 8 `[[before_world]]` entries (was 4), as many as compute
+  `[[post]]` entries; and keep 256 MiB of buffers together (was 32 MiB), room for a ray-traced pack's caustics,
+  generated noise and the tables each effect with history keeps, without merging unrelated jobs into one pass
+  (#25315). Every pack that passed still passes, unchanged; fixed-size textures stay at 32 MiB and the frame's compute
+  invocations at their cap. The device still bounds each pass: the game refuses at load a buffer past the device's
+  largest storage binding, resources that don't fit in video memory, or a pass binding more than the device takes.
+- 2026-12-19: API 0.2 (addition): `[entity] hand = "scene"` (`"overlay"` by default) draws the first-person hand
+  and what it holds into the world picture before the post stages with its own projection and dedicated depth
+  (leaving `scene_depth` intact), including under HDR output and `[frame] blend = "linear"`. Engine TAA and frame
+  generation keep the overlay. Raster and compute `[[post]]` passes get `hand_mask` (`texture_2d<f32>`, binding 64,
+  `R8Unorm`): `1.0` where the hand drew and `0.0` elsewhere. Without the key nothing changes (#25322).
 - 2026-12-16: API 0.2 (fix): block entities kept on the GPU (chests, signs, banners, shulker boxes and the
   other cached ones) cast into a pack's `shadow_map` like the rest of the entities, in view or not (#24899, step 5 of #14583).
   No WGSL name changes.
@@ -378,6 +423,11 @@ An overlay showing what each pass draws (F3 already shows what each costs).
   `[vertex]` nor `[displacement]` keeps its terrain's shadow map between frames while the light, the scene and the
   camera hold still, and draws only entities again. Its `frame.light_direction` and `shadow_view_proj` then move in
   steps of 0.25° of the sky's angle. With the option off (the default), or for other packs, nothing changes (#21374).
+- 2026-12-19: API 0.2 (addition, experimental): `[reflection] scale`, 1 or 0.5 (0.5 when absent), and
+  `scale_option` (a bool where false is 0.5 and true is 1, or a choice whose values are all 1 or 0.5,
+  needing no WGSL `override`): at 0.5 the water mirror stays at half resolution with its longer side at most
+  1920; at 1 it renders at the world's full size up to the device's `max_texture_dimension_2d`. A pack without
+  the keys is unchanged.
 - 2026-12-10: API 0.2 (addition, experimental): `[sky] scale`, 1, 0.5 or 0.25 (1 when absent): the pack's sky stage
   is drawn at that share of the world's size and stretched over the world, at the frame's own format, so a float
   frame keeps its values; Minecraft's sun, moon and stars stay sharp over it (#21385). A pack without the key is

@@ -170,7 +170,7 @@ mod drop_motion_tests {
     use super::drop_motion;
     use horizon_core::random::{LegacyRandom, RandomSource};
 
-    /// Vanilla's own `Mth` and `LegacyRandomSource(7)` running
+    /// Vanilla 26.4's own `Mth` and `LegacyRandomSource(7)` running
     /// `createItemStackToDrop`'s arithmetic: three throws along the view,
     /// then two scattered drops, bit for bit, then the random's next int.
     #[test]
@@ -191,14 +191,14 @@ mod drop_motion_tests {
                 37.5,
                 -21.25,
                 [
-                    -4627867408251048793,
+                    -4627866413966119769,
                     4597245257657090048,
                     // Vanilla's `Math.sin` is HotSpot's intrinsic, which rounds this
                     // one a bit lower on AArch64 than on x86-64 (`jmath`).
                     if cfg!(target_arch = "aarch64") {
-                        4597448471913462162
+                        4597448182003169682
                     } else {
-                        4597448471913462163
+                        4597448182003169683
                     },
                 ],
             ),
@@ -206,9 +206,9 @@ mod drop_motion_tests {
                 -123.4,
                 60.0,
                 [
-                    4593476083220988603,
-                    -4626282285467959296,
-                    -4631965182103987462,
+                    4593474584277402299,
+                    -4626281767924400128,
+                    -4631966169946465542,
                 ],
             ),
         ];
@@ -226,9 +226,9 @@ mod drop_motion_tests {
                 -4661085178024689664,
             ],
             [
-                4600899508711194624,
+                4600899750303105024,
                 4596373779801702400,
-                -4629159495333838848,
+                -4629160881534533632,
             ],
         ];
         for want in scattered {
@@ -381,7 +381,7 @@ pub fn water_splash_effect(
         random,
         splash,
     };
-    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000);
+    let _ = horizon_world::water_splash::water_splash(&mut water, 1_000_000, None);
 }
 struct ItemWater<'a, F> {
     position: Vec3,
@@ -1408,7 +1408,6 @@ impl ExperienceOrb {
     /// [`Self::tick`], its move also stopped by `entities`: the boxes of the
     /// entities that `canBeCollidedWith` it (`EntityGetter.getEntityCollisions`).
     /// Also gives the move it made, whose fall bookkeeping the caller finishes.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among(
         &mut self,
         world: &World,
@@ -1443,7 +1442,6 @@ impl ExperienceOrb {
 
     /// `ExperienceOrb.tick` as in `tick_among`, consulting the hook at
     /// each actual hurt. A silent orb has no sound callback or pitch draw.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_among_with_hook(
         &mut self,
         mut world: &mut World,
@@ -1477,7 +1475,6 @@ impl ExperienceOrb {
         )
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn tick_among_inner<W: std::ops::Deref<Target = World>>(
         &mut self,
         world: &mut W,
@@ -2849,11 +2846,11 @@ impl ArmorStand {
             size_answer: None,
         }
     }
-    /// `ArmorStand.setYBodyRot`: writes `yBodyRotO`, `yRotO`, `yHeadRot`, and
-    /// `yHeadRotO` to `yaw`, leaving `yBodyRot` itself untouched.
+    /// `ArmorStand.setYBodyRot` (26.4 `snapToYRot`): writes `yBodyRot`, `yBodyRotO`,
+    /// `yHeadRot`, and `yHeadRotO` to `yaw`, leaving `yRot` itself untouched.
     pub fn set_body_yaw(&mut self, yaw: f32) {
+        self.body_yaw = yaw;
         self.previous_body_yaw = yaw;
-        self.previous_yaw = yaw;
         self.head_yaw = yaw;
         self.previous_head_yaw = yaw;
     }
@@ -3278,7 +3275,6 @@ impl ArmorStand {
     /// [`ArmorStand::tick_move`], with `after_move` run where `Entity.move` calls
     /// `checkFallDamage`: after the move, before a collided axis loses its speed (and before
     /// the travel's drag and gravity), so a current it adds is treated as the mob's is.
-    #[allow(clippy::too_many_arguments)]
     pub fn tick_move_looking(
         &mut self,
         scene: &mut crate::collisions::SceneCollisions,
@@ -3656,6 +3652,40 @@ impl ArmorStand {
 mod experience_tests;
 
 #[cfg(test)]
+fn dropped_item(at: Vec3, stack: ItemStack) -> ItemEntity {
+    ItemEntity {
+        random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
+        attachment_lifetime: Default::default(),
+        fall_distance: 0.0,
+        rotation: [0.0, 0.0],
+        join: Default::default(),
+        section_order: 0,
+        no_gravity: false,
+        id: 1,
+        thrower: None,
+        target: None,
+        stack,
+        health: 5,
+        fire_ticks: 0,
+        position: at,
+        previous: at,
+        velocity: Vec3::ZERO,
+        on_ground: false,
+        support: Default::default(),
+        vertical_collision: false,
+        horizontal_collision: false,
+        age: 0,
+        pickup_delay: 0,
+        bob_offset: 0.0,
+        ticks: 0,
+        needs_sync: false,
+        stuck: Vec3::ZERO,
+        was_touching_water: false,
+        size_answer: None,
+    }
+}
+
+#[cfg(test)]
 mod fire_environment_tests {
     use super::*;
     #[test]
@@ -3687,42 +3717,7 @@ mod fire_environment_tests {
                 assets.registry.default_state("minecraft:lava").unwrap(),
             )
             .unwrap();
-        let make = |id: &str| ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from(id),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        };
+        let make = |id: &str| dropped_item(at, ItemStack::new(id, 1));
         let mut protected = make("minecraft:oak_planks");
         let mut heard = Vec::new();
         let result = protected.environment_tick_with_hook(
@@ -3914,36 +3909,7 @@ mod destroyed_bundle_environment_tests {
             ItemStack::new("minecraft:stone", 3),
             ItemStack::new("minecraft:diamond", 1),
         ];
-        let mut bundle = ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack,
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        };
+        let mut bundle = dropped_item(at, stack);
         // 5 health against 4 a tick: the first tick leaves 1 and nothing out.
         let first = bundle.environment_tick(&world, facts, &can_hurt, false);
         assert!(first.alive && first.spilled.is_empty());
@@ -4022,40 +3988,11 @@ mod merge_tests {
     fn item(id: &str, count: u32, x: f64, age: i32) -> ItemEntity {
         let at = Vec3::new(x, 64.0, 0.5);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
             id: 0,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from(id),
-                count,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: age.max(0) as u32,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new(id, count))
         }
     }
     fn max_stack(stack: &ItemStack) -> u32 {
@@ -4718,40 +4655,10 @@ mod honey_slide_tests {
     pub(super) fn falling_item(x: f64, y: f64, z: f64, vx: f64, vy: f64, vz: f64) -> ItemEntity {
         let at = Vec3::new(x, y, z);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
             velocity: Vec3::new(vx, vy, vz),
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age: 10,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: 10,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -5019,40 +4926,10 @@ mod slime_bounce_tests {
     fn grounded_item() -> ItemEntity {
         let at = Vec3::new(0.5, 2.0, 0.5);
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: at,
-            previous: at,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
             age: 10,
-            pickup_delay: 0,
-            bob_offset: 0.0,
             ticks: 10,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(at, ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -5085,7 +4962,7 @@ mod slime_bounce_tests {
         let mut item = super::honey_slide_tests::falling_item(0.5, 64.0, 0.5, 0.1, 0.2, -0.1);
         let world = World::new(horizon_world::registry::BlockStateId(0), 0);
         let facts = BlockFacts {
-            states: Vec::new(),
+            states: Default::default(),
             contacts: Default::default(),
             air: horizon_world::registry::BlockStateId(0),
             woods: Default::default(),
@@ -6244,36 +6121,7 @@ mod item_destroyed_tests {
             .iter()
             .map(|(id, count)| ItemStack::new(id, *count))
             .collect();
-        ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack,
-            health: 5,
-            fire_ticks: 0,
-            position: Vec3::new(8.5, 64.0, 8.5),
-            previous: Vec3::new(8.5, 64.0, 8.5),
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
-        }
+        dropped_item(Vec3::new(8.5, 64.0, 8.5), stack)
     }
 
     /// `BundleItem.onDestroyed` (`ItemStack.onDestroyed` → `dropContents`):
@@ -6528,40 +6376,8 @@ mod dropped_item_light_tests {
 
     fn item(previous_y: f64, y: f64) -> ItemEntity {
         ItemEntity {
-            random: EntityRandom::own(horizon_core::random::LegacyRandom::new(0)),
-            attachment_lifetime: Default::default(),
-            fall_distance: 0.0,
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            no_gravity: false,
-            id: 1,
-            thrower: None,
-            target: None,
-            stack: ItemStack {
-                stack_id: horizon_core::provenance::StackId::NONE,
-                item: std::sync::Arc::from("minecraft:stone"),
-                count: 1,
-                damage: 0,
-                extra: None,
-            },
-            health: 5,
-            fire_ticks: 0,
-            position: Vec3::new(0.5, y, 0.5),
             previous: Vec3::new(0.5, previous_y, 0.5),
-            velocity: Vec3::ZERO,
-            on_ground: false,
-            support: Default::default(),
-            vertical_collision: false,
-            horizontal_collision: false,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            size_answer: None,
+            ..dropped_item(Vec3::new(0.5, y, 0.5), ItemStack::new("minecraft:stone", 1))
         }
     }
 
@@ -7797,34 +7613,9 @@ mod orb_lava_shape_tests {
         };
 
         let mut item = ItemEntity {
-            attachment_lifetime: Default::default(),
-            rotation: [0.0, 0.0],
-            join: Default::default(),
-            section_order: 0,
-            health: 5,
-            fire_ticks: 0,
-            id: 1,
-            stack: ItemStack::new("minecraft:stone", 1),
-            thrower: None,
-            target: None,
-            position: Vec3::ZERO,
-            previous: Vec3::ZERO,
-            velocity: Vec3::ZERO,
             on_ground: true,
-            fall_distance: 0.0,
-            age: 0,
-            pickup_delay: 0,
-            bob_offset: 0.0,
-            ticks: 0,
-            needs_sync: false,
-            stuck: Vec3::ZERO,
-            was_touching_water: false,
-            no_gravity: false,
-            vertical_collision: false,
-            horizontal_collision: false,
             random: EntityRandom::own(crate::random_source::entity()),
-            support: Default::default(),
-            size_answer: None,
+            ..dropped_item(Vec3::ZERO, ItemStack::new("minecraft:stone", 1))
         };
         let item_v = item.vanilla_dims();
         item.size_answer = doubled(item_v);
@@ -7968,6 +7759,7 @@ mod lava_cauldron_probe_tests {
             waterlogged: false,
             random_offset: false,
             outline_offset: false,
+            spawn_terrain_particles: true,
             legacy_solid: false,
             sturdy_full: 0,
             classes: Arc::from([]),

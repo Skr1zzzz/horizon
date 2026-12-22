@@ -370,6 +370,10 @@ fn open_or_close(cx: &mut Bx, p: [i32; 3], open: bool, mob: u32) {
 }
 
 impl Transport {
+    /// Whether the golem is actively targeting, queuing at, or interacting with a container.
+    pub(super) fn is_active(&self) -> bool {
+        self.running && (self.target.is_some() || self.state != State::Travelling)
+    }
     /// `Behavior.tryStart`: no transport cooldown, not panicking, not
     /// leashed; the duration draw, then `start`.
     pub(super) fn try_start(&mut self, m: &mut Mob, cx: &mut Bx) -> bool {
@@ -1066,6 +1070,7 @@ mod tests {
                         waterlogged: false,
                         random_offset: false,
                         outline_offset: false,
+                        spawn_terrain_particles: true,
                         legacy_solid: *solid,
                         sturdy_full: 0,
                         classes: Arc::from([]),

@@ -467,9 +467,34 @@ impl Game<'_> {
                         g.release_using_item();
                     });
                 }
+                // CANCEL_USE_ITEM: ServerPlayer.cancelUsingItem, which is
+                // stopUsingItem alone (no releaseUsing, no spectator gate).
+                // A riptide charge raised for the use ends with it, unlaunched.
+                7 => {
+                    if let Some(host) = self.lan.as_mut() {
+                        let _ = host.hub.update_guest(conn, |g| g.riptide_charge.take());
+                    }
+                    let used = self.lan.as_ref().and_then(|host| {
+                        host.play
+                            .get(&conn)
+                            .and_then(|play| play.using)
+                            .and_then(|(slot, _)| {
+                                let guest = &host.hub.guests[gi];
+                                if slot == crate::game::shield::OFFHAND_SLOT {
+                                    guest.offhand.clone()
+                                } else {
+                                    guest.inventory[slot].clone()
+                                }
+                            })
+                    });
+                    self.as_guest(conn, |g| match used {
+                        Some(stack) => g.stop_using_item(&stack),
+                        None => g.using = None,
+                    });
+                }
                 // SWAP_ITEM_WITH_OFFHAND: the hands swap and the item in use stops
                 // (ServerGamePacketListenerImpl.handlePlayerAction), not for spectators.
-                7 if !spectator => {
+                8 if !spectator => {
                     // The mods hear the swap first (LivingSwapItemsEvent.Hands):
                     // they may stop it, and the client is sent its slots again,
                     // or change what each hand gets. The
@@ -546,6 +571,10 @@ impl Game<'_> {
                         Some((old_off, old_main)) => (old_off.as_ref(), old_main.as_ref()),
                         None => (main.as_ref(), offhand.as_ref()),
                     };
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::SwapOffhand,
+                    );
                     self.as_guest(conn, |g| {
                         g.player_on_equip("offhand", old_off, offhand.as_ref());
                         g.player_on_equip("mainhand", old_main, main.as_ref());
@@ -564,7 +593,7 @@ impl Game<'_> {
                     }
                 }
                 // STAB: `PiercingWeapon.attack` of a left click with a spear.
-                8 if !spectator => self.guest_jab(conn),
+                9 if !spectator => self.guest_jab(conn),
                 _ => {}
             },
             // handleSetCarriedItem: a new slot stops a main-hand use.
@@ -831,6 +860,12 @@ impl Game<'_> {
                     _ => None,
                 };
                 if let Some(equipment) = equipment {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::CreativeSlot,
+                        );
+                    }
                     self.as_guest(conn, |g| {
                         g.player_on_equip(equipment, old.as_ref(), item.as_ref());
                     });
@@ -958,6 +993,12 @@ impl Game<'_> {
                     || self.lan_lectern_click(conn, &p)
                     || self.lan_mount_click(conn, &p)
                 {
+                    if let Some(host) = self.lan.as_mut() {
+                        host.hub.record_guest_equip(
+                            conn,
+                            horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                        );
+                    }
                     return;
                 }
                 let Some(host) = self.lan.as_mut() else {
@@ -994,6 +1035,12 @@ impl Game<'_> {
                     }
                 } else {
                     self.drop_guest_items_reporting(gi, drops, true, |_, _| {});
+                }
+                if let Some(host) = self.lan.as_mut() {
+                    host.hub.record_guest_equip(
+                        conn,
+                        horizon_client::lan::prediction::window::EquipSwapCause::ContainerClick,
+                    );
                 }
             }
             S::ContainerClose(p) => {
@@ -1033,6 +1080,9 @@ impl Game<'_> {
                 }
             }
             S::ChatCommand(c) => self.guest_chat_command(conn, &c.command),
+            S::CustomPayload(p) if p.channel == horizon_protocol::menu_extra::CHANNEL => {
+                self.inventory_extra_slot_pickup(conn, &p.data);
+            }
             S::CustomPayload(p) if p.channel == horizon_protocol::quiet::CHANNEL => {
                 self.guest_quiet_commands(conn, &p.data)
             }

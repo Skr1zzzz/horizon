@@ -568,6 +568,98 @@ fn surface_albedo_brings_the_material_its_setter_and_post_its_reader() {
     }
 }
 
+/// `[material] translucent_surface = true` brings the post and compute stages
+/// `translucent_surface_at` and `scene_translucent_surface` (`post_translucent_surface.txt`), in
+/// either layout of the surface, and no other stage anything; without the key they don't compile.
+#[test]
+fn translucent_surface_brings_post_its_reader_only() {
+    for keys in [
+        "translucent_surface = true\n",
+        "translucent_surface = true\nsurface_material = true\n",
+    ] {
+        let packed = pack_with_material_keys(keys, None);
+        for kind in StageKind::ALL {
+            let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+            let mut want = listed_names(kind).0;
+            if kind == StageKind::Material && keys.contains("surface_material") {
+                want.extend(listed("material_surface"));
+            }
+            if kind == StageKind::Post {
+                want.extend(listed("post_translucent_surface"));
+            }
+            assert_eq!(prelude_names(&composed, kind), want, "{kind:?} {keys}");
+        }
+        let kind = StageKind::Compute;
+        let composed = compose(&packed, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        want.extend(listed("post_translucent_surface"));
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?} {keys}");
+        check(&packed).unwrap();
+    }
+    let post = r#"fn post(input: PostInput) -> vec4<f32> {
+    let s = translucent_surface_at(vec2<i32>(input.pixel));
+    return select(input.color, vec4<f32>(s.normal * 0.5 + 0.5, 1.0), s.present);
+}
+"#;
+    check(&pack_with_material_keys(
+        "translucent_surface = true\n",
+        Some(("post.wgsl", post)),
+    ))
+    .unwrap();
+    let problems = messages(check(&pack(Some(("post.wgsl", post)))));
+    assert!(
+        problems
+            .iter()
+            .any(|p| p.contains("translucent_surface_at")),
+        "{problems:#?}"
+    );
+}
+
+/// `[entity] hand = "scene"` brings `hand_mask` to post and compute stages only
+/// (`post_hand_mask.txt`); without the key `hand_mask` stays free for packs.
+#[test]
+fn entity_hand_scene_brings_hand_mask_to_post_and_compute_only() {
+    let with_hand = |replaced: Option<(&str, &str)>| {
+        let mut files = pack_with("", replaced).files;
+        let manifest = files.get_mut(MANIFEST).unwrap();
+        let at = String::from_utf8_lossy(manifest)
+            .find("[entity]\n")
+            .map(|i| i + "[entity]\n".len())
+            .unwrap();
+        manifest.splice(at..at, "hand = \"scene\"\n".bytes());
+        Pack::from_files(files).unwrap()
+    };
+    let scene = with_hand(None);
+    for kind in StageKind::ALL {
+        let composed = compose(&scene, kind, &format!("{}.wgsl", kind.name()));
+        let mut want = listed_names(kind).0;
+        if kind == StageKind::Post {
+            want.extend(listed("post_hand_mask"));
+        }
+        assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    }
+    let kind = StageKind::Compute;
+    let composed = compose(&scene, kind, &format!("{}.wgsl", kind.name()));
+    let mut want = listed_names(kind).0;
+    want.extend(listed("post_hand_mask"));
+    assert_eq!(prelude_names(&composed, kind), want, "{kind:?}");
+    check(&scene).unwrap();
+    let post = (
+        "post.wgsl",
+        r#"fn post(input: PostInput) -> vec4<f32> {
+    let m = textureLoad(hand_mask, vec2<i32>(input.pixel), 0).r;
+    return select(input.color, vec4<f32>(1.0), m > 0.5);
+}
+"#,
+    );
+    check(&with_hand(Some(post))).unwrap();
+    let problems = messages(check(&pack(Some(post))));
+    assert!(
+        problems.iter().any(|p| p.contains("hand_mask")),
+        "{problems:#?}"
+    );
+}
+
 /// `[[resource]]` brings the frame's epochs and the reasons' constants to every stage of the pack
 /// that keeps resources, and to no other pack.
 #[test]
